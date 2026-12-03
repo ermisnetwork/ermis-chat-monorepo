@@ -46,6 +46,59 @@ function transport(f, page) {
   return calls;
 }
 const empty = cursors => Object.fromEntries(Object.keys(cursors).map(cid => [cid, {events: [], next_cursor: start, has_more: false}]));
+
+test('cleanup drains all removal pages before it consumes the unchanged timeline cursor', async () => {
+  const f = await fixture();
+  try {
+    const [{cid}] = f.channels;
+    const calls = [];
+    const firstRemoval = {cid: 'team:removed-first', removed_at: cursor(1).created_at, event_id: cursor(1).event_id};
+    const secondRemoval = {cid: 'team:removed-second', removed_at: cursor(2).created_at, event_id: cursor(2).event_id};
+    f.m._processRemovedChannelTombstone = async event => { calls.push(event.cid); };
+    f.m.e2eeClient = {scopeSync: async (cursors, _limit, removed) => {
+      assert.deepEqual(cursors[cid], start);
+      const marker = removed ? secondRemoval : firstRemoval;
+      if (removed) assert.equal(removed.event_id, firstRemoval.event_id);
+      calls.push('fetch');
+      return {channels: empty(cursors), removed_channels: {
+        events: [marker], has_more: !removed, next_cursor: {removed_at: marker.removed_at, event_id: marker.event_id},
+      }};
+    }};
+    const flush = f.m._flushPendingSnapshotsForScope.bind(f.m);
+    f.m._flushPendingSnapshotsForScope = async (...args) => {calls.push('timeline');return flush(...args);};
+    await f.m.sync();
+    assert.deepEqual(calls.slice(0, 5), ['fetch', firstRemoval.cid, 'fetch', secondRemoval.cid, 'timeline']);
+    assert.equal((await f.storage.loadRemovedSyncCursor()).event_id, secondRemoval.event_id);
+  } finally {
+    await f.close();
+  }
+});
+
+test('point replay drains removals before history and leaves the global cursor to the account writer', async () => {
+  const f = await fixture();
+  try {
+    const [{cid}] = f.channels;
+    const own = {cid, removed_at: cursor(2).created_at, event_id: cursor(2).event_id};
+    const peer = {cid: 'team:other', removed_at: cursor(1).created_at, event_id: cursor(1).event_id};
+    const calls = [];
+    f.m._processRemovedChannelTombstone = async event => {calls.push(event.cid);};
+    const flush = f.m._flushPendingSnapshotsForScope.bind(f.m);
+    f.m._flushPendingSnapshotsForScope = async (...args) => {calls.push('timeline');return flush(...args);};
+    f.m.e2eeClient = {scopeSync: async (cursors, _limit, removed) => {
+      assert.deepEqual(cursors[cid], start);
+      const event = removed ? own : peer;
+      calls.push('fetch');
+      return {channels: empty(cursors), removed_channels: {
+        events: [event], has_more: !removed, next_cursor: {removed_at: event.removed_at, event_id: event.event_id},
+      }};
+    }};
+    await f.m._syncChannelFromCursorCore(cid, start);
+    assert.deepEqual(calls, ['fetch', 'fetch', cid, 'timeline']);
+    assert.equal(await f.storage.loadRemovedSyncCursor(), null);
+  } finally {
+    await f.close();
+  }
+});
 function welcome(f, cid) {
   const p = new f.w.Provider(), sender = new f.w.Identity(p, 'sender'), group = f.w.Group.create_with_cid(p, sender, cid);
   const kp = f.m.identity.key_package(f.m.provider), ref = kp.hash_ref(f.m.provider);

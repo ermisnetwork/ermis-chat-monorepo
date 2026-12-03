@@ -103,6 +103,29 @@ for(const generation of [1,8])test(`canonical removal must bind generation ${gen
 test('list absence preserves all state; only explicit canonical orphan tombstone reaches atomic cleanup',async()=>{const h=await fixture(),before=await h.s.loadMlsCleanupState(h.cid);assert.deepEqual(await h.m.cleanupOrphanedGroups([h.other]),{deferred_cids:[h.cid]});assert.deepEqual(await h.s.loadMlsCleanupState(h.cid),before);assert.deepEqual(await h.m.cleanupOrphanedGroups([h.other],[{cid:h.cid,event_id:'removal',removed_at:'2026-10-12T00:00:00Z'}]),{deferred_cids:[]});assert.equal(h.m.groups.has(h.cid),false);assert.equal(h.m.client.activeChannels[h.cid],undefined);assert.deepEqual(await h.s.loadPendingE2eeSnapshots(h.cid),h.snapshots);});
 test('cleanup backlog overflow defers without truncating repair rows or private state',async()=>{const h=await fixture(),db=await h.s.openDB();await new Promise((r,j)=>{const tx=db.transaction('meta','readwrite');for(let i=0;i<101;i++)tx.objectStore('meta').put({cid:h.cid,request_id:String(i)},`group_info_refresh:v1:${h.cid}:${i}`);tx.oncomplete=r;tx.onerror=j;});await assert.rejects(h.m.leaveGroup(h.cid));assert.equal(h.m.groups.get(h.cid),h.group);assert.deepEqual(h.p.to_bytes(),h.bytes);assert.equal((await h.s.listGroupInfoRefreshRequests()).length,101);});
 async function host(){const h=await fixture(),c=new ErmisChat('local-key','local-project','http://example.test',{browser:false,logger:()=>{}});c.userID=h.user;c.user={id:h.user};c.deviceId='device';c.encryptionManager=h.m;h.m.client=c;const channel=c.channel('team',h.user);c.activeChannels[h.cid]=channel;channel.state.members={[h.user]:h.channel.state.membership};channel.state.membership=h.channel.state.membership;channel.data={mls_enabled:true};h.channel=channel;h.c=c;return h;}
+for (const successor of [false, true]) test(`accepted self-leave with canonical event first preserves successor=${successor}`, async () => {
+ const h = await host();
+ const response = {channel:{mls_enabled:false}};
+ let posts = 0;
+ h.c.post = async () => {
+   posts++;
+   await h.c._dispatchMlsRemovalEvent({type:'member.removed',cid:h.cid,member:{user_id:h.user},
+     created_at:'2026-10-12T00:00:00Z',event_id:'own-removal',self_remove:true,mls_enabled:true});
+   if (successor) {
+     const reinvited = {user_id:h.user,channel_role:'pending',created_at:'2026-10-13T00:00:00Z'};
+     h.channel.state.members[h.user] = h.channel.state.membership = reinvited;
+   }
+   return response;
+ };
+ const leave = h.channel.leaveChannelE2ee(h.user);
+ if (successor) await assert.rejects(leave, e => e.code === 'recovery_scope_changed');
+ else assert.equal(await leave, response);
+ assert.equal(posts, 1);
+ assert.equal(h.m.groups.has(h.cid), false);
+ assert.equal((await h.s.loadGroupState(h.cid)).status, 'historical');
+ assert.equal(h.channel.data.mls_enabled, true);
+ if (successor) assert.equal(h.channel.state.membership.channel_role, 'pending');
+});
 test('self-leave preserves atomically accepted send evidence without treating it as an unresolved obligation',async()=>{
  const h=await host(),record={message_id:'accepted',cid:h.cid,e2ee_group_id:h.cid,status:'sending',application_http_started:true,mls_ciphertext:new Uint8Array([1,2]),retry_count:0,created_at:1,updated_at:1};
  await h.s.savePendingE2eeSend(record);

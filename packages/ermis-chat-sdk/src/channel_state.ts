@@ -898,19 +898,39 @@ export class ChannelState<ErmisChatGenerics extends ExtendableGenerics = Default
    * Used for truncate/clear-history operations.
    * @see intergration-guide.md Section 5.5, Rule 1
    */
-  truncateMessagesBySeq(maxSeq: number, options: { persist?: boolean } = {}): Promise<void> {
-    const { persist = true } = options;
+  truncateMessagesBySeq(
+    maxSeq: number,
+    options: { persist?: boolean; truncateTimestamp?: number } = {},
+  ): Promise<void> {
+    const { persist = true, truncateTimestamp } = options;
     this.lastMsgSeqBeforeChatDeleted = maxSeq;
+    const shouldKeep = (msg: any): boolean => {
+      const msgSeq = msg?.msg_seq;
+      if (typeof msgSeq === 'number' && msgSeq > 0) {
+        return msgSeq > maxSeq;
+      }
+      if (msg?.status === 'sending' || msg?.status === 'failed') {
+        return true;
+      }
+      if (typeof truncateTimestamp === 'number' && Number.isFinite(truncateTimestamp)) {
+        const createdAt = msg?.created_at ? new Date(msg.created_at).getTime() : 0;
+        return Number.isFinite(createdAt) && createdAt > truncateTimestamp;
+      }
+      // Call signal messages do not carry msg_seq; remove them when chat history is truncated.
+      return msg?.type !== 'signal';
+    };
+
     this.messageSets.forEach((set) => {
-      set.messages = set.messages.filter((msg) => !(msg as any).msg_seq || (msg as any).msg_seq > maxSeq);
+      set.messages = set.messages.filter(shouldKeep);
     });
+    this.pinnedMessages = this.pinnedMessages.filter(shouldKeep);
 
     // Also delete from IndexedDB (Section 5.5, Rule 1)
     if (persist && this._channel?.cid) {
       const client = this._channel.getClient() as any;
       const storage = client?.messageStorage || client?.encryptionManager?.storage;
       if (storage?.deleteMessagesBefore) {
-        return storage.deleteMessagesBefore(this._channel.cid, maxSeq).catch(() => {});
+        return storage.deleteMessagesBefore(this._channel.cid, maxSeq, truncateTimestamp).catch(() => {});
       }
     }
 

@@ -28,6 +28,7 @@ export function useContactChannels(): Channel[] {
       client.on('notification.invite_accepted', forceUpdate),
       // Re-render when a contact changes their name/avatar
       client.on('users.updated' as any, forceUpdate),
+      client.on('user.updated' as any, forceUpdate),
     ];
 
     return () => listeners.forEach((l) => l.unsubscribe());

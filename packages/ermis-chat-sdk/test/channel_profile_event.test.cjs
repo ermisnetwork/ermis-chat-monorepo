@@ -1,7 +1,7 @@
 const assert = require('node:assert/strict');
 const test = require('node:test');
 
-const { ErmisChat } = require('../dist/index.cjs');
+const { ErmisChat, parseSystemMessage } = require('../dist/index.cjs');
 
 for (const [label, flag, memberId, expected] of [
   ['missing top-level MLS flag', undefined, 'current-user', 1],
@@ -75,4 +75,39 @@ test('direct channel profile survives an E2EE channel.updated payload without di
   assert.equal(channel.data.image, 'https://cdn.example.test/friend.png');
   assert.equal(channel.data.mls_enabled, true);
   assert.equal(channel.data.mls_epoch, 1);
+});
+
+test('team Accept updates the count once and a delayed Decline preserves the new invitation', async () => {
+  const client = new ErmisChat('api-key', 'project-id', 'https://chat.example.test', {browser: false});
+  client.userID = 'owner';
+  client.user = {id: 'owner'};
+  client.queryUser = async (id) => ({id, name: 'Invitee'});
+  const channel = client.channel('team', 'invite-test');
+  const pending = {user_id: 'invitee', user: {id: 'invitee'}, channel_role: 'pending', created_at: '2026-12-01T00:00:02Z'};
+  channel.data = {member_count: 1, members: [pending]};
+  channel.state.members = {invitee: pending};
+  await channel._handleChannelEvent({type: 'notification.invite_rejected', cid: channel.cid,
+    member: {...pending}, created_at: '2026-12-01T00:00:01Z'});
+  assert.deepEqual(channel.state.members.invitee, pending);
+  for (let i = 0; i < 2; i++) {
+    await channel._handleChannelEvent({type: 'notification.invite_accepted', cid: channel.cid,
+      member: {...pending, channel_role: 'member'}, created_at: '2026-12-01T00:00:03Z'});
+  }
+  assert.equal(channel.data.member_count, 2);
+  assert.equal(channel.data.members.length, 1);
+  assert.equal(channel.state.members.invitee.channel_role, 'member');
+});
+
+test('Decline renders a cached profile or localized member label', () => {
+  const id = '00000000-0000-4000-8000-000000000001';
+  const translations = {declined: '{{user}} từ chối lời mời', userFallback: 'Thành viên'};
+  assert.equal(parseSystemMessage(`11 ${id}`, {[id]: 'Minh'}, translations), 'Minh từ chối lời mời');
+  assert.equal(parseSystemMessage(`11 ${id}`, {}, translations), 'Thành viên từ chối lời mời');
+});
+
+test('Leave renders a cached profile or localized member label after the roster entry is gone', () => {
+  const userId = '00000000-0000-4000-8000-000000000001';
+  const translations = {left: '{{user}} đã rời nhóm', userFallback: 'Thành viên'};
+  assert.equal(parseSystemMessage(`12 ${userId}`, {[userId]: 'Minh'}, translations), 'Minh đã rời nhóm');
+  assert.equal(parseSystemMessage(`12 ${userId}`, {}, translations), 'Thành viên đã rời nhóm');
 });

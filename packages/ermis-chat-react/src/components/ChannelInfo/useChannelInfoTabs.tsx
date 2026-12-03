@@ -196,24 +196,42 @@ export const useChannelInfoTabs = (props: ChannelInfoTabsProps) => {
     };
   }, [channel, isBanned, isBlocked, isPreviewMode, attachmentsFetchedForCid, isVisible, refreshAttachmentsCount]);
 
-  // Listen to realtime events to automatically refresh attachments
+  // Listen to realtime events to automatically refresh attachments & links
   useEffect(() => {
     if (!channel || !isVisible) return;
 
+    const hasUrl = (text?: string) => typeof text === 'string' && /https?:\/\/\S+/i.test(text);
+
     const handleEvent = (event: any) => {
-      if (event.message?.attachments && event.message.attachments.length > 0) {
+      if (
+        event.type === 'message.deleted' ||
+        event.type === 'message.deleted_for_me' ||
+        (event.message?.attachments && event.message.attachments.length > 0) ||
+        hasUrl(event.message?.text)
+      ) {
+        forceRefreshAttachments();
+      }
+    };
+
+    const handleE2eeDecrypted = (event: any) => {
+      if (event?.cid === channel.cid) {
         forceRefreshAttachments();
       }
     };
 
     channel.on('message.new', handleEvent);
     channel.on('message.deleted', handleEvent);
+    channel.on('message.deleted_for_me', handleEvent);
     channel.on('message.updated', handleEvent);
+    const client = channel.getClient();
+    const decryptedSub = client?.on('e2ee.message_decrypted' as any, handleE2eeDecrypted);
 
     return () => {
       channel.off('message.new', handleEvent);
       channel.off('message.deleted', handleEvent);
+      channel.off('message.deleted_for_me', handleEvent);
       channel.off('message.updated', handleEvent);
+      decryptedSub?.unsubscribe();
     };
   }, [channel, isVisible, forceRefreshAttachments]);
 

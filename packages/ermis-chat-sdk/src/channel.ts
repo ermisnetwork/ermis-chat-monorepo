@@ -1928,8 +1928,11 @@ export class Channel<ErmisChatGenerics extends ExtendableGenerics = DefaultGener
       (response as any)?.channel?.user_clear_seq;
     const deletedSeq = typeof rawDeletedSeq === 'number' ? rawDeletedSeq : Number(rawDeletedSeq);
 
+    const truncateTimestamp = new Date(truncateDate).getTime();
     if (Number.isFinite(deletedSeq) && deletedSeq > 0) {
-      await this.state.truncateMessagesBySeq(deletedSeq);
+      await this.state.truncateMessagesBySeq(deletedSeq, {
+        truncateTimestamp: Number.isFinite(truncateTimestamp) ? truncateTimestamp : undefined,
+      });
     } else {
       this.state.clearMessages();
       if (this.cid) {
@@ -2223,9 +2226,15 @@ export class Channel<ErmisChatGenerics extends ExtendableGenerics = DefaultGener
     const assertAuth = (client as any)._captureAuthScope?.().assertCurrent;
     const assertManager = encryptionManager?.captureHostSyncScope?.();
     const assertScope = () => { assertAuth?.(); assertManager?.(); };
+    const membership = channel?.state.membership, member = channel?.state.members[userId];
+    const membershipTime = membership?.created_at, memberTime = member?.created_at;
+    const sameOrRemovedMembership = () =>
+      (!channel?.state.membership || channel.state.membership === membership && membership?.created_at === membershipTime) &&
+      (!channel?.state.members[userId] || channel.state.members[userId] === member && member?.created_at === memberTime);
     const owner = encryptionManager?.initialized
       ? encryptionManager.captureMlsCleanupOwner(this.cid) : undefined;
-    if (owner) { await encryptionManager!.admitMlsCleanup(this.cid, owner); assertScope(); owner.assertCurrent(); }
+    const verifyCanonicalRetirement = owner && await encryptionManager!.admitMlsCleanup(this.cid, owner);
+    if (owner) { assertScope(); owner.assertCurrent(); }
     // _update publishes response into this.data; self-leave must fence before publication.
     const response = await client.post<UpdateChannelAPIResponse<ErmisChatGenerics>>(this._channelURL(),
       this._encodeE2eeChannelPayload({remove_members: [userId], self_remove: true}));
@@ -2233,8 +2242,16 @@ export class Channel<ErmisChatGenerics extends ExtendableGenerics = DefaultGener
     if (client !== this.getClient() || client.encryptionManager !== encryptionManager || client.activeChannels[this.cid] !== channel) {
       throw Object.assign(new Error('Self-leave owner changed'), {code: 'recovery_scope_changed'});
     }
-    owner?.assertCurrent();
-    if (owner) await encryptionManager!.leaveGroup(this.cid, undefined, owner, {kind: 'owner_request'});
+    try {
+      if (owner) await encryptionManager!.leaveGroup(this.cid, undefined, owner, {kind: 'owner_request'});
+    } catch (error) {
+      if ((error as {code?: string})?.code !== 'recovery_scope_changed' ||
+          !verifyCanonicalRetirement || !sameOrRemovedMembership() || !await verifyCanonicalRetirement()) throw error;
+      assertScope();
+      if (client.activeChannels[this.cid] !== channel || !sameOrRemovedMembership()) throw error;
+      // The canonical removal already published. Preserve its state over the older HTTP snapshot.
+      return response;
+    }
     assertScope?.();
     if (client.activeChannels[this.cid] !== channel) throw Object.assign(new Error('Self-leave channel changed'), {code: 'recovery_scope_changed'});
     this.data = {...this.data, ...response.channel};
@@ -3258,6 +3275,12 @@ export class Channel<ErmisChatGenerics extends ExtendableGenerics = DefaultGener
   }
 
   // eslint-disable-next-line sonarjs/cognitive-complexity
+  private _withoutRosterMember<T extends readonly (string | {user_id?: string})[]>(members: T | undefined, userId: string) {
+    // Channel drafts can carry IDs while queried channels carry profiles.
+    // Filtering preserves the homogeneous roster representation in either case.
+    return members?.filter(member => typeof member === 'string' ? member !== userId : member.user_id !== userId) as T | undefined;
+  }
+
   async _handleChannelEvent(event: Event<ErmisChatGenerics>) {
     const channel = this;
     this._client.logger(
@@ -3865,27 +3888,64 @@ export class Channel<ErmisChatGenerics extends ExtendableGenerics = DefaultGener
         }
         break;
       case 'channel.truncate':
-      case 'channel.truncate_for_me': {
+      case 'channel.truncate_for_me':
+      case 'chat_dm.deleted_for_everyone':
+      case 'chat_dm.deleted_for_me': {
+        if (event.type === 'chat_dm.deleted_for_me' && event.user?.id && this.getClient().userID && event.user.id !== this.getClient().userID) {
+          break;
+        }
         const truncateDate = (event.channel as any)?.truncated_at || event.created_at;
-        if (truncateDate) {
-          const truncatedAt = new Date(truncateDate).getTime();
+        const truncatedAt = truncateDate ? new Date(truncateDate).getTime() : NaN;
+        const rawDeletedSeq =
+          (event as any)?.last_msg_seq_before_chat_deleted ??
+          (event.channel as any)?.last_msg_seq_before_chat_deleted ??
+          (event.channel as any)?.last_msg_seq_before_truncate ??
+          (event.channel as any)?.user_clear_seq;
+        const deletedSeq = typeof rawDeletedSeq === 'number' ? rawDeletedSeq : Number(rawDeletedSeq);
 
+        if (Number.isFinite(deletedSeq) && deletedSeq > 0) {
+          await channelState.truncateMessagesBySeq(deletedSeq, {
+            truncateTimestamp: Number.isFinite(truncatedAt) ? truncatedAt : undefined,
+          });
+          if (this.data) {
+            (this.data as any).last_msg_seq_before_chat_deleted = deletedSeq;
+          }
+          void this.getClient()
+            .persistSyncState?.()
+            .catch(() => {});
+        } else if (Number.isFinite(truncatedAt)) {
           channelState.messageSets.forEach((messageSet, messageSetIndex) => {
             const messagesToProcess = [...messageSet.messages];
             messagesToProcess.forEach(({ created_at: createdAt, id }) => {
               const msgCreatedAt = new Date(createdAt || '').getTime();
-              if (truncatedAt >= msgCreatedAt) channelState.removeMessage({ id, messageSetIndex });
+              if (!Number.isFinite(msgCreatedAt) || truncatedAt >= msgCreatedAt) {
+                channelState.removeMessage({ id, messageSetIndex });
+              }
             });
           });
 
           const pinnedMessagesToProcess = [...channelState.pinnedMessages];
           pinnedMessagesToProcess.forEach(({ id, created_at: createdAt }) => {
             const msgCreatedAt = new Date(createdAt || '').getTime();
-            if (truncatedAt >= msgCreatedAt)
+            if (!Number.isFinite(msgCreatedAt) || truncatedAt >= msgCreatedAt) {
               channelState.removePinnedMessage({ id } as MessageResponse<ErmisChatGenerics>);
+            }
           });
+
+          if (this.cid && channelState.latestMessages.length === 0) {
+            const storage = this.getClient().messageStorage || this.getClient().encryptionManager?.storage;
+            await storage?.clearMessages?.(this.cid).catch(() => {});
+          }
         } else {
           channelState.clearMessages();
+          if (this.cid) {
+            const storage = this.getClient().messageStorage || this.getClient().encryptionManager?.storage;
+            await storage?.clearMessages?.(this.cid).catch(() => {});
+          }
+        }
+
+        if (this.data && truncateDate) {
+          (this.data as any).truncated_at = truncateDate;
         }
 
         channelState.unreadCount = 0;
@@ -3977,7 +4037,16 @@ export class Channel<ErmisChatGenerics extends ExtendableGenerics = DefaultGener
             }
           }
         }
-        if (removedUserId) delete channelState.members[removedUserId];
+        if (removedUserId) {
+          const prior = channelState.members[removedUserId];
+          delete channelState.members[removedUserId];
+          if (this.type === 'team' && channel.data) {
+            channel.data.members = this._withoutRosterMember(channel.data.members, removedUserId);
+            if (prior && ['owner', 'moder', 'member'].includes(prior.channel_role ?? '')) {
+              channel.data.member_count = Math.max(0, (Number(channel.data.member_count) || 0) - 1);
+            }
+          }
+        }
         break;
       }
       case 'channel.topic.enabled':
@@ -4112,15 +4181,24 @@ export class Channel<ErmisChatGenerics extends ExtendableGenerics = DefaultGener
             this.state.membership = event.member;
           }
 
+          const previousRole = channelState.members[event.member.user_id]?.channel_role;
           channelState.members[event.member.user_id] = event.member;
           // When a member accepts an invite, ensure their role is updated from "pending" to "member"
           if (channelState.members[event.member.user_id]?.channel_role === 'pending') {
             channelState.members[event.member.user_id].channel_role = 'member';
           }
+          const isJoined = (role?: string) => role != null && ['owner', 'moder', 'member'].includes(role);
+          const previousCount = Number(channel.data?.member_count) || 0;
+          const knownJoined = Object.values(channelState.members).filter(member => isJoined(member.channel_role)).length;
+          const count = this.type === 'team'
+            ? Math.max(previousCount + Number(previousRole === 'pending' && isJoined(event.member.channel_role)), knownJoined)
+            : previousCount + 1;
+          const roster = this._withoutRosterMember(channel.data?.members, event.member.user_id);
+          const stringRoster = channel.data?.members?.some(member => typeof member === 'string');
           channel.data = {
             ...channel.data,
-            member_count: Number(channel.data?.member_count) + 1,
-            members: channel.data?.members ? [...channel.data.members, event.member] : [event.member],
+            member_count: count,
+            members: stringRoster ? [...(roster ?? []), event.member.user_id] : [...(roster ?? []), event.member],
           } as ChannelAPIResponse<ErmisChatGenerics>['channel'];
           this.offlineMode = true;
           this.initialized = true;
@@ -4153,7 +4231,13 @@ export class Channel<ErmisChatGenerics extends ExtendableGenerics = DefaultGener
         break;
       case 'notification.invite_rejected':
         if (event.member?.user_id) {
+          const current = channelState.members[event.member.user_id];
+          const removedAt = event.created_at;
+          if (current?.created_at && removedAt && Date.parse(current.created_at) > Date.parse(removedAt)) break;
           delete channelState.members[event.member.user_id];
+          if (this.type === 'team' && channel.data) {
+            channel.data.members = this._withoutRosterMember(channel.data.members, event.member.user_id);
+          }
 
           const encryptionMgrReject = this.getClient().encryptionManager;
           if (event.mls_enabled && encryptionMgrReject?.initialized && this.cid && this.type === 'team' && this.id) {
@@ -4189,11 +4273,6 @@ export class Channel<ErmisChatGenerics extends ExtendableGenerics = DefaultGener
               }
             }
 
-            // channel.data = {
-            //   ...channel.data,
-            //   member_count: Number(channel.data?.member_count) - 1,
-            //   members: channel.data?.members?.filter((m: any) => m.user_id !== event.member?.user_id) || [],
-            // } as ChannelAPIResponse<ErmisChatGenerics>['channel'];
           }
         }
         break;
@@ -4335,6 +4414,7 @@ export class Channel<ErmisChatGenerics extends ExtendableGenerics = DefaultGener
                 mlsProtocolProcessingOptions(event, protoMsg, this.cid, false),
                 {created_at: event.created_at!, event_id: protoMsg.event_id || (event as any).event_id});
               if (disposition === 'pending_external_join') this.getClient().logger('warn', '[Encryption Event] Welcome awaits the existing join operation', {cid: this.cid});
+              if (disposition === 'pending_membership') this.getClient().logger('info', '[Encryption Event] Welcome awaits membership');
             } catch {
               this.getClient().logger('warn', '[Encryption Event] Welcome requires durable recovery', {cid: this.cid});
               encryptionMgrProto.noteRealtimeProtocolFailure(this.cid, protoMsg, protocolOwner);

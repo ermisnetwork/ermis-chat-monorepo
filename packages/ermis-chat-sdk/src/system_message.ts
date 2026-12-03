@@ -163,15 +163,13 @@ export function parseSystemMessage(
       if (template) return template.replace('{{user}}', userName);
       return `${userName} joined the channel.`;
     }
-    case '11': {
-      const template = translations?.['11'] ?? translations?.declined;
-      if (template) return template.replace('{{user}}', userName);
-      return `${userName} declined the channel invitation.`;
-    }
+    case '11':
     case '12': {
-      const template = translations?.['12'] ?? translations?.left;
-      if (template) return template.replace('{{user}}', userName);
-      return `${userName} left the channel.`;
+      const declined = formatId === '11';
+      const template = translations?.[formatId] ?? (declined ? translations?.declined : translations?.left);
+      const actor = userName.trim() && userName !== userId ? userName : (translations?.userFallback ?? 'Member');
+      if (template) return template.replace('{{user}}', actor);
+      return declined ? `${actor} declined the channel invitation.` : `${actor} left the channel.`;
     }
     case '13': {
       const template = translations?.['13'] ?? translations?.clearedHistory;

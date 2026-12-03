@@ -868,6 +868,8 @@ export function useChannelMessages({
     const sub11 = activeChannel.on('channel.truncate', handleChannelTruncate);
     const sub12 = activeChannel.on('channel.truncate_for_me', handleChannelTruncate);
     const sub12b = activeChannel.on('channel.truncated' as any, handleChannelTruncate);
+    const sub12c = activeChannel.on('chat_dm.deleted_for_everyone' as any, handleChannelTruncate);
+    const sub12d = activeChannel.on('chat_dm.deleted_for_me' as any, handleChannelTruncate);
 
     const sub13 = eventClient.on('notification.invite_accepted', refreshAfterOwnInviteMembership);
     const sub14 = eventClient.on('member.joined', refreshAfterOwnInviteMembership);
@@ -916,6 +918,8 @@ export function useChannelMessages({
       sub11.unsubscribe();
       sub12.unsubscribe();
       sub12b.unsubscribe();
+      sub12c.unsubscribe();
+      sub12d.unsubscribe();
       sub13.unsubscribe();
       sub14.unsubscribe();
       sub15.unsubscribe();

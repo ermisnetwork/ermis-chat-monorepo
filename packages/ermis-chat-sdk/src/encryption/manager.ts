@@ -162,7 +162,7 @@ import {
   type E2eeMediaStreamWorkerOptions,
 } from './e2ee_media_stream';
 import type { ErmisChat } from '../client';
-import type { ExtendableGenerics, DefaultGenerics, E2eeRecoveryPolicy, KeyPackageRefillEvent } from '../types';
+import type { ChannelMemberResponse, ChannelResponse, ExtendableGenerics, DefaultGenerics, E2eeRecoveryPolicy, KeyPackageRefillEvent } from '../types';
 import { sdkLog } from '../logger';
 
 import { getUserInfo, pickUserWithDisplayName } from '../utils';
@@ -878,6 +878,7 @@ export class EncryptionManager<ErmisChatGenerics extends ExtendableGenerics = De
   private _legacyGroupInfoRepairDeadlines: Map<string, number> = new Map();
   private _generationRecoveryRetryTimer: ReturnType<typeof setTimeout> | null = null;
   private _generationRecoveryRetryTimerAt: number | null = null;
+  private _pendingMutationReconcileTimers = new Map<string, ReturnType<typeof setTimeout>>();
   private _generationRecoveryNow = (): number => Date.now();
   private _generationRecoverySetTimeout = (callback: () => void, delayMs: number): ReturnType<typeof setTimeout> =>
     setTimeout(callback, delayMs);
@@ -3930,7 +3931,7 @@ export class EncryptionManager<ErmisChatGenerics extends ExtendableGenerics = De
         if (!group || !marker) return deferred('pending_external_join');
         if(group.has_pending_commit())return deferred('mls_mutation_outcome_pending');
         if (marker.status !== 'active' || (expected.cleanup.marker as MlsGroupGenerationMarker | null)?.status !== 'active') return deferred('local_checkpoint_pending');
-        if (JSON.stringify(marker) !== JSON.stringify(expected.cleanup.marker) || (marker.group_generation > 0 && !recoveryControlGroupMatches(control,marker)) || (control && control.group_generation !== marker.group_generation)) return deferred('mls_generation_binding_pending');
+        if (!sameSyncCheckpointValue(marker, expected.cleanup.marker) || (marker.group_generation > 0 && !recoveryControlGroupMatches(control,marker)) || (control && control.group_generation !== marker.group_generation)) return deferred('mls_generation_binding_pending');
         const removal = expected.cleanup.metadata[`mls_removal:v1:${cid}`] as {group_generation?: number} | null;
         if (removal && (!Number.isSafeInteger(removal.group_generation) || removal.group_generation! >= marker.group_generation)) return deferred('mls_removal_outcome_pending');
         const repair = expected.cleanup.metadata[`channel_repair:${cid}`] as {status?: string} | null;
@@ -7395,7 +7396,10 @@ export class EncryptionManager<ErmisChatGenerics extends ExtendableGenerics = De
 
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   private _membershipBoundedEventCursor(channel: any, savedCursor?: EventCursor | null): EventCursor {
-    const boundedCreatedAt = this._membershipBoundedCursor(channel, savedCursor?.created_at);
+    const marker = this._groupGenerations.get(channel?.cid);
+    const initialWelcome = marker?.status === 'active' && marker.welcome_created_at
+      ? this._initialSyncCursor(marker.welcome_created_at) : undefined;
+    const boundedCreatedAt = this._membershipBoundedCursor(channel, savedCursor?.created_at || initialWelcome);
     if (savedCursor && compareRfc3339Cursor(boundedCreatedAt, savedCursor.created_at) === 0) {
       return savedCursor;
     }
@@ -8458,10 +8462,12 @@ export class EncryptionManager<ErmisChatGenerics extends ExtendableGenerics = De
           assertSyncScope(); this._finishForegroundReadiness(cid, result);
         }
       };
+      let waitingForRemovalTail = false;
       while (hasMore) {
         hasMore = false;
         let pageProgressed = false;
-        for (const {cid, result} of await this._drainForegroundReadiness(2, eligibleScopes)) {
+        const foreground = waitingForRemovalTail ? [] : await this._drainForegroundReadiness(2, eligibleScopes);
+        for (const {cid, result} of foreground) {
           assertSyncScope(); checkpointStates.delete(cid);
           if (result.status === 'ready') {
             scopeSyncCompletedCids.add(cid);
@@ -8487,8 +8493,14 @@ export class EncryptionManager<ErmisChatGenerics extends ExtendableGenerics = De
           await this.storage.saveRemovedSyncCursor(removedCursor); assertSyncScope();
           pageProgressed = true;
         }
-        if (removedChannels?.has_more) {
+        waitingForRemovalTail = removedChannels?.has_more === true;
+        if (waitingForRemovalTail) {
+          // A subsequent removal page can retire a group referenced by the
+          // prefetched timeline. Leave its cursors untouched and fetch again
+          // after the removal stream reaches its durable tail.
+          if (!pageProgressed) throw recoveryControlError('scope_sync_removed_cursor_no_progress');
           hasMore = true;
+          continue;
         }
 
         for (const cid of Object.keys(requestedCursors)) if (!response.channels?.[cid]) {
@@ -8742,19 +8754,32 @@ export class EncryptionManager<ErmisChatGenerics extends ExtendableGenerics = De
   }): Promise<void> {
     const cid = tombstone.cid;
     if (!cid) return;
-    if (this.isObsoleteMlsRemoval(cid, this.userId!, tombstone.removed_at)) return;
-
     const assertScope = this._captureMlsCleanupScope(), activeChannels = (this.client as any)?.activeChannels;
     const channel = activeChannels?.[cid], membership = channel?.state?.membership;
     const marker = this._groupGenerations.get(cid);
+    if (tombstone.removal_type !== 'channel_deleted' && marker?.welcome_created_at && tombstone.removed_at &&
+        compareRfc3339Cursor(marker.welcome_created_at, tombstone.removed_at) >= 0) return;
+    const newerMembership = tombstone.removal_type !== 'channel_deleted' &&
+      this.isObsoleteMlsRemoval(cid, this.userId!, tombstone.removed_at);
+    if (newerMembership) {
+      // Keep the successor invitation. Retire only an installed binding proven
+      // older than the tombstone, under the normal cleanup checkpoint owner.
+      if (marker?.status !== 'active' || !marker.welcome_created_at || !tombstone.removed_at ||
+          !this.groups.has(cid) || (tombstone.group_generation ?? 0) !== marker.group_generation) return;
+      const owner = this.captureMlsCleanupOwner(cid);
+      await this._deleteLocalGroupState(cid, owner, {kind: 'canonical_removal', event_id: tombstone.event_id,
+        removed_at: tombstone.removed_at, expected_generation: tombstone.group_generation});
+      assertScope(); owner.assertCurrent();
+      return;
+    }
     const owner = this.captureMlsCleanupOwner(cid);
-    if (this.groups.has(cid)) await this.leaveGroup(cid, tombstone.removed_at, owner,
+    if (this.groups.has(cid)) await this.leaveGroup(cid, tombstone.removal_type === 'channel_deleted' ? undefined : tombstone.removed_at, owner,
       {kind: 'canonical_removal', event_id: tombstone.event_id, removed_at: tombstone.removed_at, expected_generation: tombstone.group_generation});
     else if (marker?.status !== 'historical') return;
     assertScope(); owner.assertCurrent();
     if ((this.client as any)?.activeChannels !== activeChannels || activeChannels?.[cid] !== channel ||
         channel?.state?.membership !== membership) throw recoveryControlError('recovery_scope_changed');
-    if (activeChannels?.[cid] === channel) delete activeChannels[cid];
+    if (activeChannels && activeChannels[cid] === channel) delete activeChannels[cid];
 
     sdkLog('info', '[Encryption] Removed channel tombstone processed:', cid, {
       removed_at: tombstone.removed_at,
@@ -8861,7 +8886,7 @@ export class EncryptionManager<ErmisChatGenerics extends ExtendableGenerics = De
             case 'welcome': {
               const disposition = await this.processMlsWelcome(protocolCid, protoMsg,
                 mlsProtocolProcessingOptions(event, protoMsg, protocolCid, true), eventCursor);
-              if (disposition === 'pending_external_join') break eventsLoop;
+              if (disposition === 'pending_external_join' || disposition === 'pending_membership') break eventsLoop;
               break;
             }
             case 'commit':
@@ -8904,7 +8929,7 @@ export class EncryptionManager<ErmisChatGenerics extends ExtendableGenerics = De
                   const disposition = await this.processMlsWelcome(protocolCid, welcome,
                     mlsProtocolProcessingOptions(welcomeEvent, welcome, protocolCid, true),
                     this._eventCursorFromEnvelope(welcomeEvent, lastSafeEventCursor.created_at));
-                  if (disposition === 'pending_external_join') break eventsLoop;
+                  if (disposition === 'pending_external_join' || disposition === 'pending_membership') break eventsLoop;
                 }
               }
               const isOwnDeviceCommit =
@@ -9411,10 +9436,27 @@ export class EncryptionManager<ErmisChatGenerics extends ExtendableGenerics = De
     const assertSyncScope = this._captureCleanupRevisionGuard(cid);
     let cursor = since;
     let finalState = this._makeSyncState(cid, 'ready', since, since);
+    let removedCursor = await this.storage.loadRemovedSyncCursor?.();
+    assertSyncScope();
 
     while (true) {
       const startedCursor = cursor;
-      const response = await this.e2eeClient!.scopeSync({ [cid]: startedCursor }, limit); assertSyncScope();
+      const response = await this.e2eeClient!.scopeSync({ [cid]: startedCursor }, limit, removedCursor ?? null); assertSyncScope();
+      const removed = response.removed_channels;
+      // Point sync is allowed to retire its own scope. Only account-wide sync
+      // writes the durable cursor after it has applied every user's tombstone.
+      for (const tombstone of removed?.events ?? []) {
+        if (tombstone.cid !== cid) continue;
+        await this._processRemovedChannelTombstone(tombstone); assertSyncScope();
+      }
+      if (removed?.has_more) {
+        if (!removed.next_cursor || !isRemovedCursorAfter(removed.next_cursor, removedCursor)) {
+          throw recoveryControlError('scope_sync_removed_cursor_no_progress');
+        }
+        removedCursor = removed.next_cursor;
+        continue;
+      }
+      if (removed?.next_cursor && isRemovedCursorAfter(removed.next_cursor, removedCursor)) removedCursor = removed.next_cursor;
       const result = response.channels?.[cid];
       if (this._scopeRepairLocks.has(cid) && !Array.isArray(result?.events)) {
         throw recoveryControlError('scope_sync_pending');
@@ -9705,6 +9747,18 @@ export class EncryptionManager<ErmisChatGenerics extends ExtendableGenerics = De
 
   private _channelReadyAdmissions = new Map<string, Set<Promise<EnsureE2eeChannelResult> & {assertOwner: () => void}>>();
 
+  private _queryMlsMembership(channelType: string, channelId: string) {
+    const client = this.client!;
+    const options = {state: true, watch: false, messages: {limit: 0}};
+    return client.post<{
+      channel: ChannelResponse<ErmisChatGenerics>;
+      membership?: ChannelMemberResponse<ErmisChatGenerics> | null;
+    }>(
+      client.baseURL + `/channels/${channelType}/${channelId}/query`,
+      client._withProjectId?.(options) ?? options,
+    );
+  }
+
   /** A historical group stays retired until a new targeted Welcome activates it. */
   private async _readAcceptedRejoinMembership(cid: string): Promise<{created_at: string; epoch: number}> {
     const owner = this._captureExternalJoinOwner(cid), client = this.client as any, parts = channelPartsFromCid(cid);
@@ -9715,14 +9769,15 @@ export class EncryptionManager<ErmisChatGenerics extends ExtendableGenerics = De
     const membership = channel.state?.membership;
     const assertOwner = () => { owner.assertCurrent(); if (client.activeChannels?.[cid] !== channel ||
       channel.state?.membership !== membership) throw recoveryControlError('recovery_scope_changed'); };
-    const response = await client.post(client.baseURL + `/channels/${parts.channelType}/${parts.channelId}/query`,
-      {state: true, watch: false, messages: {limit: 0}});
+    const response = await this._queryMlsMembership(parts.channelType, parts.channelId);
     assertOwner();
     const member = response.membership, canonical = response.channel, generation = canonical?.e2ee?.group_generation ?? 0;
     const epoch = canonical?.e2ee?.epoch ?? canonical?.mls_epoch;
-    if ((member?.user_id || member?.user?.id) !== this.userId || !['member','owner','moder'].includes(member?.channel_role) ||
-        member.banned || member.blocked || !Number.isFinite(Date.parse(member.created_at)) || !canonical?.mls_enabled ||
-        generation !== marker.group_generation || !Number.isSafeInteger(epoch) || epoch <= marker.current_epoch) {
+    if (!member || (member.user_id || member.user?.id) !== this.userId ||
+        !['member', 'owner', 'moder'].includes(member.channel_role ?? '') ||
+        member.banned || member.blocked || !member.created_at || !Number.isFinite(Date.parse(member.created_at)) ||
+        !canonical?.mls_enabled || generation !== marker.group_generation ||
+        typeof epoch !== 'number' || !Number.isSafeInteger(epoch) || epoch <= marker.current_epoch) {
       throw recoveryControlError('mls_readd_reconciliation_required');
     }
     return {created_at: member.created_at, epoch};
@@ -9808,6 +9863,12 @@ export class EncryptionManager<ErmisChatGenerics extends ExtendableGenerics = De
       return {cid,status:'needs_retry',error:this._providerPersistenceUncertain?'provider_persistence_uncertain':'recovery_pending'};
     }
     if (this._observedWelcomePendingSnapshot(cid)) return {cid,status:'pending_external_join',error:'welcome_checkpoint_pending'};
+    if (this._foregroundReadiness.has(cid) && !this.groups.has(cid) &&
+        !this._externalJoinCandidates.has(cid) && !this._externalJoinWork.has(cid)) {
+      // The foreground handoff runs normal scope replay first. A fresh join
+      // here would install a cursor beyond the invitation's usable Welcome.
+      return {cid,status:'needs_retry',error:'session_batch_sync_pending'};
+    }
     if (!this.groups.has(cid) || this._externalJoinCandidates.has(cid)) {
       // The existing coordinator owns admission, retained UUID/body/receipt and activation.
       try { await this.joinExternal(channelType, channelId, cid); }
@@ -10258,7 +10319,7 @@ export class EncryptionManager<ErmisChatGenerics extends ExtendableGenerics = De
 
   /** Shared live/history boundary. A pending failure never authorizes cursor advancement. */
   async processMlsWelcome(cid: string, protocol: any, options: MlsProtocolProcessingOptions,
-    eventCursor?: EventCursor): Promise<'applied' | 'superseded_by_recovery' | 'superseded_by_generation' | 'not_targeted' | 'pending_external_join'> {
+    eventCursor?: EventCursor): Promise<'applied' | 'superseded_by_recovery' | 'superseded_by_generation' | 'not_targeted' | 'pending_external_join' | 'pending_membership'> {
     const initialOwner = this._captureExternalJoinOwner(cid);
     const assertScope = initialOwner.assertCurrent;
     protocol = structuredClone(protocol); options = structuredClone(options); eventCursor = eventCursor ? structuredClone(eventCursor) : undefined;
@@ -10273,6 +10334,18 @@ export class EncryptionManager<ErmisChatGenerics extends ExtendableGenerics = De
       `event_id=${context.event_id} payload_sha256=${context.payload_sha256} targeted_current_user=${targetedUser} targeted_current_device=${targetedDevice}`);
     traceWelcome('received');
     if (!targets) {await this.reconcileMlsBootstrapWelcome(cid, protocol); initialOwner.assertSession(); return 'not_targeted';}
+    const parts = channelPartsFromCid(cid);
+    const cached = (this.client as any)?.activeChannels?.[cid]?.state?.membership;
+    if (parts?.channelType === 'team' && cached && cached.channel_role === 'pending') {
+      // A peer device can have accepted while this tab was offline. Use the
+      // authenticated membership before touching the private KeyPackage.
+      const state = await this._queryMlsMembership(parts.channelType, parts.channelId);
+      assertScope();
+      const member = state.membership;
+      if (state.channel?.cid !== cid || !member || (member.user_id ?? member.user?.id) !== this.userId ||
+          !['owner', 'moder', 'member'].includes(member.channel_role ?? '') ||
+          member.banned || member.blocked) return 'pending_membership';
+    }
     this._requireWelcomeWorkStorage();
     const processing = {...options, welcomeEventCursor: cursor}, record = this._welcomeRecoveryRecord(protocol.welcome, processing), observed = this._observedWelcomePending.get(cid);
     this._assertObservedWelcomeBinding(record);
@@ -10524,7 +10597,8 @@ export class EncryptionManager<ErmisChatGenerics extends ExtendableGenerics = De
         const prior = markers.get(record.cid);
         if (handles.has(record.cid) && (!prior || generation.group_generation <= prior.group_generation)) throw recoveryControlError('welcome_disposition_required');
         const marker: MlsGroupGenerationMarker = {cid: record.cid, group_generation: generation.group_generation,
-          group_id: generation.group_generation > 0 ? new Uint8Array(generation.group_id) : null, current_epoch: record.epoch, status: 'active', updated_at: Date.now()};
+          group_id: generation.group_generation > 0 ? new Uint8Array(generation.group_id) : null, current_epoch: record.epoch,
+          status: 'active', updated_at: Date.now(), welcome_created_at: record.event_cursor.created_at};
         const bytes = new Uint8Array(candidate.provider_bytes()), guard = this._providerWriteGuard()!;
         const rejoin = retired ? {previous_marker: structuredClone(retired), removal: expected.state.cleanup.metadata[`mls_removal:v1:${record.cid}`],
           membership_created_at: membership!.created_at, canonical_epoch: membership!.epoch} : undefined;
@@ -10698,6 +10772,8 @@ export class EncryptionManager<ErmisChatGenerics extends ExtendableGenerics = De
           current_epoch: Number.isSafeInteger(value.current_epoch) ? value.current_epoch! : 0,
           status: value.status === 'historical' ? 'historical' : 'active',
           ...(Object.prototype.hasOwnProperty.call(value, 'operation_id') ? {operation_id: value.operation_id} : {}),
+          ...(typeof value.welcome_created_at === 'string' && Number.isFinite(Date.parse(value.welcome_created_at))
+            ? {welcome_created_at: value.welcome_created_at} : {}),
           updated_at: Number.isFinite(value.updated_at) ? value.updated_at! : Date.now(),
         };
       }
@@ -10732,12 +10808,58 @@ export class EncryptionManager<ErmisChatGenerics extends ExtendableGenerics = De
     }
   }
 
+  private _clearPendingMutationReconcileTimer(cid: string): void {
+    const existing = this._pendingMutationReconcileTimers.get(cid);
+    if (existing) {
+      clearTimeout(existing);
+      this._pendingMutationReconcileTimers.delete(cid);
+    }
+  }
+
+  private _schedulePendingMlsMutationReconcile(cid: string): void {
+    if (!this.initialized || !this._pendingMlsMutations.has(cid) || !this.e2eeClient || !this.client) return;
+    if (this._pendingMutationReconcileTimers.has(cid)) return;
+    let assertScope: () => void;
+    try { assertScope = this._captureSyncScopeGuard(); } catch { return; }
+    const timer = setTimeout(() => {
+      if (this._pendingMutationReconcileTimers.get(cid) === timer) {
+        this._pendingMutationReconcileTimers.delete(cid);
+      }
+      try { assertScope(); } catch { return; }
+      if (!this.initialized || !this._pendingMlsMutations.has(cid)) return;
+      void this._resumePendingMlsMutations(new Set([cid])).catch(() => {});
+    }, 1500);
+    (timer as { unref?: () => void }).unref?.();
+    this._pendingMutationReconcileTimers.set(cid, timer);
+  }
+
+  private async _refreshE2eeStateAfterMutation(cid: string): Promise<void> {
+    this._clearPendingMutationReconcileTimer(cid);
+    if (
+      !this.initialized ||
+      !this.groups.has(cid) ||
+      this._pendingMlsMutations.has(cid) ||
+      (!this._commonStates.has(cid) && !(this._commonStateSubscribers.get(cid)?.size ?? 0))
+    ) {
+      return;
+    }
+    try {
+      await this.refreshE2eeState(cid);
+    } catch (error) {
+      sdkLog('warn', '[Encryption] Post-mutation Ready refresh deferred', {
+        cid,
+        code: (error as { code?: string })?.code,
+      });
+    }
+  }
+
   private _markMlsMutationPending(cid: string): void {
     if (!this._pendingMlsMutations.has(cid)) return;
     const cursor = this.getSyncState(cid)?.processed_event_cursor || this._nowEventCursor();
     this._emitSyncState(this._makeSyncState(cid, 'needs_retry', cursor, cursor, {
       needs_retry: true, error: 'mls_mutation_outcome_pending',
     }));
+    this._schedulePendingMlsMutationReconcile(cid);
   }
 
   private _requireMlsMutationStorage(): void {
@@ -10985,6 +11107,7 @@ export class EncryptionManager<ErmisChatGenerics extends ExtendableGenerics = De
     const owner = this._captureMlsMutationOwner(cid, pending);
     await this._settleMlsMutation(cid, pending, owner, true);
     owner.assertCurrent();
+    await this._refreshE2eeStateAfterMutation(cid);
   }
 
   private async _settleMlsMutation(cid: string, original: PendingMlsMutation,
@@ -11108,6 +11231,7 @@ export class EncryptionManager<ErmisChatGenerics extends ExtendableGenerics = De
     this._settlingMlsMutations.set(cid, entry);
     try { await work; owner.assertCurrent(); }
     finally { if (this._settlingMlsMutations.get(cid) === entry) this._settlingMlsMutations.delete(cid); }
+    await this._refreshE2eeStateAfterMutation(cid);
   }
 
   /** Welcome is the durable bootstrap artifact; the creator's Commit is not relayed. */
@@ -11832,7 +11956,7 @@ export class EncryptionManager<ErmisChatGenerics extends ExtendableGenerics = De
     const removed = this._toCursorString(removedAt);
     if (!Number.isFinite(Date.parse(removed))) return false;
     return members.some(member => member?.created_at &&
-      !this._isInactiveInviteRole(member.channel_role) &&
+      member.channel_role !== 'rejected' && member.channel_role !== 'skipped' &&
       Number.isFinite(Date.parse(member.created_at)) &&
       compareRfc3339Cursor(member.created_at, removed) > 0);
   }
@@ -12066,12 +12190,31 @@ export class EncryptionManager<ErmisChatGenerics extends ExtendableGenerics = De
   }
 
   /** Self-leave preflight: unsupported/obligated state must not reach membership HTTP. */
-  async admitMlsCleanup(cid: string, owner: MlsCleanupOwner): Promise<void> {
+  async admitMlsCleanup(cid: string, owner: MlsCleanupOwner): Promise<() => Promise<boolean>> {
     this._requireMlsCleanupStorage(); owner.assertCurrent();
     if (owner.cid !== cid || !this._cleanupOwnerAdmissions.has(owner)) throw recoveryControlError('recovery_scope_changed');
     const state = await this.storage.loadMlsCleanupState!(cid); owner.assertCurrent();
     if (state.pending_sends.length || state.metadata[`mls_mutation:v1:${cid}`] || state.metadata[`external_candidate:v1:${cid}`] ||
         state.metadata[`mls_rebootstrap_candidate:v1:${cid}`]) throw recoveryControlError('mls_cleanup_pending_obligations');
+    const prior = this._groupGenerations.get(cid);
+    const removed = prior?.status === 'active' ? {...structuredClone(prior), status: 'historical'} : undefined;
+    const removalKey = `mls_removal:v1:${cid}`;
+    const assertScope = this._captureMlsCleanupScope(), storage = this.storage;
+    // The accepted HTTP leave can race the same removal on the canonical event stream.
+    return async () => {
+      assertScope();
+      const marker = this._groupGenerations.get(cid);
+      if (!removed || !sameSyncCheckpointValue(marker, removed) || this.groups.has(cid)) return false;
+      const retired = await storage.loadMlsCleanupState!(cid); assertScope();
+      const removal = retired.metadata[removalKey] as MlsCleanupCheckpoint['removal'] | null;
+      return storage === this.storage && !this._providerPersistenceUncertain &&
+        this._groupGenerations.get(cid) === marker && !this.groups.has(cid) &&
+        sameSyncCheckpointValue(retired.marker, removed) &&
+        removal?.kind === 'canonical_removal' && !sameSyncCheckpointValue(removal, state.metadata[removalKey]) &&
+        removal.group_generation === removed.group_generation && sameSyncCheckpointValue(removal.group_id, removed.group_id) &&
+        !retired.pending_sends.length && !retired.metadata[`mls_mutation:v1:${cid}`] &&
+        !retired.metadata[`external_candidate:v1:${cid}`] && !retired.metadata[`mls_rebootstrap_candidate:v1:${cid}`];
+    };
   }
 
   /** No private deletion until exact owner, obligations and durable capability are admitted. */
@@ -13062,6 +13205,7 @@ export class EncryptionManager<ErmisChatGenerics extends ExtendableGenerics = De
     const existing = this._externalJoinWork.get(cid);
     if (existing) { try { existing.assertOwner(); return existing.promise; } catch { /* replacement owns a new promise */ } }
     const owner = this._captureExternalJoinOwner(cid), storage = this.storage;
+    let activeOwner = owner;
     const capturedGroupInfo = initialGroupInfo ? structuredClone(initialGroupInfo) : undefined;
     const promise = Promise.resolve().then(async () => {
       owner.assertCurrent();
@@ -13070,9 +13214,35 @@ export class EncryptionManager<ErmisChatGenerics extends ExtendableGenerics = De
       if (this.groups.has(cid) && !externalPending) return {epoch: this.getEpoch(cid), status: 'ready' as E2eeSyncStatus};
       if (!this._partialWelcomeJoin) this._partialWelcomeJoin = new PartialWelcomeJoinCoordinator(storage);
       this._requireMlsMutationStorage();
-      return this._joinExternalCore(channelType, channelId, cid, capturedGroupInfo, owner);
+      try {
+        return await this._joinExternalCore(channelType, channelId, cid, capturedGroupInfo, owner);
+      } catch (error) {
+        const rejected = (error as {rejectedExternalJoin?: {
+          epoch: number; generation: number; groupId: Uint8Array | null;
+        }} | null)?.rejectedExternalJoin;
+        if (!rejected) throw error;
+        owner.assertSession();
+        const retry = this._captureExternalJoinOwner(cid);
+        activeOwner = retry;
+        const host = this.client as any;
+        if (!host?.post) throw error;
+        const permit = await this._queryMlsMembership(channelType, channelId);
+        retry.assertCurrent();
+        const member = permit.membership;
+        if (permit.channel?.cid !== cid || !member || (member.user_id ?? member.user?.id) !== this.userId ||
+            !['member', 'moder', 'owner'].includes(member.channel_role ?? '') ||
+            member.banned || member.blocked || !permit.channel?.mls_enabled) throw error;
+        if (this.groups.has(cid)) return {epoch:this.getEpoch(cid),status:'ready' as const};
+        const info = await this.e2eeClient!.getGroupInfo(channelType, channelId);
+        retry.assertCurrent();
+        const sameGroup = info.group_id == null && rejected.groupId == null ||
+          bytesEqual(info.group_id, rejected.groupId);
+        if (info.is_stale || !Number.isSafeInteger(info.epoch) || info.epoch < rejected.epoch ||
+            (info.group_generation ?? 0) !== rejected.generation || !sameGroup) throw error;
+        return this._joinExternalCore(channelType, channelId, cid, info, retry);
+      }
     });
-    const work = {assertOwner: owner.assertCurrent, promise}; this._externalJoinWork.set(cid, work);
+    const work = {assertOwner: () => activeOwner.assertCurrent(), promise}; this._externalJoinWork.set(cid, work);
     try { return await promise; }
     finally { if (this._externalJoinWork.get(cid) === work) this._externalJoinWork.delete(cid); }
   }
@@ -13195,7 +13365,11 @@ export class EncryptionManager<ErmisChatGenerics extends ExtendableGenerics = De
       }
       // Provider, cursor and failed-Welcome readiness remain intact. A new
       // bounded attempt must fetch current GroupInfo and use a different UUID.
-      throw this._externalJoinError('epoch_conflict');
+      const error = this._externalJoinError('epoch_conflict');
+      Object.defineProperty(error, 'rejectedExternalJoin', {value: {
+        epoch: job.body.epoch, generation: job.marker.group_generation, groupId: job.marker.group_id ?? null,
+      }});
+      throw error;
     }
 
     await this._activateOwnedExternalJoin(job, receipt, owner); return true;
@@ -15108,11 +15282,109 @@ export class EncryptionManager<ErmisChatGenerics extends ExtendableGenerics = De
     const attachments = response.attachments.map((projection) =>
       this._mapE2eeAttachmentProjectionToDisplayItem(projection, storedMessages.get(projection.message_id)),
     );
+    const linkAttachments = !options.cursor
+      ? await this._extractLocalE2eeLinkItems(`${channelType}:${channelId}`)
+      : [];
+    const combined = [...attachments, ...linkAttachments].sort(
+      (a: any, b: any) => new Date(b.created_at || 0).getTime() - new Date(a.created_at || 0).getTime(),
+    );
     return {
-      attachments,
+      attachments: combined,
       next_cursor: response.next_cursor,
       has_more: response.has_more,
     };
+  }
+
+  private async _extractLocalE2eeLinkItems(cid: string): Promise<Array<Record<string, unknown>>> {
+    const messagesById = new Map<string, any>();
+    try {
+      const stored = typeof this.storage?.getMessages === 'function'
+        ? await this.storage.getMessages(cid, 500)
+        : [];
+      for (const msg of stored || []) {
+        if (msg?.id) messagesById.set(msg.id, msg);
+      }
+    } catch {
+      // Ignore storage read failure and fall back to active in-memory messages.
+    }
+
+    const activeChannel = this._getActiveChannel(cid);
+    const liveMessages = activeChannel?.state?.latestMessages || [];
+    for (const msg of liveMessages) {
+      if (!msg?.id) continue;
+      const existing = messagesById.get(msg.id);
+      if (!existing || (!existing.text && msg.text)) {
+        messagesById.set(msg.id, { ...(existing || {}), ...msg });
+      }
+    }
+
+    const urlRegex = /https?:\/\/[^\s<>"'`]+/gi;
+    const links: Array<Record<string, unknown>> = [];
+    const seen = new Set<string>();
+
+    for (const msg of messagesById.values()) {
+      if (!msg || msg.type === 'deleted' || msg.display_type === 'deleted' || msg.deleted_at) {
+        continue;
+      }
+      const createdAt = msg.created_at || new Date(0).toISOString();
+      const updatedAt = msg.updated_at || createdAt;
+      const userId = msg.user_id || msg.user?.id || '';
+      let linkIndex = 0;
+
+      const pushLink = (
+        rawUrl: string,
+        meta?: { title?: string; image_url?: string; og_scrape_url?: string; title_link?: string },
+      ) => {
+        const cleaned = rawUrl.replace(/[.,;:!?)\]}>]+$/, '');
+        if (!cleaned) return;
+        const dedupeKey = `${msg.id}::${cleaned}`;
+        if (seen.has(dedupeKey)) return;
+        seen.add(dedupeKey);
+        links.push({
+          id: `${msg.id}:link:${linkIndex++}`,
+          attachment_type: 'linkPreview',
+          user_id: userId,
+          cid,
+          url: cleaned,
+          og_scrape_url: meta?.og_scrape_url || cleaned,
+          title_link: meta?.title_link || cleaned,
+          title: meta?.title || cleaned,
+          image_url: meta?.image_url || '',
+          thumb_url: meta?.image_url || '',
+          file_name: meta?.title || cleaned,
+          content_type: 'text/uri-list',
+          content_length: 0,
+          content_disposition: '',
+          message_id: msg.id,
+          created_at: createdAt,
+          updated_at: updatedAt,
+        });
+      };
+
+      const rawAttachments = Array.isArray(msg.attachments) ? msg.attachments : [];
+      for (const att of rawAttachments) {
+        if (!att || typeof att !== 'object') continue;
+        const attUrl = att.og_scrape_url || att.title_link || (att.type === 'linkPreview' || att.attachment_type === 'linkPreview' ? att.url : '');
+        if (typeof attUrl === 'string' && /^https?:\/\//i.test(attUrl)) {
+          pushLink(attUrl, {
+            title: typeof att.title === 'string' ? att.title : undefined,
+            image_url: typeof att.image_url === 'string' ? att.image_url : typeof att.thumb_url === 'string' ? att.thumb_url : undefined,
+            og_scrape_url: typeof att.og_scrape_url === 'string' ? att.og_scrape_url : undefined,
+            title_link: typeof att.title_link === 'string' ? att.title_link : undefined,
+          });
+        }
+      }
+
+      if (typeof msg.text === 'string' && msg.text.length > 0) {
+        urlRegex.lastIndex = 0;
+        let match: RegExpExecArray | null;
+        while ((match = urlRegex.exec(msg.text)) !== null) {
+          pushLink(match[0]);
+        }
+      }
+    }
+
+    return links;
   }
 
   private _mapE2eeAttachmentProjectionToDisplayItem(
@@ -16460,6 +16732,8 @@ export class EncryptionManager<ErmisChatGenerics extends ExtendableGenerics = De
     this._initializationOwner = null;
     if (this._welcomeHistoryTimer) clearTimeout(this._welcomeHistoryTimer.timer!);
     this._welcomeHistoryTimer = null; this._welcomeHistoryWork = null; this._observedWelcomePending.clear();
+    for (const timer of this._pendingMutationReconcileTimers.values()) clearTimeout(timer);
+    this._pendingMutationReconcileTimers.clear();
     this._welcomeHistorySubscription?.unsubscribe(); this._welcomeHistorySubscription = null; this._welcomeHistoryCadenceScope = []; this._welcomeHistoryNextAt = 0;
     this._initialIdentityBase = undefined;
     const groups = Array.from(this.groups.values());

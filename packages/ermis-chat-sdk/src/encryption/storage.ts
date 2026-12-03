@@ -1091,7 +1091,7 @@ export class IndexedDBEncryptionStorage implements EncryptionStorageAdapter {
    * Delete all messages in a channel with msg_seq <= threshold.
    * Used when server returns `last_msg_seq_before_chat_deleted`.
    */
-  async deleteMessagesBefore(cid: string, seqThreshold: number): Promise<void> {
+  async deleteMessagesBefore(cid: string, seqThreshold: number, truncateTimestamp?: number): Promise<void> {
     const db = await this.openDB();
     return new Promise<void>((resolve, reject) => {
       const tx = db.transaction(STORE_MESSAGES, 'readwrite');
@@ -1102,7 +1102,16 @@ export class IndexedDBEncryptionStorage implements EncryptionStorageAdapter {
         const cursor = (event.target as IDBRequest<IDBCursorWithValue | null>).result;
         if (cursor) {
           const msg = cursor.value as StoredMessage;
-          if (typeof msg.msg_seq === 'number' && msg.msg_seq <= seqThreshold) {
+          const hasSeq = typeof msg.msg_seq === 'number' && msg.msg_seq > 0;
+          const msgCreatedAt = msg.created_at ? new Date(msg.created_at).getTime() : 0;
+          const shouldDeleteBySeq = hasSeq && msg.msg_seq! <= seqThreshold;
+          const shouldDeleteUnsequenced =
+            !hasSeq &&
+            (msg.type === 'signal' ||
+              (typeof truncateTimestamp === 'number' &&
+                Number.isFinite(truncateTimestamp) &&
+                (!Number.isFinite(msgCreatedAt) || msgCreatedAt <= truncateTimestamp)));
+          if (shouldDeleteBySeq || shouldDeleteUnsequenced) {
             cursor.delete();
           }
           cursor.continue();

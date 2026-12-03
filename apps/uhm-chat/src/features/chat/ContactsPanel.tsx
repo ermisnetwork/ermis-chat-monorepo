@@ -1,4 +1,4 @@
-import { useState, useMemo, useCallback } from 'react'
+import { useState, useMemo, useCallback, useEffect, useRef } from 'react'
 import { useTranslation } from 'react-i18next'
 import { ArrowLeft, Search, User } from 'lucide-react'
 import { Button } from '@/components/ui/button'
@@ -17,27 +17,69 @@ export function ContactsPanel({ onBack }: ContactsPanelProps) {
   const contacts = useContactChannels()
   const { client, setActiveChannel } = useChatCore()
   const [searchQuery, setSearchQuery] = useState('')
+  const refreshedIdsKeyRef = useRef<string>('')
+
+  const getOtherMember = useCallback(
+    (channel: Channel) => {
+      if (!client?.userID) return undefined
+      const members = Object.values(channel.state?.members || {})
+      return members.find((m) => (m.user_id || m.user?.id) !== client.userID)
+    },
+    [client?.userID],
+  )
+
+  const contactUserIdsKey = useMemo(() => {
+    if (!client?.userID) return ''
+    const ids = new Set<string>()
+    for (const channel of contacts) {
+      const other = getOtherMember(channel)
+      const otherId = other?.user_id || other?.user?.id
+      if (otherId) ids.add(otherId)
+    }
+    return Array.from(ids).sort().join(',')
+  }, [client?.userID, contacts, getOtherMember])
+
+  // Refresh contact profiles from the server so names/avatars updated while
+  // offline replace stale IndexedDB cached user entries immediately.
+  useEffect(() => {
+    if (!client || !contactUserIdsKey) return
+    if (refreshedIdsKeyRef.current === contactUserIdsKey) return
+    refreshedIdsKeyRef.current = contactUserIdsKey
+    const ids = contactUserIdsKey.split(',').filter(Boolean)
+    if (ids.length === 0) return
+    void client.getBatchUsers(ids).catch(() => {
+      if (refreshedIdsKeyRef.current === contactUserIdsKey) {
+        refreshedIdsKeyRef.current = ''
+      }
+    })
+  }, [client, contactUserIdsKey])
 
   // Get the display name for a contact channel (the other user's name)
   const getContactName = useCallback(
     (channel: Channel): string => {
       if (!client?.userID) return channel.data?.name || channel.cid
-      const members = Object.values(channel.state?.members || {})
-      const other = members.find((m) => m.user?.id !== client.userID)
-      return getUserDisplayName(other?.user, other?.user?.id || other?.user_id) || channel.data?.name || channel.cid
+      const other = getOtherMember(channel)
+      const otherId = other?.user_id || other?.user?.id
+      const liveUser = otherId && client.state?.users?.[otherId]
+        ? { ...other?.user, ...client.state.users[otherId] }
+        : other?.user
+      return getUserDisplayName(liveUser, otherId) || channel.data?.name || channel.cid
     },
-    [client?.userID],
+    [client, getOtherMember],
   )
 
   // Get the avatar URL for a contact channel
   const getContactImage = useCallback(
     (channel: Channel): string | undefined => {
       if (!client?.userID) return channel.data?.image as string | undefined
-      const members = Object.values(channel.state?.members || {})
-      const other = members.find((m) => m.user?.id !== client.userID)
-      return (other?.user?.avatar as string) || (channel.data?.image as string | undefined)
+      const other = getOtherMember(channel)
+      const otherId = other?.user_id || other?.user?.id
+      const liveUser = otherId && client.state?.users?.[otherId]
+        ? { ...other?.user, ...client.state.users[otherId] }
+        : other?.user
+      return (liveUser?.avatar as string) || (channel.data?.image as string | undefined)
     },
-    [client?.userID],
+    [client, getOtherMember],
   )
 
   // Filter → Sort → Group by first letter

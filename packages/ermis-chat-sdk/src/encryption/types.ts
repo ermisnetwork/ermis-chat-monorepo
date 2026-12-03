@@ -230,6 +230,7 @@ export interface MlsGroupGenerationMarker {
   current_epoch: number;
   status: 'active' | 'candidate' | 'historical';
   operation_id?: string;
+  welcome_created_at?: string;
   updated_at: number;
 }
 
@@ -542,7 +543,7 @@ export interface EncryptionStorageAdapter {
   /** Bulk display read; unresolved outgoing outcomes must retain sending/error presentation. */
   loadMessages?(messageIds: string[]): Promise<Map<string, StoredMessage>>;
   deleteMessage(messageId: string): Promise<void>;
-  deleteMessagesBefore(cid: string, seqThreshold: number): Promise<void>;
+  deleteMessagesBefore(cid: string, seqThreshold: number, truncateTimestamp?: number): Promise<void>;
   getMessages(cid: string, limit?: number): Promise<StoredMessage[]>;
   clearMessages(cid: string): Promise<void>;
 

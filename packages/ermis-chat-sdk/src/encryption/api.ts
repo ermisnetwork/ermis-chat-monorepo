@@ -974,7 +974,8 @@ export class E2eeClient<ErmisChatGenerics extends ExtendableGenerics = DefaultGe
     if (!data.operation_id || !(data.group_info instanceof Uint8Array) || !data.group_info.length) {
       throw Object.assign(new Error('External join requires an operation UUID and GroupInfo'), {code: 'client_upgrade_required'});
     }
-    return this._signedRequest(4, 'post', url, encodeExternalJoinRequest(data));
+    const body = encodeExternalJoinRequest(data);
+    return this._signedRequest(4, 'post', url, this.client._withProjectId?.(body) ?? body);
   }
 
   async getExternalJoinReceipt(channelType: string, channelId: string, operationId: string): Promise<ExternalJoinReceipt> {

@@ -3014,7 +3014,8 @@ export class ErmisChat<ErmisChatGenerics extends ExtendableGenerics = DefaultGen
     // Global sync also carries historical removals for E2EE channels. Apply
     // the same authenticated re-add check as MLS replay before clearing any
     // messages, cursor, or hydrated channel from a newer membership.
-    if (this.userID && this.encryptionManager?.isObsoleteMlsRemoval(cid, this.userID, removedEvent?.removed_at)) return;
+    if (removedEvent?.removal_type !== 'channel_deleted' && this.userID &&
+        this.encryptionManager?.isObsoleteMlsRemoval(cid, this.userID, removedEvent?.removed_at)) return;
     const channel = this.activeChannels[cid];
     const [fallbackType, fallbackId] = cid.split(':');
     const channelType = removedEvent?.channel_type || channel?.type || fallbackType;

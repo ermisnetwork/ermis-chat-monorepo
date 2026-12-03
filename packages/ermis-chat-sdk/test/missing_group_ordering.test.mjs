@@ -40,6 +40,42 @@ test('same-timestamp Add Commit before owned Welcome joins through real private 
   assert.equal((await h.s.loadScopeSyncCursor(h.cid)).event_id,h.welcome.event_id);
  }finally{await h.close();}
 });
+for (const owns of [true, false]) {
+ test(`foreground startup reads Welcome before fresh External Join (owned package: ${owns})`, async () => {
+  const h = await fixture(owns);
+  try {
+   const reads = [];
+   const scopeSync = h.api.scopeSync;
+   const externalJoin = h.api.externalJoin;
+   h.api.scopeSync = async (...args) => {
+    if (args[0][h.cid]) reads.push('scope');
+    return scopeSync(...args);
+   };
+   h.api.externalJoin = async (...args) => {
+    reads.push('join');
+    return externalJoin(...args);
+   };
+   h.m._generationRecoveryAttempted.add(h.cid);
+   const foreground = h.m._queueForegroundReadiness(h.cid);
+   await h.m.bootstrapKnownE2eeChannels({source: 'sync', prepareOnly: true, targetCids: [h.cid]});
+   assert.equal((await foreground).status, 'ready');
+   assert.equal(reads[0], 'scope');
+   assert.equal(h.posts(), owns ? 0 : 1);
+   assert.equal(h.m.getEpoch(h.cid), owns ? 1 : 2);
+   if (owns) {
+    assert.equal(h.giReads(), 0);
+    assert.equal((await h.s.loadScopeSyncCursor(h.cid)).event_id, h.welcome.event_id);
+    assert.equal((await h.s.loadWelcomeRecoveryCheckpoint(h.cid, h.device, h.welcome.event_id)).status, 'applied');
+   }
+   const message = h.g.create_message(h.p, h.i, new TextEncoder().encode('peer after startup'));
+   const clear = h.m.groups.get(h.cid).process_application_message(h.m.provider, message, undefined);
+   assert.equal(new TextDecoder().decode(clear.content), 'peer after startup');
+   clear.free();
+  } finally {
+   await h.close();
+  }
+ });
+}
 test('unowned Welcome after Add Commit reaches typed recovery and exactly one real External Join with peer decrypt',async()=>{
  const h=await fixture(false);try{
   const result=await h.m.ensureChannelReady('team',h.user,h.cid,{source:'open'});

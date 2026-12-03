@@ -3,6 +3,8 @@ export const EVENT_MAP = {
   'channel.deleted': true,
   'channel.truncate': true,
   'channel.truncate_for_me': true,
+  'chat_dm.deleted_for_everyone': true,
+  'chat_dm.deleted_for_me': true,
   'channel.updated': true,
   'channel.pinned': true,
   'channel.unpinned': true,

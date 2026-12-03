@@ -83,6 +83,8 @@ export function useChannelRowUpdates(channel: Channel, currentUserId?: string) {
     const subTruncate = channel.on('channel.truncate', handleUpdate);
     const subTruncateForMe = channel.on('channel.truncate_for_me', handleUpdate);
     const subTruncated = channel.on('channel.truncated' as any, handleUpdate);
+    const subDmDeletedEveryone = channel.on('chat_dm.deleted_for_everyone' as any, handleUpdate);
+    const subDmDeletedMe = channel.on('chat_dm.deleted_for_me' as any, handleUpdate);
     const client = channel.getClient();
     const sub15 = client.on('e2ee.message_decrypted' as any, handleE2eePreviewUpdate);
     const sub16 = client.on('e2ee.local_messages_loaded' as any, handleE2eePreviewUpdate);
@@ -123,6 +125,8 @@ export function useChannelRowUpdates(channel: Channel, currentUserId?: string) {
       subTruncate.unsubscribe();
       subTruncateForMe.unsubscribe();
       subTruncated.unsubscribe();
+      subDmDeletedEveryone.unsubscribe();
+      subDmDeletedMe.unsubscribe();
       sub15.unsubscribe();
       sub16.unsubscribe();
       sub17.unsubscribe();

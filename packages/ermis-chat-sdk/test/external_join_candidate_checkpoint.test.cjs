@@ -82,6 +82,113 @@ async function fixture() {
 }
 const join = f => f.m.joinExternal('team',f.cid.slice(5),f.cid);
 
+test('MLS membership reads preserve the host project routing and request no messages', async () => {
+  const {ErmisChat} = require('../dist/index.cjs');
+  for (const selfHosted of [false, true]) {
+    const client = new ErmisChat('api-key', 'project-id', 'http://fixture.invalid', {selfHosted, browser: false});
+    const manager = new EncryptionManager();
+    manager.client = client;
+    client.post = async (url, payload) => {
+      assert.equal(url, 'http://fixture.invalid/channels/team/project-id:rejoin/query');
+      assert.deepEqual(payload, {state: true, watch: false, messages: {limit: 0},
+        ...(selfHosted ? {} : {project_id: 'project-id'})});
+    };
+    await manager._queryMlsMembership('team', 'project-id:rejoin');
+  }
+});
+
+test('legacy External Join re-invites twice through Welcome while External Join returns 503', async () => {
+  const f = await fixture();
+  let receiver = f.m;
+  try {
+    const submit = f.api.externalJoin;
+    f.api.externalJoin = async (...args) => {
+      await submit(...args);
+      f.group.process_message(f.a, args[2].commit);
+    };
+    await join(f);
+    assert.equal(f.post(), 1);
+    assert.equal((await f.storage.loadExternalJoinReceipt(f.cid)).operation_id, f.body().operation_id);
+    assert.equal(receiver.getEpoch(f.cid), 1);
+
+    let blockedAttempts = 0;
+    f.api.externalJoin = async () => {
+      blockedAttempts++;
+      throw Object.assign(new Error('fixture External Join unavailable'), {response: {status: 503}});
+    };
+    let membership;
+    const channel = {cid: f.cid, data: {mls_enabled: true}, state: {members: {}}};
+    const host = {
+      baseURL: 'http://fixture.invalid', activeChannels: {[f.cid]: channel}, dispatchEvent() {},
+      _withProjectId: payload => ({...payload, project_id: 'rejoin-fixture-project'}),
+      post: async (_url, payload) => {
+        assert.equal(payload.project_id, 'rejoin-fixture-project');
+        return {membership, channel: {cid: f.cid, mls_enabled: true, e2ee: {group_generation: 0, epoch: Number(f.group.epoch())}}};
+      },
+    };
+    const reopen = async () => {
+      const next = await f.manager();
+      Object.assign(next, {client: host, e2eeClient: f.api});
+      await next._restoreGroupsLocally();
+      return next;
+    };
+    receiver.client = host;
+
+    for (let cycle = 0; cycle < 2; cycle++) {
+      const previousLeaves = f.group.members_by_user_id(f.user);
+      assert.equal(previousLeaves.length, 1);
+      f.group.remove_members(f.a, f.alice, Uint32Array.from(previousLeaves, leaf => leaf.index));
+      previousLeaves.forEach(leaf => leaf.free());
+      f.group.merge_pending_commit(f.a);
+      await receiver.leaveGroup(f.cid);
+      assert.equal((await f.storage.loadGroupState(f.cid)).status, 'historical');
+      assert.equal(receiver.groups.has(f.cid), false);
+
+      const keyPackage = receiver.identity.key_package(receiver.provider);
+      await receiver._persistProviderStrict();
+      const added = f.group.add_members(f.a, f.alice, [keyPackage]);
+      f.group.merge_pending_commit(f.a);
+      const tree = f.group.export_ratchet_tree();
+      const ratchetTree = tree.to_bytes();
+      tree.free();
+      const epoch = Number(f.group.epoch());
+      const eventId = crypto.randomUUID();
+      const createdAt = new Date(Date.now() + cycle * 1000).toISOString();
+      const acceptance = {
+        version: 1, event_id: eventId, cid: f.cid, group_generation: 0, epoch,
+        accepted_at: Math.floor(Date.parse(createdAt) / 1000),
+        payload_sha256: sha256Hex(added.welcome), provenance: 'bellboy_transition_v1',
+      };
+      const welcome = {
+        type: 'protocol', cid: f.cid, created_at: createdAt, event_id: eventId,
+        data: {type: 'welcome', event_id: eventId, epoch, group_generation: 0, welcome: added.welcome,
+          ratchet_tree: ratchetTree, target_user_ids: [f.user], target_device_ids: [f.device], acceptance_context: acceptance},
+      };
+      membership = {user_id: f.user, channel_role: 'member', created_at: createdAt};
+      channel.state = {membership, members: {[f.user]: membership}};
+      f.api.scopeSync = async () => ({channels: {[f.cid]: {events: [welcome], has_more: false}}});
+      if (cycle === 0) receiver = await reopen();
+      const boundary = {created_at: createdAt, event_id: '00000000-0000-0000-0000-000000000000'};
+      const applied = await receiver._syncChannelFromCursor(f.cid, boundary);
+      assert.equal(applied.status, 'ready');
+      assert.equal((await f.storage.loadScopeSyncCursor(f.cid)).event_id, eventId);
+      assert.equal((await f.storage.loadWelcomeRecoveryCheckpoint(f.cid, f.device, eventId)).status, 'applied');
+
+      receiver = await reopen();
+      assert.equal(receiver.getEpoch(f.cid), epoch);
+      const plain = new TextEncoder().encode(`first peer message after re-invite ${cycle + 1}`);
+      const encrypted = f.group.create_message(f.a, f.alice, plain);
+      const received = receiver.groups.get(f.cid).process_application_message(receiver.provider, encrypted);
+      assert.deepEqual(received.content, plain);
+      received.free();
+      assert.equal(f.group.members_by_user_id(f.user).length, 1);
+    }
+    assert.equal(blockedAttempts, 0);
+  } finally {
+    await f.storage.close();
+  }
+});
+
 test('returning active member joins the authoritative next group, resumes failed replay and can exchange messages', async () => {
   const f = await fixture();
   try {
@@ -246,6 +353,39 @@ test('HTTP receipt codec preserves operation UUID/context and decodes public Gro
   await assert.rejects(api.getExternalJoinReceipt('team','fixture','../wrong'));assert.equal(calls.length,1);
 });
 
+test('External Join routes hosted requests before proof signing and preserves the operation payload', async () => {
+  const { ErmisChat } = require('../dist/index.cjs');
+  const project = crypto.randomUUID();
+  const intent = {
+    operation_id: crypto.randomUUID(), commit: Uint8Array.of(1, 2, 3),
+    group_info: Uint8Array.of(4, 5), group_id: Uint8Array.of(6, 7),
+    epoch: 9, group_generation: 2,
+  };
+  for (const selfHosted of [false, true]) {
+    const host = 'https://bellboy.test';
+    const client = new ErmisChat('fixture', project, host, {selfHosted});
+    const calls = [];
+    client.doAxiosRequest = async (...args) => { calls.push(args); return {}; };
+    const api = new E2eeClient(client, () => ({
+      userId: 'fixture', projectId: project, deviceId: 'device', identity: {},
+      assertCurrent() {}, assertRegistrationCurrent() {}, async verifyDurable() {},
+    }));
+
+    await api.externalJoin('team', 'fixture', intent);
+    assert.equal(calls.length, 1);
+    const [method, url, body, options] = calls[0];
+    assert.equal(method, 'post');
+    assert.equal(url, host + '/v1/e2ee/channels/team/fixture/external_join');
+    assert.deepEqual(body, {
+      operation_id: intent.operation_id, commit: 'AQID', group_info: 'BAU=',
+      group_id: 'Bgc=', epoch: 9, group_generation: 2,
+      ...(selfHosted ? {} : {project_id: project}),
+    });
+    assert.ok(options.__mlsRequestProof);
+    assert.ok(!Object.hasOwn(intent, 'project_id'));
+  }
+});
+
 async function welcomeFixture(owned = false) {
   const f = await fixture();
   const inviteeProvider = owned ? f.m.provider : new f.wasm.Provider();
@@ -262,6 +402,52 @@ async function welcomeFixture(owned = false) {
   return {...f,protocol,event:{type:'protocol',cid:f.cid,created_at:createdAt,event_id:eventId,data:protocol},
     options:{acceptanceContext:context,acceptanceEnvelope:envelope},cursor:{created_at:createdAt,event_id:eventId}};
 }
+
+test('a pending teammate does not consume Welcome before a peer device accepts', async () => {
+  const f = await welcomeFixture(true);
+  try {
+    const pending = {user_id: f.user, channel_role: 'pending'};
+    let current = pending;
+    f.m.client = {baseURL: 'https://qa.invalid', activeChannels: {[f.cid]: {state: {membership: pending}}},
+      post: async () => ({channel: {cid: f.cid, mls_enabled: true}, membership: current})};
+    const start = {created_at: '2026-10-08T00:00:00Z', event_id: 'before-welcome'};
+    const before = sha256Hex(f.m.provider.to_bytes());
+    const deferred = await f.m._processChannelEvents(f.cid, [f.event], start);
+    assert.equal(deferred.processedEvents, 0);
+    assert.deepEqual(deferred.processedEventCursor, start);
+    assert.equal(sha256Hex(f.m.provider.to_bytes()), before);
+    assert.equal(f.m.groups.has(f.cid), false);
+    current = {...pending, channel_role: 'member'};
+    const applied = await f.m._processChannelEvents(f.cid, [f.event], start);
+    assert.equal(applied.processedEvents, 1);
+    assert.deepEqual(applied.processedEventCursor, f.cursor);
+    assert.equal(f.m.getEpoch(f.cid), 1);
+  } finally {
+    await f.storage.close();
+  }
+});
+
+test('a tombstone retires only the older installed Welcome and leaves the new invitation', async () => {
+  const f = await welcomeFixture(true);
+  try {
+    await f.m.processMlsWelcome(f.cid, f.protocol, f.options, f.cursor);
+    const welcomedAt = Date.parse(f.cursor.created_at);
+    const channel = {cid: f.cid, state: {membership: {user_id: f.user, channel_role: 'pending',
+      created_at: new Date(welcomedAt + 2000).toISOString()}}};
+    const activeChannels = {[f.cid]: channel};
+    f.m.client = {baseURL: 'https://qa.invalid', activeChannels};
+    const olderRemoval = {cid: f.cid, event_id: crypto.randomUUID(), removed_at: new Date(welcomedAt - 1000).toISOString()};
+    await f.m._processRemovedChannelTombstone(olderRemoval);
+    assert.equal(f.m.getEpoch(f.cid), 1);
+    const removal = {...olderRemoval, event_id: crypto.randomUUID(), removed_at: new Date(welcomedAt + 1000).toISOString()};
+    await f.m._processRemovedChannelTombstone(removal);
+    assert.equal(f.m.groups.has(f.cid), false);
+    assert.equal(f.m._groupGenerations.get(f.cid).status, 'historical');
+    assert.equal(activeChannels[f.cid], channel);
+  } finally {
+    await f.storage.close();
+  }
+});
 
 test('typed failed Welcome freezes history; exact accepted activation atomically supersedes it and restart can advance', async () => {
   const f=await welcomeFixture(),start={created_at:'2026-10-08T00:00:00Z',event_id:'before-welcome'};
@@ -392,6 +578,37 @@ test('canonical head rejection journals before dropping only that candidate, wit
   const restarted=await f.manager();await restarted._restoreGroupsLocally();assert.equal(restarted._externalJoinCandidates.has(f.cid),false);
   assert.equal((await f.storage.loadExternalJoinRejectionCheckpoint(f.cid,job.body.operation_id)).commit_sha256,job.commit_sha256);
   await f.storage.close();
+});
+
+test('a verified head conflict revalidates membership and replaces the candidate once using the fresh head', async () => {
+  const f = await fixture();
+  try {
+    let queries = 0;
+    f.m.client = {baseURL: 'https://qa.invalid', post: async (url) => {
+      queries++;
+      assert.ok(url.endsWith('/query'));
+      return {channel: {cid: f.cid, mls_enabled: true}, membership: {user_id: f.user, channel_role: 'member'}};
+    }};
+    f.hide(true);
+    await assert.rejects(join(f), e => e.code === 'transport_unknown');
+    const previous = await f.storage.loadExternalJoinCandidateCheckpoint(f.cid);
+    const concurrentDevice = new f.wasm.Identity(f.a, 'concurrent-device');
+    f.group.add_members(f.a, f.alice, [concurrentDevice.key_package(f.a)]);
+    f.group.merge_pending_commit(f.a);
+    f.setReceipt(op => op === previous.body.operation_id
+      ? rejected(f, previous)
+      : op === f.body()?.operation_id ? f.accepted(f.body()) : f.unknown(op));
+    const [a, b] = await Promise.all([join(f), join(f)]);
+    assert.equal(a.epoch, Number(f.group.epoch()) + 1);
+    assert.deepEqual(a, b);
+    assert.equal(queries, 1);
+    assert.equal(f.post(), 2);
+    assert.notEqual(f.body().operation_id, previous.body.operation_id);
+    assert.equal(await f.storage.loadExternalJoinCandidateCheckpoint(f.cid), null);
+    assert.equal((await f.storage.loadExternalJoinRejectionCheckpoint(f.cid, previous.body.operation_id)).state, 'rejected');
+  } finally {
+    await f.storage.close();
+  }
 });
 
 test('tampered/future/unknown rejection cannot erase private candidate or advance cursor', async () => {
