@@ -3965,7 +3965,7 @@ export class Channel<ErmisChatGenerics extends ExtendableGenerics = DefaultGener
 
           channelState.members[event.member.user_id] = event.member;
 
-          if (event.member.user?.id === this.getClient().user?.id) {
+          if (event.member.user_id === (this.getClient().userID || this.getClient().user?.id)) {
             channelState.membership = event.member;
           }
         }
@@ -5192,7 +5192,7 @@ export class Channel<ErmisChatGenerics extends ExtendableGenerics = DefaultGener
             event.member.user = event.member.user || (event as any).sender || event.user;
             channelState.members[event.member.user_id] = event.member;
 
-            if (event.member.user?.id === this._client.user?.id) {
+            if (event.member.user_id === (this._client.userID || this._client.user?.id)) {
               channelState.membership = event.member;
             }
           }

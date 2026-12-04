@@ -846,8 +846,9 @@ export function ChatPage() {
     const notifiedDeletedCids = new Set<string>();
 
     const handleChannelExit = (event: SdkEvent) => {
-      // In member.removed, event.user is the actor, event.member.user_id is the target.
-      const isTargetMe = event.member?.user_id === client.userID;
+      // In member.removed, event.member.user_id is the target; self-leave may only populate event.user.id.
+      const removedUserId = event.member?.user_id || event.user?.id;
+      const isTargetMe = event.type === 'member.removed' && removedUserId === client.userID;
       const isDelete = event.type === 'channel.deleted' || event.type === 'notification.channel_deleted';
       const eventCid =
         event.cid ||

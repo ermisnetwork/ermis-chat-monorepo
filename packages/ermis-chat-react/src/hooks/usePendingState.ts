@@ -79,18 +79,37 @@ export function usePendingState(channel: Channel | null | undefined, currentUser
       setInviteUpdateCount(c => c + 1);
     };
 
+    const handleMembershipChange = (event: Record<string, unknown>) => {
+      const eventCid =
+        event.cid ||
+        (event.channel as Record<string, unknown>)?.cid ||
+        (event.channel_id ? `${event.channel_type}:${event.channel_id}` : undefined);
+
+      if (eventCid !== channel.cid) return;
+
+      // Re-evaluate pending state on re-invite / membership updates without coercing 'pending' to 'member'.
+      setIsPending(checkPending());
+      setInviteUpdateCount(c => c + 1);
+    };
+
     const client = channel.getClient();
     const sub1 = client.on('notification.invite_accepted', handleInviteAction);
     const sub2 = client.on('notification.invite_rejected', handleInviteAction);
     const sub3 = client.on('notification.invite_messaging_skipped', handleInviteAction);
     // Public channel join sends 'member.joined' instead of 'notification.invite_accepted'
     const sub4 = client.on('member.joined', handleInviteAction);
+    const sub5 = client.on('member.added', handleMembershipChange);
+    const sub6 = client.on('member.updated', handleMembershipChange);
+    const sub7 = client.on('notification.added_to_channel', handleMembershipChange);
 
     return () => {
       sub1.unsubscribe();
       sub2.unsubscribe();
       sub3.unsubscribe();
       sub4.unsubscribe();
+      sub5.unsubscribe();
+      sub6.unsubscribe();
+      sub7.unsubscribe();
     };
   }, [channel, currentUserId]);
 
