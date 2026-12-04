@@ -4176,17 +4176,19 @@ export class Channel<ErmisChatGenerics extends ExtendableGenerics = DefaultGener
           const user = getUserInfo(event.member.user_id, users);
           event.member.user = user;
 
-          if (event.member.user_id === this.getClient().user?.id) {
+          const currentUserId = this.getClient().userID || this.getClient().user?.id;
+          const previousRole = channelState.members[event.member.user_id]?.channel_role;
+          // When a member accepts an invite, ensure their role is updated from "pending" to "member"
+          // before attaching the membership object read by MLS ownership guards.
+          if (event.member.channel_role === 'pending') {
+            event.member.channel_role = 'member';
+          }
+          if (event.member.user_id === currentUserId) {
             channelState.membership = event.member;
             this.state.membership = event.member;
           }
 
-          const previousRole = channelState.members[event.member.user_id]?.channel_role;
           channelState.members[event.member.user_id] = event.member;
-          // When a member accepts an invite, ensure their role is updated from "pending" to "member"
-          if (channelState.members[event.member.user_id]?.channel_role === 'pending') {
-            channelState.members[event.member.user_id].channel_role = 'member';
-          }
           const isJoined = (role?: string) => role != null && ['owner', 'moder', 'member'].includes(role);
           const previousCount = Number(channel.data?.member_count) || 0;
           const knownJoined = Object.values(channelState.members).filter(member => isJoined(member.channel_role)).length;
@@ -4197,6 +4199,7 @@ export class Channel<ErmisChatGenerics extends ExtendableGenerics = DefaultGener
           const stringRoster = channel.data?.members?.some(member => typeof member === 'string');
           channel.data = {
             ...channel.data,
+            ...(event.mls_enabled === true ? { mls_enabled: true } : {}),
             member_count: count,
             members: stringRoster ? [...(roster ?? []), event.member.user_id] : [...(roster ?? []), event.member],
           } as ChannelAPIResponse<ErmisChatGenerics>['channel'];
@@ -4207,25 +4210,49 @@ export class Channel<ErmisChatGenerics extends ExtendableGenerics = DefaultGener
           if (
             (event.mls_enabled ?? this._isEffectiveE2ee()) &&
             encryptionMgrAccept?.initialized &&
-            event.member.user_id === this.getClient().user?.id &&
+            event.member.user_id === currentUserId &&
             this.cid
           ) {
-            encryptionMgrAccept
-              .ensureChannelReady(this.type, this.id, this.cid, { source: 'invite_accepted' })
-              .then(async () => {
-                if (!encryptionMgrAccept.isRecoveryVaultUnlocked()) return;
-                await encryptionMgrAccept.repairRecoveryChannel(this.type, this.id, { mode: 'recheck_channel' });
-              })
-              .catch((err: unknown) => {
-                this.getClient().logger(
-                  'error',
-                  '[Encryption Event] Failed to prepare recovery after invite_accepted',
-                  {
-                    err,
-                    cid: this.cid,
-                  },
-                );
-              });
+            const runInviteAcceptedReady = (allowRetry: boolean): Promise<void> =>
+              encryptionMgrAccept
+                .ensureChannelReady(this.type, this.id, this.cid, { source: 'invite_accepted' })
+                .then(async () => {
+                  if (!encryptionMgrAccept.isRecoveryVaultUnlocked()) return;
+                  await encryptionMgrAccept.repairRecoveryChannel(this.type, this.id, { mode: 'recheck_channel' });
+                })
+                .catch((err: unknown) => {
+                  const code = (err as { code?: string } | null)?.code;
+                  const activeUserId = this.getClient().userID || this.getClient().user?.id;
+                  const currentRole = (this.state.membership as { channel_role?: string } | undefined)?.channel_role;
+                  const canRetryAfterMembershipReadSetUpdate =
+                    allowRetry &&
+                    code === 'recovery_scope_changed' &&
+                    this.getClient().encryptionManager === encryptionMgrAccept &&
+                    encryptionMgrAccept.initialized &&
+                    this.getClient().activeChannels?.[this.cid] === this &&
+                    activeUserId === event.member?.user_id &&
+                    Boolean(currentRole) &&
+                    !['pending', 'rejected', 'skipped'].includes(currentRole!) &&
+                    !(this.state.membership as { banned?: boolean } | undefined)?.banned &&
+                    !(this.state.membership as { blocked?: boolean } | undefined)?.blocked &&
+                    !encryptionMgrAccept.ownsE2eeGroup?.(this.cid);
+                  if (canRetryAfterMembershipReadSetUpdate) {
+                    return new Promise<void>((resolve) => {
+                      setTimeout(() => {
+                        void runInviteAcceptedReady(false).finally(resolve);
+                      }, 0);
+                    });
+                  }
+                  this.getClient().logger(
+                    'error',
+                    '[Encryption Event] Failed to prepare recovery after invite_accepted',
+                    {
+                      err,
+                      cid: this.cid,
+                    },
+                  );
+                });
+            void runInviteAcceptedReady(true);
           }
         }
         break;

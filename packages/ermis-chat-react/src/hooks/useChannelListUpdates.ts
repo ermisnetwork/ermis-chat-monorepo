@@ -264,11 +264,25 @@ export function useChannelListUpdates(
           if (eventCid && event.member) {
             const targetChannel = prev.find((c) => c.cid === eventCid);
             if (targetChannel && targetChannel.state) {
-              // Channel already in list — just update membership for re-grouping
-              targetChannel.state.membership = {
-                ...targetChannel.state.membership,
-                ...event.member,
-              } as unknown as Record<string, unknown>;
+              // Avoid cloning membership when the SDK already applied the exact
+              // event.member, so active MLS ownership guards stay valid.
+              const current = targetChannel.state.membership as Record<string, unknown> | undefined;
+              const incoming = event.member as Record<string, unknown>;
+              const normalizedRole = incoming.channel_role === 'pending' ? 'member' : incoming.channel_role;
+              const alreadySynced =
+                current != null &&
+                (current.user_id || (current.user as Record<string, unknown> | undefined)?.id) === updatedUserId &&
+                current.channel_role === normalizedRole &&
+                current.created_at === incoming.created_at &&
+                Boolean(current.banned) === Boolean(incoming.banned) &&
+                Boolean(current.blocked) === Boolean(incoming.blocked);
+              if (!alreadySynced) {
+                targetChannel.state.membership = {
+                  ...current,
+                  ...incoming,
+                  ...(normalizedRole ? { channel_role: normalizedRole } : {}),
+                } as unknown as Record<string, unknown>;
+              }
             }
           }
           return [...prev];
@@ -281,6 +295,23 @@ export function useChannelListUpdates(
           const existingChannel = client.activeChannels[eventCid];
           if (existingChannel && isGroupChannel(existingChannel) && existingChannel.data?.topics_enabled) {
             existingChannel.watch().then(() => {
+              // Re-watching replaces channel.state.membership via _initializeState(),
+              // retiring any earlier invite_accepted MLS owner. Start a fresh bounded join.
+              const mgr = (client as any).encryptionManager;
+              if (
+                ((event as Record<string, unknown>).mls_enabled === true || existingChannel.data?.mls_enabled === true) &&
+                mgr?.initialized &&
+                existingChannel.cid &&
+                !mgr.ownsE2eeGroup?.(existingChannel.cid)
+              ) {
+                void mgr
+                  .ensureChannelReady(existingChannel.type, existingChannel.id, existingChannel.cid, {
+                    source: 'invite_accepted',
+                  })
+                  .catch((err: unknown) => {
+                    console.error('Failed to ensure E2EE channel ready after topic re-watch:', err);
+                  });
+              }
               // Notify React hooks (useTopicGroupUpdates) that topics have been loaded
               existingChannel._callChannelListeners({
                 type: 'channel.updated',
@@ -296,23 +327,48 @@ export function useChannelListUpdates(
         }
 
         // If the channel is NOT in the list yet (e.g. user just joined a public channel
-        // from search), add it — same logic as handleChannelCreated
+        // from search, or another device accepted an invite before this tab hydrated it),
+        // add it — parsing channel_type/channel_id from eventCid when omitted by Bellboy.
         if (eventCid) {
           setChannels((prev) => {
             if (prev.some((c) => c.cid === eventCid)) return prev; // already in list
-            const type = event.channel?.type || (event as Record<string, unknown>).channel_type;
-            const id = event.channel?.id || (event as Record<string, unknown>).channel_id;
+            const colonIdx = eventCid.indexOf(':');
+            const parsedType = colonIdx > 0 ? eventCid.slice(0, colonIdx) : undefined;
+            const parsedId = colonIdx > 0 && colonIdx < eventCid.length - 1 ? eventCid.slice(colonIdx + 1) : undefined;
+            const type = event.channel?.type || (event as Record<string, unknown>).channel_type || parsedType;
+            const id = event.channel?.id || (event as Record<string, unknown>).channel_id || parsedId;
             if (!type || !id) return prev;
             const channelInstance = client.channel(type as string, id as string);
-            if (channelInstance.state) {
-              channelInstance.state.membership = {
-                ...channelInstance.state.membership,
-                ...event.member,
-              } as unknown as Record<string, unknown>;
+            if (channelInstance.state && event.member) {
+              const current = channelInstance.state.membership as Record<string, unknown> | undefined;
+              const incoming = event.member as Record<string, unknown>;
+              const normalizedRole = incoming.channel_role === 'pending' ? 'member' : incoming.channel_role;
+              if (current?.channel_role !== normalizedRole || current?.created_at !== incoming.created_at) {
+                channelInstance.state.membership = {
+                  ...current,
+                  ...incoming,
+                  ...(normalizedRole ? { channel_role: normalizedRole } : {}),
+                } as unknown as Record<string, unknown>;
+              }
             }
-            // Watch if not initialized so we get full state
+            // Watch if not initialized so we get full state, then ensure MLS Welcome join
             if (!channelInstance.initialized) {
-              channelInstance.watch().catch(() => {});
+              channelInstance.watch().then(() => {
+                const mgr = (client as any).encryptionManager;
+                if (
+                  ((event as Record<string, unknown>).mls_enabled === true || channelInstance.data?.mls_enabled === true) &&
+                  mgr?.initialized &&
+                  channelInstance.cid &&
+                  !mgr.ownsE2eeGroup?.(channelInstance.cid)
+                ) {
+                  void mgr
+                    .ensureChannelReady(channelInstance.type, channelInstance.id, channelInstance.cid, {
+                      source: 'invite_accepted',
+                    })
+                    .catch(() => {});
+                }
+                setChannels((p) => [...p]);
+              }).catch(() => {});
             }
             return [channelInstance, ...prev];
           });

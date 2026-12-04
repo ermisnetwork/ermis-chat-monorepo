@@ -107,13 +107,13 @@ export const UhmMessageInput: React.FC<UhmMessageInputProps> = ({
       .map(type => client.on(type as any, update));
     subscriptions.push(client.on('e2ee.initialized' as any, observeLocalState));
     observeLocalState();
-    if (activeChannel?.cid) client.prioritizeChannelReadiness(activeChannel.cid);
+    if (activeChannel?.cid && !isPending) client.prioritizeChannelReadiness(activeChannel.cid);
     return () => {
       disposed = true;
       localState?.unsubscribe();
       subscriptions.forEach(subscription => subscription.unsubscribe());
     };
-  }, [client, client.userID, activeChannel?.cid, activeChannel?.initialized, encrypted, scope]);
+  }, [client, client.userID, activeChannel?.cid, activeChannel?.initialized, encrypted, scope, isPending]);
 
   const [keywordError, setKeywordError] = useState<string | null>(null);
   const [errorType, setErrorType] = useState<'maxChars' | 'links' | null>(null);

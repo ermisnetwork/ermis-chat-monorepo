@@ -1745,8 +1745,54 @@ export class ErmisChat<ErmisChatGenerics extends ExtendableGenerics = DefaultGen
       }
     }
     if (event.type === 'notification.invite_accepted') {
-      // NOTE: Re-watching team channels to load topics is handled by the React UI layer
-      // (useChannelListUpdates) which also triggers necessary React re-renders.
+      // If another device accepted an invite for a channel not yet registered in
+      // activeChannels (Bellboy sends cid without channel_type/channel_id), watch
+      // it after listeners finish and join its MLS group via Welcome.
+      const acceptedUserId = event.member?.user_id || event.member?.user?.id;
+      const acceptedCid = event.cid;
+      if (acceptedUserId === this.userID && acceptedCid && !this.activeChannels[acceptedCid]) {
+        const colonIdx = acceptedCid.indexOf(':');
+        if (colonIdx > 0 && colonIdx < acceptedCid.length - 1) {
+          const channelType = event.channel_type || acceptedCid.slice(0, colonIdx);
+          const channelId = event.channel_id || acceptedCid.slice(colonIdx + 1);
+          postListenerCallbacks.push(() => {
+            const c = this.channel(channelType, channelId);
+            const prepareAcceptedChannel = () => {
+              const mgr = this.encryptionManager;
+              const isE2ee =
+                event.mls_enabled === true ||
+                c.data?.mls_enabled === true ||
+                (typeof c.data?.parent_cid === 'string' &&
+                  c.data?.gate !== true &&
+                  this.activeChannels[c.data.parent_cid]?.data?.mls_enabled === true);
+              if (
+                isE2ee &&
+                mgr?.initialized &&
+                this.activeChannels[c.cid] === c &&
+                !mgr.ownsE2eeGroup?.(c.cid)
+              ) {
+                void mgr
+                  .ensureChannelReady(c.type, c.id, c.cid, { source: 'invite_accepted' })
+                  .catch((err: unknown) => {
+                    this.logger('error', '[Encryption Event] Failed to join channel after remote invite_accepted', {
+                      err,
+                      cid: c.cid,
+                    });
+                  });
+              }
+            };
+            if (!c.initialized) {
+              c.watch()
+                .then(prepareAcceptedChannel)
+                .catch((err) => {
+                  this.logger('error', 'Failed to watch channel after notification.invite_accepted', { err, event });
+                });
+            } else {
+              prepareAcceptedChannel();
+            }
+          });
+        }
+      }
     }
 
     if (event.type === 'member.added') {

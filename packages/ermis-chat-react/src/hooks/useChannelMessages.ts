@@ -586,6 +586,9 @@ export function useChannelMessages({
               requestAnimationFrame(() => handle.scrollTo(savedOffset));
             }
           }
+          // Background re-query replaces channel.state.membership via _initializeState(),
+          // retiring any open-time ensureChannelReady() that raced with it.
+          ensureE2eeChannelReady();
           setReadState({ ...activeChannel.state.read });
         })
         .catch((err: any) => {

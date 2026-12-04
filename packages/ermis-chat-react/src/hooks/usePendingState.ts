@@ -31,13 +31,26 @@ export function usePendingState(channel: Channel | null | undefined, currentUser
     setIsPending(checkPending());
 
     const defensiveUpdateState = (event: Record<string, unknown>) => {
-      // The SDK does not aggressively mutate local state for all events,
-      // so we manually map the incoming `member` data onto the channel state so `checkPending` sees it.
+      // Avoid replacing channel.state.membership when the SDK already applied
+      // the same membership update, preserving in-flight MLS ownership guards.
       if (event.member && channel.state && channel.state.membership) {
-        channel.state.membership = {
-          ...channel.state.membership,
-          ...(event.member as Record<string, unknown>),
-        } as unknown as Record<string, unknown>;
+        const current = channel.state.membership as Record<string, unknown>;
+        const incoming = event.member as Record<string, unknown>;
+        const normalizedRole = incoming.channel_role === 'pending' ? 'member' : incoming.channel_role;
+        const alreadySynced =
+          (current.user_id || (current.user as Record<string, unknown> | undefined)?.id) ===
+            (incoming.user_id || (incoming.user as Record<string, unknown> | undefined)?.id) &&
+          current.channel_role === normalizedRole &&
+          current.created_at === incoming.created_at &&
+          Boolean(current.banned) === Boolean(incoming.banned) &&
+          Boolean(current.blocked) === Boolean(incoming.blocked);
+        if (!alreadySynced) {
+          channel.state.membership = {
+            ...current,
+            ...incoming,
+            ...(normalizedRole ? { channel_role: normalizedRole } : {}),
+          } as unknown as Record<string, unknown>;
+        }
       }
     };
 
