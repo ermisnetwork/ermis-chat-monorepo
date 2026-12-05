@@ -491,7 +491,17 @@ export function useChannelMessages({
         });
     };
 
-    const ensureE2eeChannelReady = () => {
+    let ensureReadyRetryTimer: ReturnType<typeof setTimeout> | null = null;
+    const OPEN_READSET_RETRY_DELAYS_MS = [50, 150, 300, 600, 1000];
+    const clearEnsureReadyRetry = () => {
+      if (ensureReadyRetryTimer !== null) {
+        clearTimeout(ensureReadyRetryTimer);
+        ensureReadyRetryTimer = null;
+      }
+    };
+
+    const ensureE2eeChannelReady = (retryAttempt = 0) => {
+      clearEnsureReadyRetry();
       if (
         !isCurrentEffect() ||
         !isE2eeChannel(activeChannel, client) ||
@@ -499,14 +509,42 @@ export function useChannelMessages({
         !activeChannel.cid
       )
         return;
-      if (isInactiveInviteRole(activeChannel.state?.membership?.channel_role as string)) return;
-      client.encryptionManager
+      const membership = activeChannel.state?.membership as
+        | { channel_role?: string; banned?: boolean; blocked?: boolean }
+        | undefined;
+      if (isInactiveInviteRole(membership?.channel_role) || membership?.banned || membership?.blocked) return;
+      const mgr = client.encryptionManager;
+      const scopeCid = (activeChannel.data?.parent_cid as string | undefined) || activeChannel.cid;
+      mgr
         .ensureChannelReady(activeChannel.type, activeChannel.id, activeChannel.cid, { source: 'open' })
         .then(() => {
           if (isCurrentEffect()) syncMessagesWithCache({ includeStoredWindow: true });
         })
         .catch((err: any) => {
-          if (isCurrentEffect()) console.warn('[E2EE] Failed to ensure channel ready', err);
+          if (!isCurrentEffect()) return;
+          const delayMs = OPEN_READSET_RETRY_DELAYS_MS[retryAttempt];
+          const latestMembership = activeChannel.state?.membership as
+            | { channel_role?: string; banned?: boolean; blocked?: boolean }
+            | undefined;
+          const canRetryAfterReadSetChurn =
+            delayMs !== undefined &&
+            err?.code === 'recovery_scope_changed' &&
+            client.encryptionManager === mgr &&
+            mgr.initialized &&
+            client.activeChannels?.[activeChannel.cid] === activeChannel &&
+            !isInactiveInviteRole(latestMembership?.channel_role) &&
+            !latestMembership?.banned &&
+            !latestMembership?.blocked &&
+            mgr.getE2eeState?.(scopeCid)?.state !== 'ready';
+          if (canRetryAfterReadSetChurn) {
+            clearEnsureReadyRetry();
+            ensureReadyRetryTimer = setTimeout(() => {
+              ensureReadyRetryTimer = null;
+              ensureE2eeChannelReady(retryAttempt + 1);
+            }, delayMs);
+            return;
+          }
+          console.warn('[E2EE] Failed to ensure channel ready', err);
         });
     };
 
@@ -906,6 +944,7 @@ export function useChannelMessages({
 
     return () => {
       disposed = true;
+      clearEnsureReadyRetry();
       e2eeCacheSyncVersion += 1;
       setChannelE2eeRepairing(effectCid, false);
       sub1.unsubscribe();

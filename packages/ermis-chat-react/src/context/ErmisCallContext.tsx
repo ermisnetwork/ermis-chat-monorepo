@@ -1,9 +1,17 @@
 import React from 'react';
 import { CallStatus, type ErmisCallNode, type UserCallInfo } from '@ermis-network/ermis-chat-sdk';
 
+export type RemoteOngoingCall = {
+  callId: string;
+  cid: string;
+  isVideo: boolean;
+};
+
 export type CallContextValue = {
   callNode: ErmisCallNode | null;
   callStatus: CallStatus | '';
+  activeCallCid: string;
+  remoteOngoingCalls: Record<string, RemoteOngoingCall>;
   localStream: MediaStream | null;
   remoteStream: MediaStream | null;
   callType: string;

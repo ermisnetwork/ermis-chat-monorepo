@@ -832,7 +832,11 @@
     "no_cam_mic": "Không tìm thấy camera hoặc microphone.",
     "no_mic": "Không tìm thấy microphone.",
     "permission_denied": "Quyền truy cập microphone/camera bị từ chối.",
-    "device_error": "Xảy ra lỗi thiết bị trong cuộc gọi."
+    "device_error": "Xảy ra lỗi thiết bị trong cuộc gọi.",
+    "ongoing_voice": "Cuộc gọi thoại đang diễn ra",
+    "ongoing_video": "Cuộc gọi video đang diễn ra",
+    "call_in_progress_other_device": "Cuộc gọi đang diễn ra trên thiết bị khác",
+    "other_call_in_progress": "Có cuộc gọi khác đang diễn ra"
   },
   "music": {
     "room_title": "Phòng nghe nhạc",

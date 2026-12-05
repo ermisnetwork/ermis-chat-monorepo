@@ -778,6 +778,7 @@ export interface IMediaReceiverEvents {
   onRequestConfig?: () => void;
   onRequestKeyFrame?: () => void;
   onEndCall?: () => void;
+  onPeerActivity?: () => void;
 }
 
 export enum FRAME_TYPE {

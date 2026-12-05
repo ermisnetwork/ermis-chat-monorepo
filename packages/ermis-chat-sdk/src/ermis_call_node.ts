@@ -167,6 +167,9 @@ export class ErmisCallNode<ErmisChatGenerics extends ExtendableGenerics = Defaul
   /** Timeout for showing warning when connection becomes unstable */
   private healthCallWarningTimeout: ReturnType<typeof setTimeout> | null = null;
 
+  /** Last timestamp (ms) when peer liveness watchdog was reset */
+  private lastPeerActivityResetAt: number = 0;
+
   /** Handler for signal events */
   private signalHandler: any;
 
@@ -279,6 +282,7 @@ export class ErmisCallNode<ErmisChatGenerics extends ExtendableGenerics = Defaul
           this.healthCallServerInterval = setInterval(() => {
             void this.healthCall();
           }, 10000);
+          this.resetPeerHealthWatchdog(true);
 
           const remoteStream = this.mediaReceiver?.getRemoteStream();
           if (remoteStream && this.onRemoteStream) this.onRemoteStream(remoteStream);
@@ -297,6 +301,9 @@ export class ErmisCallNode<ErmisChatGenerics extends ExtendableGenerics = Defaul
         onEndCall: () => {
           sdkLog('info', '📥 Received END_CALL from remote peer');
           void this.destroy();
+        },
+        onPeerActivity: () => {
+          this.resetPeerHealthWatchdog(false);
         },
       });
 
@@ -775,6 +782,7 @@ export class ErmisCallNode<ErmisChatGenerics extends ExtendableGenerics = Defaul
       clearTimeout(this.healthCallWarningTimeout);
       this.healthCallWarningTimeout = null;
     }
+    this.lastPeerActivityResetAt = 0;
 
     // this.setCallStatus(CallStatus.ENDED);
     this.setConnectionMessage(null);
@@ -948,6 +956,38 @@ export class ErmisCallNode<ErmisChatGenerics extends ExtendableGenerics = Defaul
   }
   private async connectCall() {
     return await this._sendSignal({ action: CallAction.CONNECT_CALL });
+  }
+
+  private resetPeerHealthWatchdog(force: boolean) {
+    if (this.callStatus !== CallStatus.CONNECTED || this.isDestroyed) return;
+    const now = Date.now();
+    if (!force && now - this.lastPeerActivityResetAt < 1000) return;
+    this.lastPeerActivityResetAt = now;
+
+    if (this.healthCallWarningTimeout) {
+      clearTimeout(this.healthCallWarningTimeout);
+      this.healthCallWarningTimeout = null;
+    }
+    if (this.healthCallTimeout) {
+      clearTimeout(this.healthCallTimeout);
+      this.healthCallTimeout = null;
+    }
+    if (!this.isOffline) {
+      this.setConnectionMessage(null);
+    }
+
+    this.healthCallWarningTimeout = setTimeout(() => {
+      if (this.callStatus === CallStatus.CONNECTED && !this.isDestroyed) {
+        this.setConnectionMessage('Connection unstable');
+      }
+    }, 8000);
+
+    this.healthCallTimeout = setTimeout(() => {
+      if (this.callStatus === CallStatus.CONNECTED && !this.isDestroyed) {
+        sdkLog('warn', 'Peer health watchdog timed out (no frames for 13s); ending call cleanly');
+        void this.endCall();
+      }
+    }, 13000);
   }
 
   private async healthCall() {

@@ -7,6 +7,7 @@ import { useChatComponents } from '../context/ChatComponentsContext';
 import { markChannelAsFullyQueried } from '../hooks/useChannelMessages';
 import type { CreateChannelE2eeToggleProps, CreateChannelModalProps, UserPickerUser } from '../types';
 import { isDirectChannel } from '../channelTypeUtils';
+import { getUserDisplayName } from '../utils';
 
 const DefaultE2eeToggle: React.FC<CreateChannelE2eeToggleProps> = ({
   enabled,
@@ -246,7 +247,24 @@ export const CreateChannelModal: React.FC<CreateChannelModalProps> = ({
       }
 
     } catch (err: any) {
-      setError(err?.message || 'Failed to create channel');
+      if (err?.code === 'missing_key_packages' && Array.isArray(err.missingUserIds) && err.missingUserIds.length > 0) {
+        const selectedById = new Map(selectedUsers.map((u) => [u.id, u]));
+        const names = err.missingUserIds.map((userId: string) =>
+          getUserDisplayName(selectedById.get(userId), userId, (client?.state?.users as any)?.[userId]),
+        );
+        setError(
+          `Cannot create encrypted channel. These members haven't activated end-to-end encryption yet: ${names.join(
+            ', ',
+          )}. Ask them to sign in once on an updated app, or remove them to continue.`,
+        );
+      } else if (err?.response?.data?.reason === 'mls_recipient_recovery_required') {
+        setError(
+          err?.response?.data?.message ||
+            'A selected member must open the app to refresh their encryption keys before joining an encrypted channel.',
+        );
+      } else {
+        setError(err?.message || 'Failed to create channel');
+      }
     } finally {
       setIsCreating(false);
     }

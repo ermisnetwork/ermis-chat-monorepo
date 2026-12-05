@@ -298,8 +298,8 @@ export type {
 
 // Call Components
 export { ErmisCallContext } from './context/ErmisCallContext';
-export type { CallContextValue } from './context/ErmisCallContext';
-export { useCallContext } from './hooks/useCallContext';
+export type { CallContextValue, RemoteOngoingCall } from './context/ErmisCallContext';
+export { useCallContext, useOptionalCallContext } from './hooks/useCallContext';
 export { ErmisCallProvider } from './components/ErmisCallProvider';
 export type { ErmisCallProviderProps } from './components/ErmisCallProvider';
 export { ErmisCallUI } from './components/ErmisCallUI';

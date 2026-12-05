@@ -425,6 +425,9 @@ export class MediaStreamSender {
   public sendConnected = async () => {
     const configPacket = createPacketWithHeader(null, null, 'connected', null);
     await this.nodeCall.sendControlFrame(configPacket);
+    // Start health call keep-alive for both caller (acceptConnection + sendConnected)
+    // and callee (connect -> sendConnected) every 5s, matching iOS & Android SDKs.
+    this.startHealthCallInterval();
   };
 
   private startHealthCallInterval = (): void => {

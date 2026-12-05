@@ -1,7 +1,7 @@
 import { useState, useCallback, useMemo, useEffect, useRef } from 'react'
 import { useTranslation } from 'react-i18next'
 import { useSearchParams } from 'react-router-dom'
-import { ChannelList, Channel, VirtualMessageList, ChannelHeader, ChannelInfo, useChatCore, useRecoveryPin, isGroupChannel, isTopicChannel, isPendingMember, canStartDirectCall } from '@ermis-network/ermis-chat-react'
+import { ChannelList, Channel, VirtualMessageList, ChannelHeader, ChannelInfo, useOptionalCallContext, useChatCore, useRecoveryPin, isGroupChannel, isTopicChannel, isPendingMember, canStartDirectCall } from '@ermis-network/ermis-chat-react'
 import type { Channel as ChannelType, Event as SdkEvent, RestoreProgressRecord } from '@ermis-network/ermis-chat-sdk'
 import { Info, Phone, Video, Image as ImageIcon, Film, Mic, Paperclip, LockKeyhole, RotateCw, Hash, Music } from 'lucide-react'
 import * as Tooltip from '@radix-ui/react-tooltip'
@@ -75,6 +75,20 @@ export function ChatPage() {
   const { t, i18n } = useTranslation()
   const [searchParams, setSearchParams] = useSearchParams()
   const { client, activeChannel, setActiveChannel } = useChatCore()
+  const callContext = useOptionalCallContext()
+  const remoteOngoingCall = activeChannel?.cid ? callContext?.remoteOngoingCalls?.[activeChannel.cid] : undefined
+  const isLocalCallInActiveChannel = Boolean(
+    callContext?.callStatus &&
+    callContext.callStatus !== 'ended' &&
+    activeChannel?.cid &&
+    callContext.activeCallCid === activeChannel.cid,
+  )
+  const isVoiceCallActiveInChannel =
+    (isLocalCallInActiveChannel && callContext?.callType !== 'video') ||
+    Boolean(remoteOngoingCall && !remoteOngoingCall.isVideo)
+  const isVideoCallActiveInChannel =
+    (isLocalCallInActiveChannel && callContext?.callType === 'video') ||
+    Boolean(remoteOngoingCall?.isVideo)
   const canCallActiveChannel = canStartDirectCall(activeChannel, client?.userID)
   const recovery = useRecoveryPin()
   const recoveryGateAcknowledgement = useRecoveryGateAcknowledgement(client?.userID ? JSON.stringify([client.baseURL,client.projectId,client.userID]) : undefined, client)
@@ -764,6 +778,10 @@ export function ChatPage() {
         toast.error(t('chat.call.friendship_required', 'You need to be friends before starting a call.'))
         return
       }
+      if (remoteOngoingCall) {
+        toast.info(t('call.call_in_progress_other_device', 'Call in progress on another device'))
+        return
+      }
 
       try {
         const isLinux = /Linux/.test(navigator.userAgent) && !/Android/.test(navigator.userAgent);
@@ -801,7 +819,7 @@ export function ChatPage() {
         }
       }
     },
-    [canCallActiveChannel, t],
+    [canCallActiveChannel, remoteOngoingCall, t],
   )
 
   /** Audio call button injected into ChannelHeader */
@@ -809,7 +827,12 @@ export function ChatPage() {
     (onClick: () => void, disabled?: boolean) => {
       const btn = (
         <button
-          className="inline-flex items-center justify-center w-8 h-8 rounded-full text-zinc-500 dark:text-zinc-400 hover:bg-zinc-100 dark:hover:bg-zinc-800 hover:text-zinc-700 dark:hover:text-zinc-200 transition-all active:scale-95 disabled:opacity-30 disabled:cursor-not-allowed"
+          className={`inline-flex items-center justify-center w-8 h-8 rounded-full transition-all active:scale-95 disabled:opacity-30 disabled:cursor-not-allowed ${
+            isVoiceCallActiveInChannel
+              ? 'bg-emerald-500/15 text-emerald-600 dark:bg-emerald-500/20 dark:text-emerald-400 ring-1 ring-emerald-500/40 hover:bg-emerald-500/25'
+              : 'text-zinc-500 dark:text-zinc-400 hover:bg-zinc-100 dark:hover:bg-zinc-800 hover:text-zinc-700 dark:hover:text-zinc-200'
+          }`}
+          data-call-active={isVoiceCallActiveInChannel ? 'true' : undefined}
           onClick={isSafari ? undefined : () => handleCallWithDeviceCheck('audio', onClick)}
           disabled={isSafari || disabled}
           title={isSafari ? undefined : t('actions.audio_call', 'Audio Call')}
@@ -819,7 +842,7 @@ export function ChatPage() {
       )
       return isSafari ? withSafariTooltip(btn) : btn
     },
-    [handleCallWithDeviceCheck, t, safariCallTooltip],
+    [handleCallWithDeviceCheck, isVoiceCallActiveInChannel, t, safariCallTooltip],
   )
 
   /** Video call button injected into ChannelHeader */
@@ -827,7 +850,12 @@ export function ChatPage() {
     (onClick: () => void, disabled?: boolean) => {
       const btn = (
         <button
-          className="inline-flex items-center justify-center w-8 h-8 rounded-full text-zinc-500 dark:text-zinc-400 hover:bg-zinc-100 dark:hover:bg-zinc-800 hover:text-zinc-700 dark:hover:text-zinc-200 transition-all active:scale-95 disabled:opacity-30 disabled:cursor-not-allowed"
+          className={`inline-flex items-center justify-center w-8 h-8 rounded-full transition-all active:scale-95 disabled:opacity-30 disabled:cursor-not-allowed ${
+            isVideoCallActiveInChannel
+              ? 'bg-emerald-500/15 text-emerald-600 dark:bg-emerald-500/20 dark:text-emerald-400 ring-1 ring-emerald-500/40 hover:bg-emerald-500/25'
+              : 'text-zinc-500 dark:text-zinc-400 hover:bg-zinc-100 dark:hover:bg-zinc-800 hover:text-zinc-700 dark:hover:text-zinc-200'
+          }`}
+          data-call-active={isVideoCallActiveInChannel ? 'true' : undefined}
           onClick={isSafari ? undefined : () => handleCallWithDeviceCheck('video', onClick)}
           disabled={isSafari || disabled}
           title={isSafari ? undefined : t('actions.video_call', 'Video Call')}
@@ -837,7 +865,7 @@ export function ChatPage() {
       )
       return isSafari ? withSafariTooltip(btn) : btn
     },
-    [handleCallWithDeviceCheck, t, safariCallTooltip],
+    [handleCallWithDeviceCheck, isVideoCallActiveInChannel, t, safariCallTooltip],
   )
 
   // Reset UI state when leaving a channel or channel is deleted
@@ -1187,6 +1215,29 @@ export function ChatPage() {
             renderAudioCallButton={renderAudioCallButton}
             renderVideoCallButton={renderVideoCallButton}
           />
+
+          {/* Ongoing call status banner when answered on another device */}
+          {remoteOngoingCall && !isLocalCallInActiveChannel && (
+            <button
+              type="button"
+              role="status"
+              data-testid="remote-ongoing-call-banner"
+              onClick={() => toast.info(t('call.call_in_progress_other_device', 'Call in progress on another device'))}
+              className="flex w-full cursor-pointer items-center justify-center gap-2 bg-emerald-500 px-4 py-1.5 text-sm font-medium text-white shadow-xs hover:bg-emerald-600 transition-colors"
+            >
+              <span className="h-2 w-2 rounded-full bg-white animate-pulse" />
+              {remoteOngoingCall.isVideo ? (
+                <Video className="w-4 h-4 shrink-0" />
+              ) : (
+                <Phone className="w-4 h-4 shrink-0" />
+              )}
+              <span>
+                {remoteOngoingCall.isVideo
+                  ? t('call.ongoing_video', 'Video call in progress')
+                  : t('call.ongoing_voice', 'Voice call in progress')}
+              </span>
+            </button>
+          )}
 
           {/* Music Room Player for Group Channels */}
           {activeChannel && isGroupChannel(activeChannel) && (

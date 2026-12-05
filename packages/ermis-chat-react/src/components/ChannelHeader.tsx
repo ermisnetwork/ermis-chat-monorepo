@@ -8,6 +8,7 @@ import { ErmisCallContext } from '../context/ErmisCallContext';
 import { hasTopicsEnabled, isDirectChannel } from '../channelTypeUtils';
 import { isSkippedMember, isFriendChannel } from '../channelRoleUtils';
 import type { Event } from '@ermis-network/ermis-chat-sdk';
+import { CallStatus } from '@ermis-network/ermis-chat-sdk';
 import { getUserDisplayName } from '../utils';
 
 export type { ChannelHeaderProps } from '../types';
@@ -178,6 +179,20 @@ export const ChannelHeader: React.FC<ChannelHeaderProps> = React.memo(({
   const showOnlineDot = showOnlineStatus && onlineStatus !== 'unknown';
   const isOnline = onlineStatus === 'online';
 
+  const remoteOngoingCall = activeChannel?.cid ? callContext?.remoteOngoingCalls?.[activeChannel.cid] : undefined;
+  const isLocalCallInActiveChannel = Boolean(
+    callContext?.callStatus &&
+    callContext.callStatus !== CallStatus.ENDED &&
+    activeChannel?.cid &&
+    callContext.activeCallCid === activeChannel.cid,
+  );
+  const isVoiceCallActive =
+    (isLocalCallInActiveChannel && callContext?.callType !== 'video') ||
+    Boolean(remoteOngoingCall && !remoteOngoingCall.isVideo);
+  const isVideoCallActive =
+    (isLocalCallInActiveChannel && callContext?.callType === 'video') ||
+    Boolean(remoteOngoingCall?.isVideo);
+
   if (!activeChannel) return null;
 
   return (
@@ -226,7 +241,8 @@ export const ChannelHeader: React.FC<ChannelHeaderProps> = React.memo(({
               renderAudioCallButton(() => callContext.createCall('audio', activeChannel.cid || ''), actionDisabled)
             ) : (
               <button
-                className="ermis-btn ermis-btn--icon"
+                className={`ermis-btn ermis-btn--icon${isVoiceCallActive ? ' ermis-btn--call-active' : ''}`}
+                style={isVoiceCallActive ? { color: '#22c55e' } : undefined}
                 disabled={actionDisabled}
                 onClick={() => callContext.createCall('audio', activeChannel.cid || '')}
                 title={audioCallTitle}
@@ -241,7 +257,8 @@ export const ChannelHeader: React.FC<ChannelHeaderProps> = React.memo(({
               renderVideoCallButton(() => callContext.createCall('video', activeChannel.cid || ''), actionDisabled)
             ) : (
               <button
-                className="ermis-btn ermis-btn--icon"
+                className={`ermis-btn ermis-btn--icon${isVideoCallActive ? ' ermis-btn--call-active' : ''}`}
+                style={isVideoCallActive ? { color: '#22c55e' } : undefined}
                 disabled={actionDisabled}
                 onClick={() => callContext.createCall('video', activeChannel.cid || '')}
                 title={videoCallTitle}

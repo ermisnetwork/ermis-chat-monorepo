@@ -300,6 +300,10 @@ export class MediaStreamReceiver {
 
         const payload = new Uint8Array(data.buffer, data.byteOffset + payloadOffset, data.byteLength - payloadOffset);
 
+        if (frameType !== FRAME_TYPE.END_CALL) {
+          this.events.onPeerActivity?.();
+        }
+
         switch (frameType) {
           // --- VIDEO CONFIG ---
           case FRAME_TYPE.VIDEO_CONFIG: {

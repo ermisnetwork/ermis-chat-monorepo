@@ -9849,8 +9849,14 @@ export class EncryptionManager<ErmisChatGenerics extends ExtendableGenerics = De
         if (this._foregroundReadiness.get(cid) === entry) {
           this._foregroundReadiness.delete(cid); entry.reject(error);
         }
-        // Ownership/provider uncertainty is shared; ordinary scope failures are isolated.
-        if (['recovery_scope_changed','provider_persistence_uncertain'].includes((error as any)?.code)) throw error;
+        // Ownership/provider uncertainty is shared; per-channel membership readset
+        // churn (where the session/cleanup scope is still current) is isolated to
+        // that channel's caller so account bootstrap does not abort.
+        const code = (error as {code?: string} | null)?.code;
+        if (code === 'provider_persistence_uncertain') throw error;
+        if (code === 'recovery_scope_changed') {
+          entry.current();
+        }
       }
     }
     return settled;
@@ -11791,10 +11797,13 @@ export class EncryptionManager<ErmisChatGenerics extends ExtendableGenerics = De
     const missingKeyPackageUserIds = requestedRecipientIds.filter((userId) => !membersWithKeyPackages.has(userId));
 
     if (missingKeyPackageUserIds.length > 0) {
-      throw new Error(
-        `[Encryption] Cannot create E2EE channel. The following members have no uploaded KeyPackages: ${missingKeyPackageUserIds.join(
-          ', ',
-        )}. Ask them to sign in once with E2EE enabled, then try again.`,
+      throw Object.assign(
+        new Error(
+          `[Encryption] Cannot create E2EE channel. The following members have no uploaded KeyPackages: ${missingKeyPackageUserIds.join(
+            ', ',
+          )}. Ask them to sign in once with E2EE enabled, then try again.`,
+        ),
+        { code: 'missing_key_packages', missingUserIds: missingKeyPackageUserIds },
       );
     }
 

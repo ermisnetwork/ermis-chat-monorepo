@@ -1,13 +1,15 @@
 import React, { useEffect, useState, useCallback, useRef } from 'react';
 import {
   CALL_ERROR_CODES,
+  CallAction,
   CallStatus,
   ErmisCallNode,
   isRetryableCallError,
+  type Event,
   type UserCallInfo,
   type CallEventData,
 } from '@ermis-network/ermis-chat-sdk';
-import { ErmisCallContext } from '../context/ErmisCallContext';
+import { ErmisCallContext, type RemoteOngoingCall } from '../context/ErmisCallContext';
 import type { ErmisCallProviderProps } from '../types';
 import { canStartDirectCall } from '../channelRoleUtils';
 
@@ -28,6 +30,12 @@ export const ErmisCallProvider: React.FC<ErmisCallProviderProps> = ({
 }) => {
   const [callNode, setCallNode] = useState<ErmisCallNode | null>(null);
   const [callStatus, setCallStatus] = useState<CallStatus | ''>('');
+  const [activeCallCid, setActiveCallCid] = useState<string>('');
+  const [remoteOngoingCalls, setRemoteOngoingCalls] = useState<Record<string, RemoteOngoingCall>>({});
+  const pendingRemoteCallsRef = useRef<
+    Map<string, { callId: string; cid: string; isVideo: boolean; callerUserId?: string; callerSessionId?: string }>
+  >(new Map());
+  const localActiveCallCidRef = useRef<string>('');
   const [localStream, setLocalStream] = useState<MediaStream | null>(null);
   const [remoteStream, setRemoteStream] = useState<MediaStream | null>(null);
   const [callType, setCallType] = useState<string>('audio');
@@ -78,9 +86,188 @@ export const ErmisCallProvider: React.FC<ErmisCallProviderProps> = ({
       setIsAccepting(false);
       setIsRejecting(false);
       setIsEnding(false);
+      setActiveCallCid('');
+      localActiveCallCidRef.current = '';
     }
     return () => stopTimer();
   }, [callStatus, startTimer, stopTimer]);
+
+  // Track ongoing calls active on another device of the same user (ios-005 cross-platform parity).
+  useEffect(() => {
+    pendingRemoteCallsRef.current.clear();
+    setRemoteOngoingCalls({});
+    if (!client || !sessionId) return;
+
+    const removeRemoteCall = (targetCid?: string, targetCallId?: string) => {
+      if (targetCallId) {
+        pendingRemoteCallsRef.current.delete(targetCallId);
+      }
+      setRemoteOngoingCalls((prev) => {
+        if (!targetCid && !targetCallId) return prev;
+        let changed = false;
+        const next = { ...prev };
+        if (targetCid) {
+          const existing = next[targetCid];
+          if (existing && (!targetCallId || existing.callId === targetCallId)) {
+            delete next[targetCid];
+            changed = true;
+          }
+        } else if (targetCallId) {
+          for (const [key, val] of Object.entries(next)) {
+            if (val.callId === targetCallId) {
+              delete next[key];
+              changed = true;
+            }
+          }
+        }
+        return changed ? next : prev;
+      });
+    };
+
+    const signalSub = client.on('signal', (event: Event) => {
+      const action = event.action as CallAction | undefined;
+      const callId = typeof (event as any).call_id === 'string' ? ((event as any).call_id as string) : undefined;
+      const cid = typeof event.cid === 'string' ? event.cid : (typeof (event as any).channel?.cid === 'string' ? ((event as any).channel.cid as string) : undefined);
+      const eventUserId =
+        typeof (event as any).user_id === 'string'
+          ? ((event as any).user_id as string)
+          : typeof event.user?.id === 'string'
+            ? event.user.id
+            : undefined;
+      const eventSessionId = typeof (event as any).session_id === 'string' ? ((event as any).session_id as string) : undefined;
+      const isVideoFlag = typeof (event as any).is_video === 'boolean' ? ((event as any).is_video as boolean) : undefined;
+      const currentUserId = client.userID;
+
+      switch (action) {
+        case CallAction.CREATE_CALL: {
+          if (callId && cid) {
+            if (pendingRemoteCallsRef.current.size >= 32) {
+              pendingRemoteCallsRef.current.clear();
+            }
+            pendingRemoteCallsRef.current.set(callId, {
+              callId,
+              cid,
+              isVideo: Boolean(isVideoFlag),
+              callerUserId: eventUserId,
+              callerSessionId: eventSessionId,
+            });
+          }
+          break;
+        }
+        case CallAction.ACCEPT_CALL: {
+          const pending =
+            (callId ? pendingRemoteCallsRef.current.get(callId) : undefined) ||
+            (cid ? Array.from(pendingRemoteCallsRef.current.values()).find((entry) => entry.cid === cid) : undefined);
+          const resolvedCid = cid || pending?.cid;
+          const resolvedCallId = callId || pending?.callId || '';
+          if (!resolvedCid) break;
+
+          if (eventSessionId && eventSessionId === sessionId) {
+            removeRemoteCall(resolvedCid, resolvedCallId);
+            break;
+          }
+
+          const answeredByCurrentUserElsewhere =
+            Boolean(currentUserId && eventUserId === currentUserId && eventSessionId !== sessionId);
+          const outgoingFromCurrentUserElsewhere =
+            Boolean(currentUserId && pending?.callerUserId === currentUserId && pending?.callerSessionId !== sessionId);
+          if (!answeredByCurrentUserElsewhere && !outgoingFromCurrentUserElsewhere) {
+            break;
+          }
+
+          const resolvedIsVideo = typeof isVideoFlag === 'boolean' ? isVideoFlag : Boolean(pending?.isVideo);
+          setRemoteOngoingCalls((prev) => ({
+            ...prev,
+            [resolvedCid]: {
+              callId: resolvedCallId,
+              cid: resolvedCid,
+              isVideo: resolvedIsVideo,
+            },
+          }));
+          break;
+        }
+        case CallAction.CONNECT_CALL: {
+          if (!currentUserId || eventUserId !== currentUserId || eventSessionId === sessionId) {
+            break;
+          }
+          const pending =
+            (callId ? pendingRemoteCallsRef.current.get(callId) : undefined) ||
+            (cid ? Array.from(pendingRemoteCallsRef.current.values()).find((entry) => entry.cid === cid) : undefined);
+          const resolvedCid = cid || pending?.cid;
+          const resolvedCallId = callId || pending?.callId || '';
+          if (!resolvedCid || localActiveCallCidRef.current === resolvedCid) break;
+
+          const resolvedIsVideo = typeof isVideoFlag === 'boolean' ? isVideoFlag : Boolean(pending?.isVideo);
+          setRemoteOngoingCalls((prev) => {
+            if (prev[resolvedCid]) return prev;
+            return {
+              ...prev,
+              [resolvedCid]: {
+                callId: resolvedCallId,
+                cid: resolvedCid,
+                isVideo: resolvedIsVideo,
+              },
+            };
+          });
+          break;
+        }
+        case CallAction.UPGRADE_CALL: {
+          if (callId) {
+            const pending = pendingRemoteCallsRef.current.get(callId);
+            if (pending) {
+              pendingRemoteCallsRef.current.set(callId, { ...pending, isVideo: true });
+            }
+          }
+          if (!cid) break;
+          setRemoteOngoingCalls((prev) => {
+            const existing = prev[cid];
+            if (!existing || (callId && existing.callId && existing.callId !== callId) || existing.isVideo) {
+              return prev;
+            }
+            return {
+              ...prev,
+              [cid]: { ...existing, isVideo: true },
+            };
+          });
+          break;
+        }
+        case CallAction.END_CALL:
+        case CallAction.REJECT_CALL:
+        case CallAction.MISS_CALL: {
+          removeRemoteCall(cid, callId);
+          break;
+        }
+        default:
+          break;
+      }
+    });
+
+    const msgUpdatedSub = client.on('message.updated', (event: Event) => {
+      const msg = event.message as any;
+      if (!msg || msg.type !== 'signal' || typeof msg.text !== 'string') return;
+      const code = Number(msg.text.trim().split(/\s+/)[0]);
+      const cid = event.cid || msg.cid;
+      if ([2, 3, 5, 6, 7, 8, 9, 10].includes(code)) {
+        removeRemoteCall(cid, msg.id);
+      } else if (code === 4 && cid) {
+        setRemoteOngoingCalls((prev) => {
+          const existing = prev[cid];
+          if (!existing || (msg.id && existing.callId && existing.callId !== msg.id) || existing.isVideo) {
+            return prev;
+          }
+          return {
+            ...prev,
+            [cid]: { ...existing, isVideo: true },
+          };
+        });
+      }
+    });
+
+    return () => {
+      signalSub.unsubscribe();
+      msgUpdatedSub.unsubscribe();
+    };
+  }, [client, sessionId]);
 
   useEffect(() => {
     if (!client || !sessionId) return;
@@ -95,6 +282,10 @@ export const ErmisCallProvider: React.FC<ErmisCallProviderProps> = ({
       setCallType(data.callType);
       setCallerInfo(data.callerInfo);
       setReceiverInfo(data.receiverInfo);
+      if (data.cid) {
+        setActiveCallCid(data.cid);
+        localActiveCallCidRef.current = data.cid;
+      }
       // C1: Lifecycle callback — incoming call
       if (data.type === 'incoming' && data.callerInfo) {
         onIncomingCall?.(data.callerInfo);
@@ -145,6 +336,8 @@ export const ErmisCallProvider: React.FC<ErmisCallProviderProps> = ({
         setRemoteStream(null);
         setIsIncoming(false);
         setCallStatus('');
+        setActiveCallCid('');
+        localActiveCallCidRef.current = '';
       }
     };
 
@@ -193,8 +386,14 @@ export const ErmisCallProvider: React.FC<ErmisCallProviderProps> = ({
         onCallError?.(CALL_ERROR_CODES.FRIENDSHIP_REQUIRED);
         return;
       }
+      if (remoteOngoingCalls[cid]) {
+        onCallError?.('call_recipient_busy');
+        return;
+      }
       setCallType(type);
       setIsIncoming(false);
+      setActiveCallCid(cid);
+      localActiveCallCidRef.current = cid;
 
       // Tận dụng Local Cache: Phân giải thông tin đồng bộ ngay trước khi bật modal
       callNode.prefillUserInfo(cid);
@@ -215,7 +414,7 @@ export const ErmisCallProvider: React.FC<ErmisCallProviderProps> = ({
       // C1: Lifecycle callback — call started
       onCallStart?.(type, cid);
     },
-    [callNode, client, onCallError, onCallStart],
+    [callNode, client, onCallError, onCallStart, remoteOngoingCalls],
   );
 
   const acceptCall = useCallback(async () => {
@@ -301,6 +500,8 @@ export const ErmisCallProvider: React.FC<ErmisCallProviderProps> = ({
   const resetCall = useCallback(() => {
     if (callNode) callNode.destroy();
     setCallStatus('');
+    setActiveCallCid('');
+    localActiveCallCidRef.current = '';
     setErrorMessage(null);
     setIsIncoming(false);
     setCallDuration(0);
@@ -343,6 +544,8 @@ export const ErmisCallProvider: React.FC<ErmisCallProviderProps> = ({
   const value = {
     callNode,
     callStatus,
+    activeCallCid,
+    remoteOngoingCalls,
     localStream,
     remoteStream,
     callType,

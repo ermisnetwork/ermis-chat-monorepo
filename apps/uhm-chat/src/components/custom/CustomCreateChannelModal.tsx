@@ -4,7 +4,7 @@ import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import { CreateChannelModal, getUserDisplayName } from '@ermis-network/ermis-chat-react'
-import { useEffect, useState } from 'react'
+import { createContext, useContext, useEffect, useMemo, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 
 type E2eeRecoveryPolicy = 'member_assisted' | 'self_owned_only'
@@ -251,17 +251,17 @@ const E2eeToggle = ({ enabled, onChange, disabled, label, description }: any) =>
   </div>
 )
 
-export function CustomCreateChannelModal({ isOpen, onClose }: { isOpen: boolean, onClose: () => void }) {
-  const { t } = useTranslation()
-  const [e2eeRecoveryPolicy, setE2eeRecoveryPolicy] = useState<E2eeRecoveryPolicy>('member_assisted')
+const E2eeRecoveryPolicyContext = createContext<{
+  policy: E2eeRecoveryPolicy
+  setPolicy: (policy: E2eeRecoveryPolicy) => void
+}>({
+  policy: 'member_assisted',
+  setPolicy: () => {},
+})
 
-  useEffect(() => {
-    if (!isOpen) {
-      setE2eeRecoveryPolicy('member_assisted')
-    }
-  }, [isOpen])
-
-  const E2eeToggleWithRecoveryPolicy = ({ enabled, onChange, disabled, label, description }: any) => (
+const E2eeToggleWithRecoveryPolicy = ({ enabled, onChange, disabled, label, description }: any) => {
+  const { policy: e2eeRecoveryPolicy, setPolicy: setE2eeRecoveryPolicy } = useContext(E2eeRecoveryPolicyContext)
+  return (
     <div className="space-y-3">
       <E2eeToggle
         enabled={enabled}
@@ -316,15 +316,32 @@ export function CustomCreateChannelModal({ isOpen, onClose }: { isOpen: boolean,
       )}
     </div>
   )
+}
 
-  const GroupFieldsWithRecoveryPolicy = (props: any) => (
-    <CustomGroupFieldsComponent
-      {...props}
-      E2eeToggleComponent={E2eeToggleWithRecoveryPolicy}
-    />
+const GroupFieldsWithRecoveryPolicy = (props: any) => (
+  <CustomGroupFieldsComponent
+    {...props}
+    E2eeToggleComponent={E2eeToggleWithRecoveryPolicy}
+  />
+)
+
+export function CustomCreateChannelModal({ isOpen, onClose }: { isOpen: boolean, onClose: () => void }) {
+  const { t } = useTranslation()
+  const [e2eeRecoveryPolicy, setE2eeRecoveryPolicy] = useState<E2eeRecoveryPolicy>('member_assisted')
+
+  useEffect(() => {
+    if (!isOpen) {
+      setE2eeRecoveryPolicy('member_assisted')
+    }
+  }, [isOpen])
+
+  const recoveryPolicyContextValue = useMemo(
+    () => ({ policy: e2eeRecoveryPolicy, setPolicy: setE2eeRecoveryPolicy }),
+    [e2eeRecoveryPolicy],
   )
 
   return (
+    <E2eeRecoveryPolicyContext.Provider value={recoveryPolicyContextValue}>
     <CreateChannelModal
       isOpen={isOpen}
       onClose={onClose}
@@ -356,5 +373,6 @@ export function CustomCreateChannelModal({ isOpen, onClose }: { isOpen: boolean,
       SelectedBoxComponent={CustomSelectedBoxComponent}
       UserItemComponent={CustomUserItemComponent}
     />
+    </E2eeRecoveryPolicyContext.Provider>
   )
 }

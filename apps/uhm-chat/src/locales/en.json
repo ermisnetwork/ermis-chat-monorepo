@@ -832,7 +832,11 @@
     "no_cam_mic": "No camera or microphone found.",
     "no_mic": "No microphone found.",
     "permission_denied": "Microphone/Camera permission was denied.",
-    "device_error": "Device error occurred during call."
+    "device_error": "Device error occurred during call.",
+    "ongoing_voice": "Voice call in progress",
+    "ongoing_video": "Video call in progress",
+    "call_in_progress_other_device": "Call in progress on another device",
+    "other_call_in_progress": "Another call is already in progress"
   },
   "music": {
     "room_title": "Music Room",

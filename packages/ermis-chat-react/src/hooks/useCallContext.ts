@@ -8,3 +8,5 @@ export const useCallContext = () => {
   }
   return context;
 };
+
+export const useOptionalCallContext = () => useContext(ErmisCallContext);

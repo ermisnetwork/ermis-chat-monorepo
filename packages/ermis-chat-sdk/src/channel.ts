@@ -4213,7 +4213,8 @@ export class Channel<ErmisChatGenerics extends ExtendableGenerics = DefaultGener
             event.member.user_id === currentUserId &&
             this.cid
           ) {
-            const runInviteAcceptedReady = (allowRetry: boolean): Promise<void> =>
+            const inviteReadSetRetryDelaysMs = [0, 50, 150, 300, 600];
+            const runInviteAcceptedReady = (attempt: number): Promise<void> =>
               encryptionMgrAccept
                 .ensureChannelReady(this.type, this.id, this.cid, { source: 'invite_accepted' })
                 .then(async () => {
@@ -4224,8 +4225,9 @@ export class Channel<ErmisChatGenerics extends ExtendableGenerics = DefaultGener
                   const code = (err as { code?: string } | null)?.code;
                   const activeUserId = this.getClient().userID || this.getClient().user?.id;
                   const currentRole = (this.state.membership as { channel_role?: string } | undefined)?.channel_role;
+                  const delayMs = inviteReadSetRetryDelaysMs[attempt];
                   const canRetryAfterMembershipReadSetUpdate =
-                    allowRetry &&
+                    delayMs !== undefined &&
                     code === 'recovery_scope_changed' &&
                     this.getClient().encryptionManager === encryptionMgrAccept &&
                     encryptionMgrAccept.initialized &&
@@ -4239,8 +4241,8 @@ export class Channel<ErmisChatGenerics extends ExtendableGenerics = DefaultGener
                   if (canRetryAfterMembershipReadSetUpdate) {
                     return new Promise<void>((resolve) => {
                       setTimeout(() => {
-                        void runInviteAcceptedReady(false).finally(resolve);
-                      }, 0);
+                        void runInviteAcceptedReady(attempt + 1).finally(resolve);
+                      }, delayMs);
                     });
                   }
                   this.getClient().logger(
@@ -4252,7 +4254,7 @@ export class Channel<ErmisChatGenerics extends ExtendableGenerics = DefaultGener
                     },
                   );
                 });
-            void runInviteAcceptedReady(true);
+            void runInviteAcceptedReady(0);
           }
         }
         break;
