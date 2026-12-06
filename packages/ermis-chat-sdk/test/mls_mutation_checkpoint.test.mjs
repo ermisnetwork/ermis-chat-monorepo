@@ -307,7 +307,7 @@ for (const generation of [0, 1]) {
     assert.equal((await receiveApplication(m, h.cid, ciphertext)).text, 'after-ordered-commits');
   });
 }
-test('real WASM future receive saves pending ciphertext before gated protocol sync and recovers the original row', async () => {
+test('real WASM future receive retains ciphertext without offline demand and recovers on canonical protocol arrival', async () => {
   const h = harness(), m = await h.manager();
   m._injectedWasm = wasm; m._restoreOrCreateProvider = async () => {}; await m._initWasm();
   m._isEncryptionProcessingBlockedForRoute = () => false;
@@ -326,27 +326,25 @@ test('real WASM future receive saves pending ciphertext before gated protocol sy
     mls_ciphertext: bg.create_message(bp, bob, new TextEncoder().encode(JSON.stringify({ text: 'original-row-recovered' }))) };
   let requests = 0;
   m.e2eeClient = {};
-  // Transport fixture delivers authenticated bytes; receive, sync exclusion,
-  // ciphertext/cache/provider writes and WASM processing are actual production paths.
-  m._syncAndRestoreGroups = async () => {
-    requests++;
-    assert.equal(m.isSyncing(), true);
-    const pending = await h.storage.loadPendingE2eeSnapshots(h.cid);
-    assert.equal(pending.length, 1);
-    assert.deepEqual(pending[0].message.mls_ciphertext, envelope.mls_ciphertext);
-    await m.processCommit(h.cid, commit.commit, 2, 'future-sender', accepted(m,h.cid,commit.commit,2));
-    const repaired = await m.decryptApplicationMessages(h.cid, [pending[0].message]);
-    assert.equal(repaired.decrypted[0].text, 'original-row-recovered');
-    assert.equal(repaired.buffered.length, 0);
-  };
+  m._syncAndRestoreGroups = async () => { requests++; assert.fail('realtime must not start account sync'); };
+  m.requestScopeSyncAfterRepair = () => { requests++; assert.fail('realtime must not request scoped offline sync'); };
   assert.equal(await m.processE2eeMessage(h.cid, envelope), null);
-  await m._syncWorkPromise;
-  assert.equal(requests, 1);
+  await new Promise(setImmediate);
+  assert.equal(requests, 0);
+  const pending = await h.storage.loadPendingE2eeSnapshots(h.cid);
+  assert.equal(pending.length, 1);
+  assert.deepEqual(pending[0].message.mls_ciphertext, envelope.mls_ciphertext);
+  // A genuine independently delivered canonical Commit owns protocol advancement;
+  // neither future ciphertext nor the test fabricates Ready or re-encrypts it.
+  await m.processCommit(h.cid, commit.commit, 2, 'future-sender', accepted(m,h.cid,commit.commit,2));
+  const repaired = await m.decryptApplicationMessages(h.cid, [pending[0].message]);
+  assert.equal(repaired.decrypted[0].text, 'original-row-recovered');
+  assert.equal(repaired.buffered.length, 0);
   const restored = wasm.Provider.from_bytes(await h.storage.loadProviderState(h.user, 'device'));
   assert.equal(Number(wasm.Group.load_with_group_id(restored, h.groupId).epoch()), 2);
   assert.equal((await h.storage.loadMessage(envelope.id)).text, 'original-row-recovered');
   assert.equal((await m.processE2eeMessage(h.cid, envelope)).text, 'original-row-recovered');
-  assert.equal(requests, 1);
+  assert.equal(requests, 0);
 });
 
 for (const generation of [0, 1]) {

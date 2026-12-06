@@ -78,6 +78,7 @@ export function useChannelListUpdates(
   const channelsRef = useRef(channels);
   channelsRef.current = channels;
   const renderedRevisionRef = useRef(getChannelListRevision(channels));
+  const topicInviteRefreshInFlightRef = useRef<Set<string>>(new Set());
 
   useEffect(() => {
     renderedRevisionRef.current = getChannelListRevision(channels);
@@ -288,41 +289,104 @@ export function useChannelListUpdates(
           return [...prev];
         });
 
-        // For team channels with topics: re-watch to load topics from server.
-        // When the user was pending, queryChannels did not return topics.
-        // After accepting the invite, we need a fresh query to hydrate them.
+        // For team channels with topics: hydrate child topics from server after
+        // accepting the invite without overwriting the parent channel's self-membership
+        // read-set mid-Welcome (Bellboy's single-channel /query omits topics, whereas
+        // queryChannels({ type: ['topic'], parent_cid }) returns them hydrated).
         if (eventCid) {
           const existingChannel = client.activeChannels[eventCid];
-          if (existingChannel && isGroupChannel(existingChannel) && existingChannel.data?.topics_enabled) {
-            existingChannel.watch().then(() => {
-              // Re-watching replaces channel.state.membership via _initializeState(),
-              // retiring any earlier invite_accepted MLS owner. Start a fresh bounded join.
+          if (
+            existingChannel &&
+            isGroupChannel(existingChannel) &&
+            existingChannel.data?.topics_enabled &&
+            !topicInviteRefreshInFlightRef.current.has(eventCid)
+          ) {
+            topicInviteRefreshInFlightRef.current.add(eventCid);
+            const ensureAcceptedChannelReady = (attempt = 0): Promise<void> => {
+              const retryDelaysMs = [0, 50, 150, 300, 600, 1200];
               const mgr = (client as any).encryptionManager;
+              const needsReady =
+                !mgr?.ownsE2eeGroup?.(existingChannel.cid) ||
+                mgr?.getE2eeState?.(existingChannel.cid)?.state !== 'ready';
               if (
-                ((event as Record<string, unknown>).mls_enabled === true || existingChannel.data?.mls_enabled === true) &&
-                mgr?.initialized &&
-                existingChannel.cid &&
-                !mgr.ownsE2eeGroup?.(existingChannel.cid)
+                !(((event as Record<string, unknown>).mls_enabled === true || existingChannel.data?.mls_enabled === true) &&
+                  mgr?.initialized &&
+                  existingChannel.cid &&
+                  needsReady)
               ) {
-                void mgr
-                  .ensureChannelReady(existingChannel.type, existingChannel.id, existingChannel.cid, {
-                    source: 'invite_accepted',
-                  })
-                  .catch((err: unknown) => {
-                    console.error('Failed to ensure E2EE channel ready after topic re-watch:', err);
-                  });
+                return Promise.resolve();
               }
-              // Notify React hooks (useTopicGroupUpdates) that topics have been loaded
-              existingChannel._callChannelListeners({
-                type: 'channel.updated',
-                cid: existingChannel.cid,
-                channel: existingChannel.data,
-              } as any);
-              // Also trigger channel list re-render
-              setChannels((p) => [...p]);
-            }).catch((err) => {
-              console.error('Failed to re-watch team channel after invite accepted:', err);
-            });
+              return mgr
+                .ensureChannelReady(existingChannel.type, existingChannel.id, existingChannel.cid, {
+                  source: 'invite_accepted',
+                })
+                .catch((err: unknown) => {
+                  const code = (err as { code?: string } | null)?.code;
+                  const delayMs = retryDelaysMs[attempt];
+                  const role = (existingChannel.state?.membership as { channel_role?: string } | undefined)?.channel_role;
+                  const canRetry =
+                    delayMs !== undefined &&
+                    code === 'recovery_scope_changed' &&
+                    client.activeChannels[existingChannel.cid] === existingChannel &&
+                    Boolean(role) &&
+                    !['pending', 'rejected', 'skipped'].includes(role!) &&
+                    (!mgr.ownsE2eeGroup?.(existingChannel.cid) ||
+                      mgr.getE2eeState?.(existingChannel.cid)?.state !== 'ready');
+                  if (canRetry) {
+                    return new Promise<void>((resolve) => {
+                      setTimeout(() => {
+                        void ensureAcceptedChannelReady(attempt + 1).finally(resolve);
+                      }, delayMs);
+                    });
+                  }
+                  console.error('Failed to ensure E2EE channel ready after topic invite hydration:', err);
+                });
+            };
+
+            const hydrateAcceptedTopics = async () => {
+              if (typeof (client as any).queryChannels === 'function') {
+                try {
+                  const queriedTopics = await client.queryChannels(
+                    { type: ['topic'], parent_cid: eventCid, include_parent: false } as any,
+                  );
+                  if (Array.isArray(queriedTopics) && queriedTopics.length > 0) {
+                    const mergedByCid = new Map<string, Channel>();
+                    for (const topic of existingChannel.state.topics || []) {
+                      mergedByCid.set(topic.cid, client.activeChannels[topic.cid] || topic);
+                    }
+                    for (const topic of queriedTopics) {
+                      const activeTopic = client.activeChannels[topic.cid] || topic;
+                      activeTopic.initialized = true;
+                      mergedByCid.set(activeTopic.cid, activeTopic);
+                    }
+                    existingChannel.state.topics = Array.from(mergedByCid.values());
+                  }
+                  return;
+                } catch {
+                  // Fall back to watch() when a server/mock does not implement topic parent_cid query.
+                }
+              }
+              await existingChannel.watch();
+            };
+
+            void hydrateAcceptedTopics()
+              .then(() => {
+                void ensureAcceptedChannelReady(0);
+                // Notify React hooks (useTopicGroupUpdates) that topics have been loaded
+                existingChannel._callChannelListeners({
+                  type: 'channel.updated',
+                  cid: existingChannel.cid,
+                  channel: existingChannel.data,
+                } as any);
+                // Also trigger channel list re-render
+                setChannels((p) => [...p]);
+              })
+              .catch((err) => {
+                console.error('Failed to hydrate team topics after invite accepted:', err);
+              })
+              .finally(() => {
+                topicInviteRefreshInFlightRef.current.delete(eventCid);
+              });
           }
         }
 
@@ -359,7 +423,7 @@ export function useChannelListUpdates(
                   ((event as Record<string, unknown>).mls_enabled === true || channelInstance.data?.mls_enabled === true) &&
                   mgr?.initialized &&
                   channelInstance.cid &&
-                  !mgr.ownsE2eeGroup?.(channelInstance.cid)
+                  (!mgr.ownsE2eeGroup?.(channelInstance.cid) || mgr.getE2eeState?.(channelInstance.cid)?.state !== 'ready')
                 ) {
                   void mgr
                     .ensureChannelReady(channelInstance.type, channelInstance.id, channelInstance.cid, {

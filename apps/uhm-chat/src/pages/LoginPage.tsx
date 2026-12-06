@@ -1,3 +1,4 @@
+import { UhmReportProblem } from '@/components/custom/UhmReportProblem'
 import { FirebasePhoneChallenge, firebasePhoneErrorKey } from '../utils/firebasePhone'
 import React, { useState, useRef, useEffect } from 'react'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
@@ -36,6 +37,7 @@ function createAuthProvider() {
 }
 
 export function LoginPage({ onLoginSuccess, sessionExpired = false }: LoginPageProps) {
+  const [reportOpen, setReportOpen] = useState(false)
   const { t } = useTranslation()
   const [loginMode, setLoginMode] = useState<'email' | 'phone'>('email')
   const [identifier, setIdentifier] = useState('')
@@ -257,6 +259,10 @@ export function LoginPage({ onLoginSuccess, sessionExpired = false }: LoginPageP
           <div className="flex w-full lg:w-1/2 items-center justify-center p-6 sm:p-12 relative overflow-hidden bg-white dark:bg-[#211f30]">
             {/* Selectors */}
             <div className="absolute top-4 right-4 sm:top-6 sm:right-6 flex gap-3 z-50">
+              <button type="button" className="text-sm underline-offset-4 hover:underline" onClick={() => setReportOpen(true)}>
+                {t('support.report')}
+              </button>
+              <UhmReportProblem open={reportOpen} onClose={() => setReportOpen(false)} />
               <LocaleToggle />
               <ThemeToggle />
             </div>

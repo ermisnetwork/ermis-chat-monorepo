@@ -312,7 +312,7 @@ for(const entry of ['subscribe-after-install','member-readset-after-install'])te
 });
 
 
-test('owned provider writes keep six hot scopes durably Ready without competing writer or revision-only Ready',async()=>{
+test('owned provider writes reprove the most recent headless scope and retire other proofs without competing writers',async()=>{
  const h=await fixture();let observations=0;const save=h.s.saveMlsReadyCheckpoint.bind(h.s);
  h.s.saveMlsReadyCheckpoint=async(cp,...args)=>{if(cp.provider_observation)observations++;return save(cp,...args);};
  try{
@@ -321,12 +321,14 @@ test('owned provider writes keep six hot scopes durably Ready without competing 
    const cid='team:hot-'+h.user+'-'+n,group=wasm.Group.create_with_cid(h.m.provider,h.m.identity,cid);
    h.m.groups.set(cid,group);h.m._groupGenerations.set(cid,{cid,group_generation:0,group_id:null,current_epoch:0,status:'active',updated_at:1});
    h.m.client.activeChannels[cid]={data:{mls_enabled:true},state:{members:{[h.user]:{user_id:h.user,created_at:'2026-10-11T00:00:00Z'}}}};
-   const before=observations;await h.m._writeMlsMutation(cid,null);assert.ok(observations-before<=6);
+   const before=observations;await h.m._writeMlsMutation(cid,null);assert.ok(observations-before<=1);
    assert.equal((await h.m.refreshE2eeState(cid)).state,'ready');
    const base=await h.s.loadProviderCheckpoint(h.user,h.device);
    assert.ok(h.m._hotReadyScopes.length<=6);
    for(const readyCid of h.m._hotReadyScopes){
-    const state=h.m.getE2eeState(readyCid);assert.equal(state.state,'ready');assert.equal(state.provider_revision,base.revision);
+    const state=h.m.getE2eeState(readyCid);
+    if(state.state!=='ready'){assert.equal(state.state,'repairing');assert.equal(state.reason,'local_checkpoint_pending');continue;}
+    assert.equal(state.state,'ready');assert.equal(state.provider_revision,base.revision);
     const durable=await h.s.loadMlsReadyBase(h.user,h.device,readyCid);assert.equal(durable.ready.provider_revision,base.revision);
     assert.deepEqual(durable.provider_bytes,base.provider_bytes);
    }

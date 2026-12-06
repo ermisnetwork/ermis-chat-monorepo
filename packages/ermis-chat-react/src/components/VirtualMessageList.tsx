@@ -277,6 +277,7 @@ export const VirtualMessageList: React.FC<MessageListProps> = React.memo(({
           channel_type: activeChannel.type,
           channel_id: activeChannel.id,
           channel: activeChannel.data,
+          mls_enabled: activeChannel.data?.mls_enabled === true,
           member: updatedMembership,
           user: clientObj.user,
         } as any);

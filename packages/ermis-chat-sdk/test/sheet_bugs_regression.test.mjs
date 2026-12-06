@@ -373,3 +373,281 @@ test('uhm-021: createE2eeChannel attaches structured missingUserIds when recipie
 
   manager.destroy();
 });
+
+async function makeOfflineReconnectMlsChannelHarness() {
+  const h = await makeMlsHarness();
+  const { cid, user, provider, identity, group, storage, manager } = h;
+  const peerProvider = new wasm.Provider();
+  const peerIdentity = new wasm.Identity(peerProvider, 'peer-member');
+  const addOut = group.add_members(provider, identity, [peerIdentity.key_package_typed(peerProvider)]);
+  group.merge_pending_commit(provider);
+  group.save_state(provider);
+  const peerGroup = wasm.Group.join(peerProvider, addOut.welcome, group.export_ratchet_tree());
+  const currentEpoch = Number(group.epoch());
+  manager._groupGenerations.set(cid, {
+    cid,
+    group_generation: 0,
+    group_id: null,
+    status: 'active',
+    current_epoch: currentEpoch,
+    updated_at: Date.now(),
+  });
+  await manager._writeMlsMutation(cid, null);
+
+  const client = new ErmisChat('test-key', 'project-id', 'https://example.invalid', { browser: false });
+  client.userID = user;
+  client.user = { id: user, name: 'Sender A' };
+  client.deviceId = 'device-1';
+  client.encryptionManager = manager;
+  manager.client = client;
+  let online = true;
+  client.wsConnection = {
+    get isHealthy() { return online; },
+  };
+
+  const originalNavigator = globalThis.navigator;
+  Object.defineProperty(globalThis, 'navigator', {
+    configurable: true,
+    value: { get onLine() { return online; } },
+  });
+
+  const calls = [];
+  const serverAccepted = new Map();
+  let msgSeq = 1;
+  manager.e2eeClient = {
+    getMlsGenerationState: async () => ({
+      group_generation: 0,
+      group_id: null,
+      current_epoch: currentEpoch,
+    }),
+    sendMessage: async (_type, _id, body, options = {}) => {
+      const messageData = body.message;
+      const reconcileOnly = Boolean(options?.reconcileOnly);
+      calls.push({ id: messageData.id, reconcileOnly, online });
+      if (!online) {
+        throw Object.assign(new Error('Network Error'), { code: 'ERR_NETWORK' });
+      }
+      if (reconcileOnly) {
+        if (serverAccepted.has(messageData.id)) {
+          return { message: serverAccepted.get(messageData.id) };
+        }
+        throw Object.assign(new Error('Message delivery unknown'), {
+          response: { status: 503, data: { code: 999, message: 'Message delivery unknown' } },
+        });
+      }
+      if (!serverAccepted.has(messageData.id)) {
+        const resp = {
+          id: messageData.id,
+          cid,
+          device_id: 'device-1',
+          type: 'regular',
+          content_type: 'mls',
+          text: '',
+          mls_ciphertext: messageData.mls_ciphertext,
+          mls_epoch: messageData.mls_epoch,
+          group_generation: messageData.group_generation || 0,
+          e2ee_group_id: messageData.e2ee_group_id,
+          user: client.user,
+          msg_seq: msgSeq,
+          last_event_seq: msgSeq,
+          created_at: new Date().toISOString(),
+        };
+        msgSeq += 1;
+        serverAccepted.set(messageData.id, resp);
+      }
+      return { message: serverAccepted.get(messageData.id) };
+    },
+  };
+
+  const channel = client.channel('team', cid.slice(5));
+  channel.data = { cid, type: 'team', id: cid.slice(5), mls_enabled: true };
+  channel.initialized = true;
+  client.activeChannels[cid] = channel;
+
+  const decryptCiphertext = (ct) => {
+    const dec = peerGroup.process_application_message(peerProvider, ct, undefined);
+    return JSON.parse(new TextDecoder().decode(dec.content));
+  };
+
+  return {
+    cid,
+    client,
+    channel,
+    manager,
+    storage,
+    calls,
+    serverAccepted,
+    setOnline(value) { online = value; },
+    decryptCiphertext,
+    async cleanup() {
+      if (originalNavigator === undefined) delete globalThis.navigator;
+      else Object.defineProperty(globalThis, 'navigator', { configurable: true, value: originalNavigator });
+      peerIdentity.free();
+      peerGroup.free();
+      peerProvider.free();
+      manager.destroy();
+      await storage.close();
+    },
+  };
+}
+
+test('uhm-022: offline E2EE group sends stay undispatched, auto-send via POST /message on reconnect, and allow new online sends', async () => {
+  const h = await makeOfflineReconnectMlsChannelHarness();
+  try {
+    h.setOnline(false);
+    const offlineIds = ['uhm022-off-1', 'uhm022-off-2', 'uhm022-off-3'];
+    for (let i = 0; i < offlineIds.length; i++) {
+      await assert.rejects(
+        h.channel.sendMessage({ id: offlineIds[i], text: `offline-${i + 1}` }),
+        (err) => err?.code === 'ERR_NETWORK' || err?.isOffline === true,
+      );
+      const pending = await h.storage.loadPendingE2eeSend(offlineIds[i]);
+      assert.ok(pending, `pending send record must exist for ${offlineIds[i]}`);
+      assert.equal(Boolean(pending.application_http_started), false, 'offline send must not mark application_http_started=true');
+      const uiMsg = h.channel.state.findMessage(offlineIds[i]);
+      assert.equal(uiMsg?.status, 'failed_offline');
+    }
+
+    // Reconnect and trigger the client's connection.recovered offline retry handler.
+    h.setOnline(true);
+    h.client.dispatchEvent({ type: 'connection.changed', online: true });
+    h.client.dispatchEvent({ type: 'connection.recovered' });
+
+    const deadline = Date.now() + 5000;
+    while (Date.now() < deadline) {
+      if (offlineIds.every((id) => h.channel.state.findMessage(id)?.status === 'received')) {
+        break;
+      }
+      await new Promise((r) => setTimeout(r, 25));
+    }
+
+    // Send 3 brand-new messages after coming back online.
+    const onlineIds = ['uhm022-on-1', 'uhm022-on-2', 'uhm022-on-3'];
+    for (let i = 0; i < onlineIds.length; i++) {
+      const res = await h.channel.sendMessage({ id: onlineIds[i], text: `online-${i + 1}` });
+      assert.equal(res?.message?.id, onlineIds[i]);
+    }
+
+    const allIds = [...offlineIds, ...onlineIds];
+    assert.equal(h.calls.filter((c) => c.reconcileOnly).length, 0, 'offline sends must never be trapped on /message/reconcile');
+    assert.equal(h.serverAccepted.size, 6);
+    for (let i = 0; i < allIds.length; i++) {
+      const id = allIds[i];
+      const uiMsg = h.channel.state.findMessage(id);
+      assert.equal(uiMsg?.status, 'received', `expected ${id} received, got ${uiMsg?.status}`);
+      const expectedText = i < 3 ? `offline-${i + 1}` : `online-${i - 2}`;
+      const plain = h.decryptCiphertext(h.serverAccepted.get(id).mls_ciphertext);
+      assert.equal(plain.text, expectedText);
+    }
+  } finally {
+    await h.cleanup();
+  }
+});
+
+test('uhm-022: new online E2EE send before connection.recovered settles sealed offline predecessor via POST /message and clears UI failure', async () => {
+  const h = await makeOfflineReconnectMlsChannelHarness();
+  try {
+    h.setOnline(false);
+    await assert.rejects(
+      h.channel.sendMessage({ id: 'uhm022-pre-1', text: 'offline-before-new' }),
+      (err) => err?.code === 'ERR_NETWORK' || err?.isOffline === true,
+    );
+    assert.equal(h.channel.state.findMessage('uhm022-pre-1')?.status, 'failed_offline');
+
+    // Come back online WITHOUT firing connection.recovered and send a brand-new message immediately.
+    h.setOnline(true);
+    const res = await h.channel.sendMessage({ id: 'uhm022-new-1', text: 'online-after-offline' });
+    assert.equal(res?.message?.id, 'uhm022-new-1');
+
+    assert.equal(h.calls.filter((c) => c.reconcileOnly).length, 0);
+    assert.equal(h.channel.state.findMessage('uhm022-pre-1')?.status, 'received');
+    assert.equal(h.channel.state.findMessage('uhm022-new-1')?.status, 'received');
+    assert.equal(h.decryptCiphertext(h.serverAccepted.get('uhm022-pre-1').mls_ciphertext).text, 'offline-before-new');
+    assert.equal(h.decryptCiphertext(h.serverAccepted.get('uhm022-new-1').mls_ciphertext).text, 'online-after-offline');
+  } finally {
+    await h.cleanup();
+  }
+});
+
+test('uhm-022: concurrent membership read-set churn during reconnect retry does not strand offline E2EE send on recovery_scope_changed', async () => {
+  const h = await makeOfflineReconnectMlsChannelHarness();
+  try {
+    h.setOnline(false);
+    const offlineIds = ['uhm022-churn-off-1', 'uhm022-churn-off-2', 'uhm022-churn-off-3'];
+    for (let i = 0; i < offlineIds.length; i++) {
+      await assert.rejects(
+        h.channel.sendMessage({ id: offlineIds[i], text: `churn-offline-${i + 1}` }),
+        (err) => err?.code === 'ERR_NETWORK' || err?.isOffline === true,
+      );
+    }
+
+    // Simulate benign reconnect read-set churn (e.g. user.presence.changed / channel.query)
+    // replacing channel.state.membership and members[userId] while OFF-2 prepares its send.
+    let injectedChurn = false;
+    const origLoadReadyBase = h.storage.loadMlsReadyBase.bind(h.storage);
+    h.storage.loadMlsReadyBase = async (...args) => {
+      const res = await origLoadReadyBase(...args);
+      if (!injectedChurn) {
+        injectedChurn = true;
+        const userId = h.client.userID;
+        h.channel.state.membership = {
+          ...(h.channel.state.membership || {}),
+          user_id: userId,
+          channel_role: 'member',
+          updated_at: new Date().toISOString(),
+        };
+        h.channel.state.members[userId] = {
+          ...(h.channel.state.members[userId] || {}),
+          user_id: userId,
+          channel_role: 'member',
+          user: { id: userId, online: true, last_active: new Date().toISOString() },
+        };
+      }
+      return res;
+    };
+
+    h.setOnline(true);
+    h.client.dispatchEvent({ type: 'connection.changed', online: true });
+    h.client.dispatchEvent({ type: 'connection.recovered' });
+
+    const deadline = Date.now() + 6000;
+    while (Date.now() < deadline) {
+      if (offlineIds.every((id) => h.channel.state.findMessage(id)?.status === 'received')) {
+        break;
+      }
+      await new Promise((r) => setTimeout(r, 25));
+    }
+
+    assert.equal(injectedChurn, true, 'expected loadMlsReadyBase churn to be exercised');
+    for (let i = 0; i < offlineIds.length; i++) {
+      const id = offlineIds[i];
+      assert.equal(h.channel.state.findMessage(id)?.status, 'received', `expected ${id} received after read-set churn`);
+      assert.equal(h.decryptCiphertext(h.serverAccepted.get(id).mls_ciphertext).text, `churn-offline-${i + 1}`);
+    }
+    assert.equal(h.calls.filter((c) => c.reconcileOnly).length, 0);
+  } finally {
+    await h.cleanup();
+  }
+});
+
+test('uhm-022: real membership removal during _prepareApplicationSend still fails closed with recovery_scope_changed', async () => {
+  const h = await makeOfflineReconnectMlsChannelHarness();
+  try {
+    const origLoadReadyBase = h.storage.loadMlsReadyBase.bind(h.storage);
+    h.storage.loadMlsReadyBase = async (...args) => {
+      const res = await origLoadReadyBase(...args);
+      const userId = h.client.userID;
+      h.channel.state.membership = undefined;
+      delete h.channel.state.members[userId];
+      return res;
+    };
+
+    await assert.rejects(
+      h.channel.sendMessage({ id: 'uhm022-removed-1', text: 'must-fail-closed' }),
+      (err) => err?.code === 'recovery_scope_changed',
+    );
+    assert.equal(h.serverAccepted.size, 0);
+  } finally {
+    await h.cleanup();
+  }
+});

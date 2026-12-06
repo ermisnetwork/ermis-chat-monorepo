@@ -1,4 +1,12 @@
 {
+  "support": {
+    "account_menu": "Account menu",
+    "title": "Support",
+    "report": "Report a problem",
+    "download": "Download diagnostics (.zip)",
+    "instructions": "Download the diagnostic report and attach it to your support request with the time and steps to reproduce the issue.",
+    "unavailable": "Couldn't create the diagnostic report. Try again."
+  },
   "login": {
     "title": "Welcome",
     "description": "Sign in securely to start chatting.",

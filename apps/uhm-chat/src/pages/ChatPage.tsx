@@ -42,6 +42,7 @@ import { UserProfileModal } from '@/features/chat/UserProfileModal'
 import { UhmRecoveryPinDialog } from '@/features/chat/UhmRecoveryPinDialog'
 import { SyncStatusBanner } from '@/features/chat/SyncStatusBanner'
 import { MessageGapIndicator } from '@/features/chat/MessageGapIndicator'
+import { secureSessionScope } from '@/features/chat/secureSessionNotice'
 import { SEO } from '@/components/SEO'
 import { useTotalUnreadCount } from '@/hooks/useTotalUnreadCount'
 import { useNotification } from '@/hooks/useNotification'
@@ -639,32 +640,38 @@ export function ChatPage() {
   }, [client, setActiveChannel]);
 
   const [activeLocalEpoch, setActiveLocalEpoch] = useState<{cid: string; epoch: number} | null>(null)
+  const activeEpochScopeCid = activeChannel ? secureSessionScope(activeChannel) : undefined
   useEffect(() => {
     const cid = activeChannel?.cid
-    if (!client || !cid) return
+    const scopeCid = activeEpochScopeCid
+    if (!client || !cid || !scopeCid) return
     const update = () => {
-      const epoch = client.encryptionManager?.getEpoch(cid) ?? -1
-      setActiveLocalEpoch(prior => prior?.cid === cid && prior.epoch === epoch ? prior : {cid, epoch})
+      const epoch = client.encryptionManager?.getEpoch(scopeCid) ?? -1
+      setActiveLocalEpoch(prior => prior?.cid === scopeCid && prior.epoch === epoch ? prior : {cid: scopeCid, epoch})
     }
     update()
-    const changed = client.on('e2ee.state_changed' as any, (event: SdkEvent) => {
-      if (event.cid === cid) update()
-    })
-    const initialized = client.on('e2ee.initialized' as any, update)
-    return () => { changed.unsubscribe(); initialized.unsubscribe() }
-  }, [activeChannel?.cid, client, client?.userID])
+    const handleScopedEvent = (event: SdkEvent) => {
+      if (event.cid === cid || event.cid === scopeCid) update()
+    }
+    const subscriptions = ['e2ee.state_changed', 'e2ee.channel_ready', 'e2ee.sync_state', 'e2ee.post_join_sync']
+      .map((type) => client.on(type as any, handleScopedEvent))
+    subscriptions.push(client.on('e2ee.initialized' as any, update))
+    return () => { subscriptions.forEach((sub) => sub.unsubscribe()) }
+  }, [activeChannel?.cid, activeEpochScopeCid, client, client?.userID])
 
   /** Info button injected into ChannelHeader's right side */
   const renderHeaderRight = useCallback(
     (channel: ChannelType, actionDisabled?: boolean) => {
       const isE2ee = isEffectiveE2eeChannel(channel, client)
-      const isTopic = Boolean(channel.data?.parent_cid)
+      const isTopic = isTopicChannel(channel) || Boolean(channel.data?.parent_cid)
       const currentUserRole = client.userID ? channel.state?.members?.[client.userID]?.channel_role : undefined
       const canRotateKey = isE2ee && !isTopic && ['owner', 'moder'].includes(String(currentUserRole))
       const encryptionManager = client.encryptionManager
       const rotating = rotatingKeyCid === channel.cid
       const restoreBadge = isE2ee ? getRestoreBadge(channel) : null
-      const localEpoch = activeLocalEpoch?.cid === channel.cid ? activeLocalEpoch.epoch : encryptionManager?.getEpoch(channel.cid) ?? -1
+      const channelScopeCid = secureSessionScope(channel)
+      const liveEpoch = encryptionManager?.getEpoch(channelScopeCid) ?? -1
+      const localEpoch = liveEpoch >= 0 ? liveEpoch : (activeLocalEpoch?.cid === channelScopeCid ? activeLocalEpoch.epoch : -1)
 
       const handleRotateKey = async () => {
         if (!canRotateKey || !encryptionManager?.initialized || !channel.cid || rotating) return
@@ -929,7 +936,8 @@ export function ChatPage() {
     if (!client) return;
 
     const handleInviteAccepted = async (event: any) => {
-      if (event.user?.id === client.userID || event.user_id === client.userID) {
+      const acceptedUserId = event.member?.user_id || event.member?.user?.id || event.user?.id || event.user_id;
+      if (acceptedUserId === client.userID) {
         const acceptedCid = event.cid;
         if (!acceptedCid) return;
 

@@ -1,4 +1,12 @@
 {
+  "support": {
+    "account_menu": "Menu tài khoản",
+    "title": "Hỗ trợ",
+    "report": "Báo lỗi",
+    "download": "Tải log chẩn đoán (.zip)",
+    "instructions": "Tải báo cáo chẩn đoán và đính kèm vào yêu cầu hỗ trợ, cùng thời điểm và các bước tái hiện lỗi.",
+    "unavailable": "Không tạo được báo cáo chẩn đoán. Hãy thử lại."
+  },
   "login": {
     "title": "Chào mừng bạn",
     "description": "Đăng nhập nhanh để bắt đầu cuộc trò chuyện.",

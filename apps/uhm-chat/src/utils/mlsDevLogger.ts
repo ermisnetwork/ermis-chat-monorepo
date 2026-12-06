@@ -1,3 +1,4 @@
+import { recordMlsSupportMarker } from './supportDiagnostics';
 import type { Logger } from '@ermis-network/ermis-chat-sdk';
 
 const checkpoint = /application_checkpoint stage=(plaintext_prepared|provider_saved|proof_finalized|decoded_committed|cursor_replay|consumed_replay|cache_replay|scope_cursor_saved|legacy_cache|retire|cursor_identity) result=(stored|proof_reused|recovered|retryable|committed|legacy_committed|proof_unavailable|proof_missing|provider_state_reconciled|consumed_proof_reused|missing)(?![a-z_])/;
@@ -47,6 +48,7 @@ function flushCaptureBatch() {
 }
 
 function capture(marker: string) {
+  recordMlsSupportMarker(marker);
   if (!captureEnabled) {
     if (captureConnecting) {
       if (startupMarkers.length < 512) startupMarkers.push(marker);
@@ -66,8 +68,7 @@ function epoch(value: unknown): string {
 }
 
 function scopedDiagnostic(cid: unknown, key: string, fields: string) {
-  if (!import.meta.env.DEV || window.location.hostname !== 'localhost' || window.location.port !== '3001' ||
-      typeof cid !== 'string' || !cid || cid.length > 512) return;
+  if (!globalThis.crypto?.subtle || typeof cid !== 'string' || !cid || cid.length > 512) return;
   const throttleKey = `${key}:${cid}`, now = Date.now(), last = scopedDiagnostics.get(throttleKey);
   if (last !== undefined && now - last < 10_000) return;
   if (diagnosticWork.size >= 128) { captureFailures++; return; }
@@ -85,7 +86,7 @@ function scopedDiagnostic(cid: unknown, key: string, fields: string) {
   const work = digest.then(scope => {
     const marker = `${key.split(':')[0]} scope=${scope} ${fields}`;
     capture(marker);
-    if (!fields.includes('reason=epoch_current')) console.warn(`[MLS] ${marker}`);
+    if (import.meta.env.DEV && !fields.includes('reason=epoch_current')) console.warn(`[MLS] ${marker}`);
   }).catch(() => { scopeDigests.delete(cid); captureFailures++; });
   diagnosticWork.add(work);
   void work.finally(() => diagnosticWork.delete(work));
@@ -93,7 +94,7 @@ function scopedDiagnostic(cid: unknown, key: string, fields: string) {
 
 // Local development only. A live agent collector opts this tab into filtered
 // capture before login/startup; reload creates a fresh hook automatically.
-if (import.meta.env.DEV && window.location.hostname === 'localhost' && window.location.port === '3001') {
+if (import.meta.env.DEV && import.meta.env.VITE_MLS_DEV_FIELD_CAPTURE === 'true' && window.location.hostname === 'localhost' && window.location.port === '3001') {
   captureConnecting = true;
   void captureFetch(`${endpoint}/health`).then(async response => {
     captureConnecting = false;

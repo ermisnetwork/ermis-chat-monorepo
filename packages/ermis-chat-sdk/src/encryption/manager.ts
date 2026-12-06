@@ -619,10 +619,7 @@ export class EncryptionManager<ErmisChatGenerics extends ExtendableGenerics = De
       const record=this._commonStates.get(cid);
       if(record?.snapshot.state!=='repairing' || record.snapshot.reason!=='local_checkpoint_pending')continue;
       try{if(!owner)continue;owner.assertCurrent();await this._refreshE2eeStateOnce(cid,false,undefined,context);context.assertCurrent();}
-      catch(error){
-        context.assertCurrent();
-        sdkLog('warn','[Encryption] Hot Ready observation deferred',{code:(error as {code?:string})?.code});
-      }
+      catch(error){context.assertCurrent();sdkLog('warn','[Encryption] Hot Ready observation deferred',{code:(error as {code?:string})?.code});}
       finally{if(this._retiredHotReady.get(cid)===owner)this._retiredHotReady.delete(cid);}
     }
   }
@@ -10849,13 +10846,54 @@ export class EncryptionManager<ErmisChatGenerics extends ExtendableGenerics = De
     ) {
       return;
     }
-    try {
-      await this.refreshE2eeState(cid);
-    } catch (error) {
-      sdkLog('warn', '[Encryption] Post-mutation Ready refresh deferred', {
-        cid,
-        code: (error as { code?: string })?.code,
-      });
+    let assertSessionScope: (() => void) | undefined;
+    try { assertSessionScope = this._captureSyncScopeGuard(); } catch { return; }
+    const expectedProvider = this._activeProvider;
+    const expectedGroup = this.groups.get(cid);
+    const expectedMarker = this._groupGenerations.get(cid);
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      try {
+        assertSessionScope();
+        if (!this.initialized || this._activeProvider !== expectedProvider ||
+            this.groups.get(cid) !== expectedGroup || this._groupGenerations.get(cid) !== expectedMarker ||
+            this._pendingMlsMutations.has(cid) || this._externalJoinCandidates.has(cid) ||
+            this._providerPersistenceUncertain || expectedMarker?.status !== 'active') {
+          return;
+        }
+        await this.refreshE2eeState(cid);
+        return;
+      } catch (error) {
+        const code = (error as { code?: string })?.code;
+        let sessionCurrent = true;
+        try { assertSessionScope(); } catch { sessionCurrent = false; }
+        const sameOwnedGroup =
+          sessionCurrent &&
+          this.initialized &&
+          this._activeProvider === expectedProvider &&
+          this.groups.get(cid) === expectedGroup &&
+          this._groupGenerations.get(cid) === expectedMarker &&
+          !this._pendingMlsMutations.has(cid) &&
+          !this._externalJoinCandidates.has(cid) &&
+          !this._providerPersistenceUncertain &&
+          expectedMarker?.status === 'active';
+        if (sameOwnedGroup && attempt < 2 && code === 'recovery_scope_changed') {
+          continue;
+        }
+        sdkLog('warn', '[Encryption] Post-mutation Ready refresh deferred', {
+          cid,
+          code,
+        });
+        if (
+          sameOwnedGroup &&
+          code === 'recovery_scope_changed' &&
+          this.storage.readyObservationVersion === 1 &&
+          this._commonStateSubscribers.get(cid)?.size
+        ) {
+          this._queueSubscribedReadyRevalidation(cid);
+          this._wakeSubscribedReadyRevalidation();
+        }
+        return;
+      }
     }
   }
 
@@ -13868,11 +13906,108 @@ export class EncryptionManager<ErmisChatGenerics extends ExtendableGenerics = De
       // and reconciles an unknown HTTP outcome without another application POST.
       if (current.operation_kind === 'update') throw recoveryControlError('application_send_order_pending');
       this._traceApplicationIntent('predecessor', current);
-      await this._dispatchPreparedApplicationSend(current); assertScope();
+      const settledResponse = await this._dispatchPreparedApplicationSend(current); assertScope();
+      const activeChannel = this._getActiveChannel(current.cid);
+      if (activeChannel && typeof (activeChannel as any).completePendingE2eeAttachmentUpload === 'function') {
+        (activeChannel as any).completePendingE2eeAttachmentUpload(current.message_id, settledResponse);
+      }
+    }
+  }
+
+  private _canRetryApplicationSendAfterReadSetChurn(
+    cid: string,
+    e2eeGroupId: string,
+    canonical: string | null,
+    channel: any,
+    hadMembershipEvidence: boolean,
+    cleanupRevs: [object | undefined, object | undefined, object | undefined],
+    initialGeneration: number | undefined,
+    assertScope: () => void,
+    error: unknown,
+  ): boolean {
+    if ((error as { code?: string } | null)?.code !== 'recovery_scope_changed') return false;
+    try {
+      assertScope();
+    } catch {
+      return false;
+    }
+    if (this._providerPersistenceUncertain) return false;
+    if (
+      this._mlsCleanupRevisions.get(cid) !== cleanupRevs[0] ||
+      this._mlsCleanupRevisions.get(e2eeGroupId) !== cleanupRevs[1] ||
+      (canonical && this._mlsCleanupRevisions.get(canonical) !== cleanupRevs[2])
+    ) {
+      return false;
+    }
+    if (this._getActiveChannel(cid) !== channel) return false;
+    if (this._resolveChannelE2eeGroupId(cid, channel) !== e2eeGroupId) return false;
+    if (this._commonStateScope(e2eeGroupId) !== canonical) return false;
+    if (this._groupGenerations.get(e2eeGroupId)?.group_generation !== initialGeneration) return false;
+    if (channel && hadMembershipEvidence) {
+      const membership = channel.state?.membership as
+        | { channel_role?: string; banned?: boolean; blocked?: boolean }
+        | undefined;
+      const selfMember = channel.state?.members?.[this.userId!] as
+        | { channel_role?: string; banned?: boolean; blocked?: boolean }
+        | undefined;
+      if (!membership && !selfMember) return false;
+      const role = membership?.channel_role ?? selfMember?.channel_role;
+      if (role && ['pending', 'rejected', 'skipped'].includes(role)) return false;
+      if (membership?.banned || membership?.blocked || selfMember?.banned || selfMember?.blocked) return false;
+    }
+    return true;
+  }
+
+  private async _withApplicationReadSetRetry<T>(
+    cid: string,
+    e2eeGroupId: string,
+    work: () => Promise<T>,
+  ): Promise<T> {
+    const assertScope = this._captureSyncScopeGuard();
+    const channel = this._getActiveChannel(cid);
+    const canonical = this._commonStateScope(e2eeGroupId);
+    const hadMembershipEvidence = Boolean(channel?.state?.membership || channel?.state?.members?.[this.userId!]);
+    const cleanupRevs: [object | undefined, object | undefined, object | undefined] = [
+      this._mlsCleanupRevisions.get(cid),
+      this._mlsCleanupRevisions.get(e2eeGroupId),
+      canonical ? this._mlsCleanupRevisions.get(canonical) : undefined,
+    ];
+    const initialGeneration = this._groupGenerations.get(e2eeGroupId)?.group_generation;
+    const retryDelaysMs = [50, 150, 300, 600, 1000];
+    for (let attempt = 0; ; attempt++) {
+      try {
+        return await work();
+      } catch (error) {
+        const delayMs = retryDelaysMs[attempt];
+        if (
+          delayMs === undefined ||
+          !this._canRetryApplicationSendAfterReadSetChurn(
+            cid,
+            e2eeGroupId,
+            canonical,
+            channel,
+            hadMembershipEvidence,
+            cleanupRevs,
+            initialGeneration,
+            assertScope,
+            error,
+          )
+        ) {
+          throw error;
+        }
+        await new Promise((resolve) => setTimeout(resolve, delayMs));
+        assertScope();
+      }
     }
   }
 
   private async _prepareApplicationSend(record: PendingE2eeSendRecord, aad?: Uint8Array, rejectedCiphertext?: Uint8Array): Promise<PendingE2eeSendRecord> {
+    return this._withApplicationReadSetRetry(record.cid, record.e2ee_group_id, () =>
+      this._prepareApplicationSendOnce(record, aad, rejectedCiphertext),
+    );
+  }
+
+  private async _prepareApplicationSendOnce(record: PendingE2eeSendRecord, aad?: Uint8Array, rejectedCiphertext?: Uint8Array): Promise<PendingE2eeSendRecord> {
     const submitted = structuredClone(record), submittedAad = aad && new Uint8Array(aad);
     const assertScope = this._captureSyncScopeGuard(), storage = this.storage;
     if (storage.applicationSendCheckpointVersion !== 1 || storage.providerCheckpointCASVersion !== 1 ||
@@ -15750,6 +15885,13 @@ export class EncryptionManager<ErmisChatGenerics extends ExtendableGenerics = De
     }
   }
 
+  private _isNetworkOfflineForSend(): boolean {
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) return true;
+    if (this._channelEvidenceWasOffline) return true;
+    if (this.client?.wsConnection && this.client.wsConnection.isHealthy === false) return true;
+    return false;
+  }
+
   private async _sendPersistedPendingE2eeRecord(initialRecord: PendingE2eeSendRecord, onPrepared?: (record: PendingE2eeSendRecord) => void): Promise<any> {
     const fresh = this._freshApplicationSendRecords.has(initialRecord);
     this._freshApplicationSendRecords.delete(initialRecord);
@@ -15794,6 +15936,13 @@ export class EncryptionManager<ErmisChatGenerics extends ExtendableGenerics = De
           throw recoveryControlError('application_checkpoint_missing');
         return {message};
       }
+      reconciling = record.operation_kind !== 'update' && durable.application_http_started !== false;
+      if (record.operation_kind !== 'update' && !reconciling && this._isNetworkOfflineForSend()) {
+        // Never mark application_http_started=true while offline: keep the sealed
+        // ciphertext queued with application_http_started=false so reconnect submits
+        // it via POST /message instead of locking it to the read-only /message/reconcile route.
+        throw Object.assign(new Error('Network Error'), { code: 'ERR_NETWORK', isOffline: true });
+      }
       if (!fresh) {
         await this._assertRestoredSendGeneration(record, assertRecord); assertRecord();
         const latest = await storage.loadPendingE2eeSend(record.message_id); assertRecord();
@@ -15806,7 +15955,6 @@ export class EncryptionManager<ErmisChatGenerics extends ExtendableGenerics = De
         ...(record.forward_parent_cid ? {forward_parent_cid: record.forward_parent_cid} : {})};
       const body = {message: {id: record.message_id, mls_ciphertext: record.mls_ciphertext!, mls_epoch: record.mls_epoch!,
         group_generation: record.group_generation || 0, e2ee_group_id: record.e2ee_group_id, ...envelopeOptions}};
-      reconciling = record.operation_kind !== 'update' && durable.application_http_started !== false;
       if (record.operation_kind !== 'update' && !reconciling) {
         // Commit before HTTP. A crash or competing dispatch after this point
         // must resolve the canonical server record, never submit again.
@@ -16029,6 +16177,13 @@ export class EncryptionManager<ErmisChatGenerics extends ExtendableGenerics = De
       if (record.unsealed_intent_version === 1 && !record.mls_ciphertext && record.payload && channelType && channelId) {
         if (record.checkpoint_user_id !== this.userId || record.checkpoint_device_id !== this.deviceId ||
             record.signing_identity_sha256 !== sha256Hex(this.identity.signature_public_key())) throw recoveryControlError('recovery_scope_changed');
+        liveParams?.onProgress?.({
+          fileIndex: 0,
+          phase: 'sending',
+          loaded: 1,
+          total: 1,
+          percentage: 99,
+        });
         const response = await this._withE2eeSendLock(record.e2ee_group_id, async () => {
           const aadParams = record.aad_metadata as Parameters<typeof buildE2eeMessageAadV1>[0] | undefined;
           const aad = aadParams && hasE2eeAadMetadata(aadParams) ? buildE2eeMessageAadV1(aadParams) : undefined;
@@ -16475,7 +16630,7 @@ export class EncryptionManager<ErmisChatGenerics extends ExtendableGenerics = De
       const prior = await this.storage.loadPendingE2eeSend(messageId); assertScope();
       // Existing ciphertext/retry and completed-upload journals keep their
       // original adoption and reconciliation path inside preparation.
-      if (!prior) await this._reserveApplicationIntent(submitted, true);
+      if (!prior) await this._withApplicationReadSetRetry(cid, e2eeGroupId, () => this._reserveApplicationIntent(submitted, true));
       assertScope();
       onIntentReserved?.();
     }, waitForAdmission);

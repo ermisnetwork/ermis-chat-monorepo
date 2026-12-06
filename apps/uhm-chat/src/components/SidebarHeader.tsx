@@ -1,4 +1,5 @@
-import { Menu, Search, Plus, Palette, Globe, Inbox, Users, LogOut, ArrowLeft, X, ShieldCheck, ChevronRight } from 'lucide-react';
+import { UhmReportProblem } from '@/components/custom/UhmReportProblem';
+import { LifeBuoy, Search, Plus, Palette, Globe, Inbox, Users, LogOut, ArrowLeft, X, ShieldCheck, ChevronRight } from 'lucide-react';
 import { useRef, useEffect } from 'react';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
@@ -8,6 +9,10 @@ import {
   DropdownMenuItem,
   DropdownMenuSeparator,
   DropdownMenuTrigger,
+  DropdownMenuPortal,
+  DropdownMenuSub,
+  DropdownMenuSubContent,
+  DropdownMenuSubTrigger,
 } from '@/components/ui/dropdown-menu';
 import { useTranslation } from 'react-i18next';
 import {
@@ -50,6 +55,7 @@ export function SidebarHeader({
   const { contactCount } = useContactCount();
   const { openCreateChannelModal } = useUIStore();
   const searchInputRef = useRef<HTMLInputElement>(null);
+  const [reportOpen, setReportOpen] = useState(false);
   const [isProfileModalOpen, setIsProfileModalOpen] = useState(false);
   const [isRecoveryPinOpen, setIsRecoveryPinOpen] = useState(false);
 
@@ -120,9 +126,10 @@ export function SidebarHeader({
             <Button
               variant="ghost"
               size="icon"
+              aria-label={t('support.account_menu')}
               className="relative rounded-full hover:bg-zinc-100 dark:hover:bg-zinc-800 transition-all active:scale-95 shrink-0"
             >
-              <Menu className="w-5 h-5 text-zinc-600 dark:text-zinc-300" />
+              <Avatar image={user?.avatar} name={userDisplayName} size={28} />
               {inviteCount > 0 && (
                 <span className="absolute -top-0.5 -right-0.5 min-w-[16px] h-[16px] px-1 flex items-center justify-center rounded-full bg-red-500 border border-white dark:border-[#1a1828] text-[9px] font-bold text-white shadow-sm">
                   {inviteCount > 99 ? '99+' : inviteCount}
@@ -206,6 +213,20 @@ export function SidebarHeader({
 
             <DropdownMenuSeparator />
 
+            <DropdownMenuSub>
+              <DropdownMenuSubTrigger className="cursor-pointer gap-2">
+                <LifeBuoy className="h-4 w-4" />
+                {t('support.title')}
+              </DropdownMenuSubTrigger>
+              <DropdownMenuPortal>
+                <DropdownMenuSubContent>
+                  <DropdownMenuItem onSelect={() => setReportOpen(true)}>
+                    {t('support.report')}
+                  </DropdownMenuItem>
+                </DropdownMenuSubContent>
+              </DropdownMenuPortal>
+            </DropdownMenuSub>
+
             <DropdownMenuItem
               className="cursor-pointer text-red-500 focus:text-red-500 focus:bg-red-50 dark:focus:bg-red-950/50"
               onClick={handleLogout}
@@ -257,6 +278,7 @@ export function SidebarHeader({
       )}
 
       {/* Profile Modal */}
+      <UhmReportProblem open={reportOpen} onClose={() => setReportOpen(false)} />
       <ProfileModal isOpen={isProfileModalOpen} onClose={() => setIsProfileModalOpen(false)} />
       <UhmRecoveryPinDialog variant="privacy" isOpen={isRecoveryPinOpen} onClose={() => setIsRecoveryPinOpen(false)} />
     </div>

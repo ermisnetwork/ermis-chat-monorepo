@@ -316,9 +316,15 @@ export class Channel<ErmisChatGenerics extends ExtendableGenerics = DefaultGener
         publishOptimistic();
         const isOfflineError =
           error.code === 'ERR_NETWORK' ||
+          error.isOffline === true ||
           error.isWSFailure ||
+          (typeof navigator !== 'undefined' && navigator.onLine === false) ||
           !this.getClient().wsConnection?.isHealthy;
         this.state.updateMessageStatus(messageId, isOfflineError ? 'failed_offline' : 'error');
+        const failedMsg = this._findLocalMessageById(messageId);
+        if (failedMsg) {
+          this._dispatchLocalMessageStateEvent('message.updated', failedMsg as any, true);
+        }
         throw error;
       }
     }
@@ -529,8 +535,13 @@ export class Channel<ErmisChatGenerics extends ExtendableGenerics = DefaultGener
     if (existingPendingSend) existingPendingSend.phase = phase;
     else this._pendingE2eeAttachmentSends.set(record.message_id, { localAttachments, phase });
 
-    const restoredStatus = record.status === 'failed_retryable' ? 'error' : 'sending';
     const existing = this._findLocalMessageById(record.message_id);
+    const restoredStatus =
+      record.status === 'failed_retryable'
+        ? existing?.status === 'failed_offline'
+          ? 'failed_offline'
+          : 'error'
+        : 'sending';
     if (existing) {
       this.state.updateMessageById(record.message_id, (message) => ({
         ...message,
@@ -655,11 +666,13 @@ export class Channel<ErmisChatGenerics extends ExtendableGenerics = DefaultGener
   }
 
   failPendingE2eeAttachmentUpload(messageId: string, error: unknown): void {
-    const typedError = error as { code?: string; isWSFailure?: boolean; message?: string; status?: number; response?: { status?: number } };
+    const typedError = error as { code?: string; isOffline?: boolean; isWSFailure?: boolean; message?: string; status?: number; response?: { status?: number } };
     const hasHttpFailure = typeof typedError?.status === 'number' || typeof typedError?.response?.status === 'number';
     const isOffline = !hasHttpFailure && (
       typedError?.code === 'ERR_NETWORK' ||
+      typedError?.isOffline === true ||
       typedError?.isWSFailure === true ||
+      (typeof navigator !== 'undefined' && navigator.onLine === false) ||
       typedError?.message?.toLowerCase().includes('network error') === true ||
       this.getClient().wsConnection?.isHealthy === false);
     this.state.updateMessageById(messageId, (message) => ({
@@ -2667,8 +2680,20 @@ export class Channel<ErmisChatGenerics extends ExtendableGenerics = DefaultGener
     const areCapabilitiesChanged =
       [...(state.channel.own_capabilities || [])].sort().join() !==
       [...(Array.isArray(this.data?.own_capabilities) ? (this.data?.own_capabilities as string[]) : [])].sort().join();
+    const becameInitialized = !this.initialized;
     this.data = state.channel;
     this.offlineMode = false;
+    this.initialized = true;
+
+    if (becameInitialized) {
+      const initEvent = {
+        type: 'channel.updated',
+        cid: this.cid,
+        channel: this.data,
+      } as unknown as Event<ErmisChatGenerics>;
+      this._callChannelListeners(initEvent);
+      this.getClient()._callClientListeners(initEvent);
+    }
 
     if (areCapabilitiesChanged) {
       this.getClient().dispatchEvent({
@@ -2725,8 +2750,20 @@ export class Channel<ErmisChatGenerics extends ExtendableGenerics = DefaultGener
     const areCapabilitiesChanged =
       [...(state.channel.own_capabilities || [])].sort().join() !==
       [...(Array.isArray(this.data?.own_capabilities) ? (this.data?.own_capabilities as string[]) : [])].sort().join();
+    const becameInitialized = !this.initialized;
     this.data = state.channel;
     this.offlineMode = false;
+    this.initialized = true;
+
+    if (becameInitialized) {
+      const initEvent = {
+        type: 'channel.updated',
+        cid: state.channel.cid || this.cid,
+        channel: this.data,
+      } as unknown as Event<ErmisChatGenerics>;
+      this._callChannelListeners(initEvent);
+      this.getClient()._callClientListeners(initEvent);
+    }
 
     if (areCapabilitiesChanged) {
       this.getClient().dispatchEvent({
@@ -4213,7 +4250,7 @@ export class Channel<ErmisChatGenerics extends ExtendableGenerics = DefaultGener
             event.member.user_id === currentUserId &&
             this.cid
           ) {
-            const inviteReadSetRetryDelaysMs = [0, 50, 150, 300, 600];
+            const inviteReadSetRetryDelaysMs = [0, 50, 150, 300, 600, 1200];
             const runInviteAcceptedReady = (attempt: number): Promise<void> =>
               encryptionMgrAccept
                 .ensureChannelReady(this.type, this.id, this.cid, { source: 'invite_accepted' })
@@ -4226,6 +4263,9 @@ export class Channel<ErmisChatGenerics extends ExtendableGenerics = DefaultGener
                   const activeUserId = this.getClient().userID || this.getClient().user?.id;
                   const currentRole = (this.state.membership as { channel_role?: string } | undefined)?.channel_role;
                   const delayMs = inviteReadSetRetryDelaysMs[attempt];
+                  const needsReadyRetry =
+                    !encryptionMgrAccept.ownsE2eeGroup?.(this.cid) ||
+                    encryptionMgrAccept.getE2eeState?.(this.cid)?.state !== 'ready';
                   const canRetryAfterMembershipReadSetUpdate =
                     delayMs !== undefined &&
                     code === 'recovery_scope_changed' &&
@@ -4237,7 +4277,7 @@ export class Channel<ErmisChatGenerics extends ExtendableGenerics = DefaultGener
                     !['pending', 'rejected', 'skipped'].includes(currentRole!) &&
                     !(this.state.membership as { banned?: boolean } | undefined)?.banned &&
                     !(this.state.membership as { blocked?: boolean } | undefined)?.blocked &&
-                    !encryptionMgrAccept.ownsE2eeGroup?.(this.cid);
+                    needsReadyRetry;
                   if (canRetryAfterMembershipReadSetUpdate) {
                     return new Promise<void>((resolve) => {
                       setTimeout(() => {
@@ -4374,15 +4414,23 @@ export class Channel<ErmisChatGenerics extends ExtendableGenerics = DefaultGener
       case 'channel.topic.created':
         const members = event.channel?.members || [];
         const enrichedMembers = enrichWithUserInfo(members, users);
+        const topicCurrentUserId = this.getClient().userID || this.getClient().user?.id;
+        const topicSelfMember = topicCurrentUserId
+          ? enrichedMembers.find((m: any) => (m?.user_id || m?.user?.id) === topicCurrentUserId)
+          : undefined;
+        const topicMembership = topicSelfMember || channelState.membership;
 
         const topicState: any = {
           channel: event.channel,
           members: enrichedMembers,
+          ...(topicMembership ? { membership: topicMembership } : {}),
           messages: [],
           pinned_messages: [],
         };
         const topic = this.getClient().channel(event.channel_type || '', event.channel_id || '');
         topic.data = event.channel;
+        topic.offlineMode = false;
+        topic.initialized = true;
         topic._initializeState(topicState, 'latest');
 
         if (!channelState.topics) {

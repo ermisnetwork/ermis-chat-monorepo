@@ -1,3 +1,6 @@
+import { UhmReportProblem } from '@/components/custom/UhmReportProblem';
+import { mlsDevLogger } from '@/utils/mlsDevLogger';
+import { recordSupportHttp, recordSupportSocket, recordSupportUI } from '@/utils/supportDiagnostics';
 import { useState, useEffect, useMemo, useCallback, useRef } from 'react';
 import { BrowserRouter, Routes, Route, Navigate, useNavigate } from 'react-router-dom';
 import { ChatProvider } from '@ermis-network/ermis-chat-react';
@@ -78,8 +81,10 @@ const chatClientOptions: ErmisChatOptions = {
       window.localStorage.setItem(STORAGE_KEYS.REFRESH_TOKEN, refresh_token);
     }
   },
-  // logger: import.meta.env.DEV ? mlsDevLogger : [],
-  logger: ['info', 'warn', 'error']
+  logger: (level, message, extra) => {
+    recordSupportHttp(level, message, extra);
+    mlsDevLogger(level, message, extra);
+  }
 };
 
 const chatClient = ErmisChat.getInstance(
@@ -98,6 +103,9 @@ const chatClient = ErmisChat.getInstance(
       selfHosted: false,
     },
 );
+
+recordSupportUI('startup');
+chatClient.on(recordSupportSocket);
 
 const encryptionManager = new EncryptionManager();
 installMlsRepairDiagnostics(chatClient);
@@ -149,6 +157,7 @@ function BootstrapScreen({
   actionLabel?: string;
   onRetry?: () => void;
 }) {
+  const [reportOpen, setReportOpen] = useState(false);
   return (
     <div className="flex h-screen items-center justify-center bg-zinc-50 px-6 dark:bg-[#1a1828]">
       <div className="w-full max-w-sm rounded-3xl border border-zinc-200 bg-white p-6 text-center shadow-xl dark:border-zinc-800 dark:bg-[#211f30]">
@@ -168,6 +177,11 @@ function BootstrapScreen({
             {actionLabel || i18n.t('app.retry', 'Try Again')}
           </button>
         )}
+        <button type="button" className="mx-auto mt-4 block text-sm underline-offset-4 hover:underline"
+          onClick={() => setReportOpen(true)}>
+          {i18n.t('support.report')}
+        </button>
+        <UhmReportProblem open={reportOpen} onClose={() => setReportOpen(false)} />
       </div>
     </div>
   );

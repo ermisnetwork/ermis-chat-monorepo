@@ -1366,14 +1366,27 @@ export class ErmisChat<ErmisChatGenerics extends ExtendableGenerics = DefaultGen
       members: enrichedMembers,
       name: channelName,
     };
+    const selfMember = this.userID
+      ? enrichedMembers.find((m: any) => (m?.user_id || m?.user?.id) === this.userID)
+      : undefined;
+    const parentMembership =
+      event.type === 'channel.topic.created' && typeof channel.parent_cid === 'string'
+        ? this.activeChannels[channel.parent_cid]?.state?.membership
+        : undefined;
+    const resolvedMembership = selfMember || parentMembership;
     const channelState: any = {
       channel,
       members: enrichedMembers,
+      ...(resolvedMembership ? { membership: resolvedMembership } : {}),
       messages: [],
       pinned_messages: [],
     };
     const c = this.channel(event.channel_type || '', event.channel_id || '');
     c.data = channel;
+    if (event.type === 'channel.topic.created') {
+      c.offlineMode = false;
+      c.initialized = true;
+    }
     c._initializeState(channelState, 'latest');
   }
 
@@ -1769,7 +1782,7 @@ export class ErmisChat<ErmisChatGenerics extends ExtendableGenerics = DefaultGen
                 isE2ee &&
                 mgr?.initialized &&
                 this.activeChannels[c.cid] === c &&
-                !mgr.ownsE2eeGroup?.(c.cid)
+                (!mgr.ownsE2eeGroup?.(c.cid) || mgr.getE2eeState?.(c.cid)?.state !== 'ready')
               ) {
                 void mgr
                   .ensureChannelReady(c.type, c.id, c.cid, { source: 'invite_accepted' })
@@ -1903,6 +1916,7 @@ export class ErmisChat<ErmisChatGenerics extends ExtendableGenerics = DefaultGen
     }
 
     if(event.type==='connection.changed' && typeof event.online==='boolean')this.encryptionManager?.noteRecoveryTransportState?.(event.online);
+    if(event.type==='connection.recovered')this.encryptionManager?.noteRecoveryTransportState?.(true);
 
     if ((event.type === 'connection.changed' && event.online === true) || event.type === 'connection.recovered') {
       void this.encryptionManager?.reconcileMlsRecovery?.().catch(() => {
@@ -1912,7 +1926,8 @@ export class ErmisChat<ErmisChatGenerics extends ExtendableGenerics = DefaultGen
 
     if (event.type === 'connection.recovered') {
       postListenerCallbacks.push(() => {
-        // Auto-resend offline failed messages
+        // Auto-resend offline failed messages sequentially per channel to preserve
+        // E2EE sender ordering and avoid racing concurrent retry calls.
         Object.values(this.activeChannels).forEach((channel) => {
           if (!channel.state?.messages) return;
           const offlineFailedMsgs = channel.state.messages.filter(
@@ -1921,16 +1936,22 @@ export class ErmisChat<ErmisChatGenerics extends ExtendableGenerics = DefaultGen
               m.user?.id === this.userID &&
               (!m.attachments || m.attachments.length === 0),
           );
-          offlineFailedMsgs.forEach((msg) => {
-            if (msg.id) {
-              channel.retryMessage(msg.id).catch((err) => {
+          if (!offlineFailedMsgs.length) return;
+          void (async () => {
+            for (const msg of offlineFailedMsgs) {
+              if (!msg.id) continue;
+              const current = channel.state.findMessage(msg.id);
+              if (current && current.status !== 'failed_offline') continue;
+              try {
+                await channel.retryMessage(msg.id);
+              } catch (err) {
                 this.logger('error', `Failed to auto-resend offline message ${msg.id}`, {
                   tags: ['offline', 'retry'],
                   err,
                 });
-              });
+              }
             }
-          });
+          })();
         });
       });
     }
