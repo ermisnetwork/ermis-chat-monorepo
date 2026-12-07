@@ -173,6 +173,63 @@ export class ChannelState<ErmisChatGenerics extends ExtendableGenerics = Default
       messageSetToAddToIfDoesNotExist,
     );
 
+    // Prevent middle-message gaps when a fresh latest-page snapshot arrives after a disconnect
+    // or idle period with more than one page of missed messages. If the incoming page does not
+    // overlap the existing latest set and is strictly newer with a sequence/page gap, replace
+    // the stale confirmed window so upward pagination fetches the missing middle contiguously.
+    if (
+      initializing &&
+      addIfDoesNotExist &&
+      targetMessageSetIndex !== -1 &&
+      messageSetToAddToIfDoesNotExist !== 'new' &&
+      this.messageSets[targetMessageSetIndex]?.isLatest
+    ) {
+      const targetSet = this.messageSets[targetMessageSetIndex];
+      const existingConfirmed = targetSet.messages.filter(
+        (m) => m.status !== 'sending' && m.status !== 'failed',
+      );
+      const incomingMain = newMessages.filter(
+        (m: any) => !m.parent_id && m.display_type !== 'unavailable',
+      );
+      if (
+        existingConfirmed.length > 0 &&
+        incomingMain.length > 0 &&
+        !this.areMessageSetsOverlap(existingConfirmed, incomingMain)
+      ) {
+        const existingSeqs = existingConfirmed
+          .map((m: any) => Number(m.msg_seq))
+          .filter((seq) => Number.isFinite(seq) && seq > 0);
+        const incomingSeqs = incomingMain
+          .map((m: any) => Number(m.msg_seq))
+          .filter((seq) => Number.isFinite(seq) && seq > 0);
+
+        let isDisjointNewerWindow = false;
+        if (existingSeqs.length > 0 && incomingSeqs.length > 0) {
+          const existingMaxSeq = Math.max(...existingSeqs);
+          const incomingMinSeq = Math.min(...incomingSeqs);
+          isDisjointNewerWindow = incomingMinSeq > existingMaxSeq + 1;
+        } else if (incomingMain.length > 1) {
+          const existingMaxTime = Math.max(
+            ...existingConfirmed.map((m) =>
+              m.created_at instanceof Date ? m.created_at.getTime() : new Date(m.created_at || 0).getTime(),
+            ),
+          );
+          const incomingMinTime = Math.min(
+            ...incomingMain.map((m: any) =>
+              m.created_at instanceof Date ? m.created_at.getTime() : new Date(m.created_at || 0).getTime(),
+            ),
+          );
+          isDisjointNewerWindow = incomingMinTime > existingMaxTime;
+        }
+
+        if (isDisjointNewerWindow) {
+          targetSet.messages = targetSet.messages.filter(
+            (m) => m.status === 'sending' || m.status === 'failed',
+          );
+        }
+      }
+    }
+
     for (let i = 0; i < messagesToAdd.length; i += 1) {
       const rawMsg = messagesToAdd[i] as any;
 

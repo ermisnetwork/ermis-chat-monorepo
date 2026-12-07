@@ -347,7 +347,7 @@ export const UhmMessageInput: React.FC<UhmMessageInputProps> = ({
   const filesRef = useRef(files);
   filesRef.current = files;
 
-  const { isDragging } = useDragAndDrop(handleFilesSelected, !secureReady || !canSendMessage || !!editingMessage || !!quotedMessage);
+  const { isDragging } = useDragAndDrop(handleFilesSelected, !secureReady || !canSendMessage || !!editingMessage);
 
   // Mentions
   const members = useMemo(() => {

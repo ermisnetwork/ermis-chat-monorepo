@@ -8005,6 +8005,7 @@ export class EncryptionManager<ErmisChatGenerics extends ExtendableGenerics = De
           return {
             ...message,
             content_type: 'standard',
+            e2ee_status: undefined,
             user: pickUserWithDisplayName(
               message.user_id,
               stateUser,
@@ -8030,6 +8031,7 @@ export class EncryptionManager<ErmisChatGenerics extends ExtendableGenerics = De
             messageSet.messages[i] = {
               ...msg,
               content_type: 'standard',
+              e2ee_status: undefined,
               text: dec.text ?? '',
               attachments: dec.attachments ?? msg.attachments,
               sticker_url: dec.sticker_url ?? msg.sticker_url,
@@ -8038,12 +8040,27 @@ export class EncryptionManager<ErmisChatGenerics extends ExtendableGenerics = De
         });
       }
 
+      const publishedMessages = messages.map((message) => ({
+        ...message,
+        content_type: 'standard',
+        e2ee_status: undefined,
+      }));
+
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
       (this.client as any)?.dispatchEvent?.({
         type: 'e2ee.post_join_sync' as any,
         cid: routeCid,
-        messages: messages.map((message) => ({ ...message, content_type: 'standard' })),
+        messages: publishedMessages,
       } as any);
+
+      for (const publishedMessage of publishedMessages) {
+        // eslint-disable-next-line @typescript-eslint/no-explicit-any
+        (this.client as any)?.dispatchEvent?.({
+          type: 'e2ee.message_decrypted' as any,
+          cid: routeCid,
+          message: publishedMessage,
+        } as any);
+      }
     }
   }
 
@@ -8530,26 +8547,37 @@ export class EncryptionManager<ErmisChatGenerics extends ExtendableGenerics = De
             const dormant = completedBootstrap.has(scopeCid) && !this.groups.has(scopeCid);
             const flushed = dormant ? null : await this._flushPendingSnapshotsForScope(scopeCid); assertSyncScope();
             const currentCursor = syncCursors[scopeCid] ?? this._nowEventCursor();
+            const advancedEmptyCursor =
+              channelResult.has_more &&
+              channelResult.next_cursor &&
+              compareEventCursor(channelResult.next_cursor, currentCursor) > 0
+                ? channelResult.next_cursor
+                : null;
+            const effectiveCursor = advancedEmptyCursor ?? currentCursor;
+            if (advancedEmptyCursor) {
+              syncCursors[scopeCid] = advancedEmptyCursor;
+              hasMore = true;
+            }
             queueState(
               this._makeSyncState(
                 scopeCid,
                 channelResult.has_more ? 'syncing' : 'ready',
                 currentCursor,
-                currentCursor,
+                effectiveCursor,
                 {
                   server_next_cursor: channelResult.next_cursor?.created_at,
                   server_next_event_cursor: channelResult.next_cursor,
                   has_more: channelResult.has_more,
-                  needs_retry: channelResult.has_more,
+                  needs_retry: channelResult.has_more && !advancedEmptyCursor,
                   processed_events: 0,
                   buffered_messages: flushed?.pending.length,
                 },
               ),
             );
-            if (channelResult.has_more) {
+            if (channelResult.has_more && !advancedEmptyCursor) {
               scopeSyncCompletedCids.delete(scopeCid);
               blockedScopes.add(scopeCid);
-            } else {
+            } else if (!channelResult.has_more) {
               await finishScope(scopeCid);
             }
             continue;
@@ -9461,21 +9489,32 @@ export class EncryptionManager<ErmisChatGenerics extends ExtendableGenerics = De
 
       if (!result?.events || result.events.length === 0) {
         const flushed = await this._flushPendingSnapshotsForScope(cid); assertSyncScope();
+        const advancedEmptyCursor =
+          result?.has_more &&
+          result?.next_cursor &&
+          compareEventCursor(result.next_cursor, startedCursor) > 0
+            ? result.next_cursor
+            : null;
+        const nextDurable = advancedEmptyCursor ?? startedCursor;
         finalState = this._makeSyncState(
           cid,
-          result?.has_more ? 'needs_retry' : 'ready',
+          result?.has_more ? (advancedEmptyCursor ? 'syncing' : 'needs_retry') : 'ready',
           startedCursor,
-          startedCursor,
+          nextDurable,
           {
             server_next_cursor: result?.next_cursor?.created_at,
             server_next_event_cursor: result?.next_cursor,
             has_more: !!result?.has_more,
-            needs_retry: !!result?.has_more,
+            needs_retry: !!result?.has_more && !advancedEmptyCursor,
             buffered_messages: flushed.pending.length,
           },
         );
-        await this._saveEncryptionSyncCheckpoint({ scopeCursors: { [cid]: startedCursor } }); assertSyncScope();
+        await this._saveEncryptionSyncCheckpoint({ scopeCursors: { [cid]: nextDurable } }); assertSyncScope();
         this._emitSyncState(finalState); assertSyncScope();
+        if (advancedEmptyCursor) {
+          cursor = advancedEmptyCursor;
+          continue;
+        }
         return finalState;
       }
 
