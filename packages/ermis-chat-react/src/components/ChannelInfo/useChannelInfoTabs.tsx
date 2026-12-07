@@ -225,6 +225,7 @@ export const useChannelInfoTabs = (props: ChannelInfoTabsProps) => {
     channel.on('message.updated', handleEvent);
     const client = channel.getClient();
     const decryptedSub = client?.on('e2ee.message_decrypted' as any, handleE2eeDecrypted);
+    const postJoinSub = client?.on('e2ee.post_join_sync' as any, handleE2eeDecrypted);
 
     return () => {
       channel.off('message.new', handleEvent);
@@ -232,6 +233,7 @@ export const useChannelInfoTabs = (props: ChannelInfoTabsProps) => {
       channel.off('message.deleted_for_me', handleEvent);
       channel.off('message.updated', handleEvent);
       decryptedSub?.unsubscribe();
+      postJoinSub?.unsubscribe();
     };
   }, [channel, isVisible, forceRefreshAttachments]);
 

@@ -8052,15 +8052,6 @@ export class EncryptionManager<ErmisChatGenerics extends ExtendableGenerics = De
         cid: routeCid,
         messages: publishedMessages,
       } as any);
-
-      for (const publishedMessage of publishedMessages) {
-        // eslint-disable-next-line @typescript-eslint/no-explicit-any
-        (this.client as any)?.dispatchEvent?.({
-          type: 'e2ee.message_decrypted' as any,
-          cid: routeCid,
-          message: publishedMessage,
-        } as any);
-      }
     }
   }
 
@@ -8549,6 +8540,7 @@ export class EncryptionManager<ErmisChatGenerics extends ExtendableGenerics = De
             const currentCursor = syncCursors[scopeCid] ?? this._nowEventCursor();
             const advancedEmptyCursor =
               channelResult.has_more &&
+              channelResult.filtered_cursor_safe === true &&
               channelResult.next_cursor &&
               compareEventCursor(channelResult.next_cursor, currentCursor) > 0
                 ? channelResult.next_cursor
@@ -9491,6 +9483,7 @@ export class EncryptionManager<ErmisChatGenerics extends ExtendableGenerics = De
         const flushed = await this._flushPendingSnapshotsForScope(cid); assertSyncScope();
         const advancedEmptyCursor =
           result?.has_more &&
+          result?.filtered_cursor_safe === true &&
           result?.next_cursor &&
           compareEventCursor(result.next_cursor, startedCursor) > 0
             ? result.next_cursor

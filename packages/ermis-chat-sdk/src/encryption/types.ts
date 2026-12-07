@@ -1751,6 +1751,7 @@ export interface ScopeSyncResult {
   events: ScopeSyncEvent[];
   has_more: boolean;
   next_cursor?: EventCursor;
+  filtered_cursor_safe?: boolean;
 }
 
 /** Generation snapshot returned by POST /v1/e2ee/mls/recovery/discover. */

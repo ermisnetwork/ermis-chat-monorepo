@@ -174,9 +174,10 @@ export class ChannelState<ErmisChatGenerics extends ExtendableGenerics = Default
     );
 
     // Prevent middle-message gaps when a fresh latest-page snapshot arrives after a disconnect
-    // or idle period with more than one page of missed messages. If the incoming page does not
-    // overlap the existing latest set and is strictly newer with a sequence/page gap, replace
-    // the stale confirmed window so upward pagination fetches the missing middle contiguously.
+    // or idle period with more than one page of missed messages (including when a realtime event
+    // already landed at the top of the new window, e.g. cache [1,2,3,43] + page [41,42,43]).
+    // Prune only stale pre-gap confirmed messages so upward pagination fetches the missing middle
+    // contiguously while preserving pending local messages and contiguous scrolled history.
     if (
       initializing &&
       addIfDoesNotExist &&
@@ -191,24 +192,30 @@ export class ChannelState<ErmisChatGenerics extends ExtendableGenerics = Default
       const incomingMain = newMessages.filter(
         (m: any) => !m.parent_id && m.display_type !== 'unavailable',
       );
-      if (
-        existingConfirmed.length > 0 &&
-        incomingMain.length > 0 &&
-        !this.areMessageSetsOverlap(existingConfirmed, incomingMain)
-      ) {
-        const existingSeqs = existingConfirmed
-          .map((m: any) => Number(m.msg_seq))
-          .filter((seq) => Number.isFinite(seq) && seq > 0);
+      if (existingConfirmed.length > 0 && incomingMain.length > 0) {
+        const incomingIds = new Set(incomingMain.map((m) => m.id));
         const incomingSeqs = incomingMain
           .map((m: any) => Number(m.msg_seq))
           .filter((seq) => Number.isFinite(seq) && seq > 0);
 
-        let isDisjointNewerWindow = false;
-        if (existingSeqs.length > 0 && incomingSeqs.length > 0) {
-          const existingMaxSeq = Math.max(...existingSeqs);
+        if (incomingSeqs.length > 0) {
           const incomingMinSeq = Math.min(...incomingSeqs);
-          isDisjointNewerWindow = incomingMinSeq > existingMaxSeq + 1;
-        } else if (incomingMain.length > 1) {
+          const existingBefore = existingConfirmed.filter((m: any) => {
+            if (incomingIds.has(m.id)) return false;
+            const seq = Number(m.msg_seq);
+            return Number.isFinite(seq) && seq > 0 && seq < incomingMinSeq;
+          });
+          if (existingBefore.length > 0) {
+            const maxBeforeSeq = Math.max(...existingBefore.map((m: any) => Number(m.msg_seq)));
+            if (incomingMinSeq > maxBeforeSeq + 1) {
+              const staleIds = new Set(existingBefore.map((m) => m.id));
+              targetSet.messages = targetSet.messages.filter((m) => !staleIds.has(m.id));
+            }
+          }
+        } else if (
+          incomingMain.length > 1 &&
+          !this.areMessageSetsOverlap(existingConfirmed, incomingMain)
+        ) {
           const existingMaxTime = Math.max(
             ...existingConfirmed.map((m) =>
               m.created_at instanceof Date ? m.created_at.getTime() : new Date(m.created_at || 0).getTime(),
@@ -219,13 +226,11 @@ export class ChannelState<ErmisChatGenerics extends ExtendableGenerics = Default
               m.created_at instanceof Date ? m.created_at.getTime() : new Date(m.created_at || 0).getTime(),
             ),
           );
-          isDisjointNewerWindow = incomingMinTime > existingMaxTime;
-        }
-
-        if (isDisjointNewerWindow) {
-          targetSet.messages = targetSet.messages.filter(
-            (m) => m.status === 'sending' || m.status === 'failed',
-          );
+          if (incomingMinTime > existingMaxTime) {
+            targetSet.messages = targetSet.messages.filter(
+              (m) => m.status === 'sending' || m.status === 'failed',
+            );
+          }
         }
       }
     }
