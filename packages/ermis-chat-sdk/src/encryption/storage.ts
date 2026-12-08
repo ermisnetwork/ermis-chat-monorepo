@@ -1152,6 +1152,7 @@ export class IndexedDBEncryptionStorage implements EncryptionStorageAdapter {
         store = tx.objectStore(STORE_PENDING_SENDS), meta = tx.objectStore(STORE_META), cid = row.e2ee_group_id;
       const requests = {row:store.get(row.message_id), identity:tx.objectStore(STORE_IDENTITY).get(`${user}:${device}`),
         revision:meta.get(`provider_revision:${user}:${device}`), provider:admission?undefined:meta.get(`provider:${user}:${device}`),
+        providerKey:admission?meta.getKey(`provider:${user}:${device}`):undefined,
         marker:admission?tx.objectStore(STORE_GROUPS).get(cid):undefined,
         control:admission?meta.get(recoveryControlKey(cid,device)):undefined,
         mutation:admission?meta.get(`mls_mutation:v1:${cid}`):undefined,
@@ -1172,8 +1173,24 @@ export class IndexedDBEncryptionStorage implements EncryptionStorageAdapter {
           assertOwner();
           if (!sameSyncCheckpointValue(requests.identity.result, expected.identity_bytes)) throw recoveryControlError('provider_checkpoint_conflict');
           if(admission) {
-            const marker=requests.marker?.result as MlsGroupGenerationMarker|undefined, control=requests.control?.result as RecoveryControlCheckpoint|undefined;
-            if(typeof requests.revision.result!=='string' || !requests.revision.result || !marker || marker.cid!==cid ||
+            const rawMarker = requests.marker?.result;
+            let marker: MlsGroupGenerationMarker | undefined;
+            if (rawMarker === true) {
+              // Legacy v6 stored boolean `true` in STORE_GROUPS for generation-0 groups.
+              // Normalize in-place so first E2EE send after version jump never fails with old_group_generation.
+              marker = { cid, group_generation: 0, group_id: null, current_epoch: 0, status: 'active', updated_at: Date.now() };
+              tx.objectStore(STORE_GROUPS).put(marker, cid);
+            } else {
+              marker = rawMarker as MlsGroupGenerationMarker | undefined;
+            }
+            let effectiveRevision = requests.revision.result;
+            if ((typeof effectiveRevision !== 'string' || !effectiveRevision) && requests.providerKey?.result !== undefined) {
+              // Legacy v6 provider existed without provider_revision; initialize lazily.
+              effectiveRevision = randomId();
+              meta.put(effectiveRevision, `provider_revision:${user}:${device}`);
+            }
+            const control=requests.control?.result as RecoveryControlCheckpoint|undefined;
+            if(typeof effectiveRevision!=='string' || !effectiveRevision || !marker || marker.cid!==cid ||
                 marker.status!=='active' || marker.group_generation!==expected.group_generation)throw recoveryControlError('old_group_generation');
             if(control){validateRecoveryControl(control);if(control.user_id!==user || control.device_id!==device || control.cid!==cid ||
                 control.group_generation!==marker.group_generation || control.recovery_action==='manual_intervention_required')throw recoveryControlError('recovery_scope_changed');}
