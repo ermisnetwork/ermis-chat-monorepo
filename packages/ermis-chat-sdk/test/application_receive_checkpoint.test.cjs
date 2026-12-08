@@ -221,3 +221,36 @@ test('partial HTTP200 scope body fails within its read budget without cursor adv
   response?.destroy();for(const socket of sockets)socket.destroy();if(syncOutcome)await syncOutcome;if(receive)await receive.catch(()=>{});await new Promise(r=>server.close(r));await f.close();
  }
 });
+
+test('realtime burst exceeding 32 queued checkpoints preserves FIFO order without provider_mutation_busy loss',async()=>{
+ const f=await fixture(),entered=latch(),release=latch();
+ const blocker=f.m._withProviderMutation(async()=>{entered.open();await release.promise;});
+ await entered.promise;
+ const burst=Array.from({length:45},(_,i)=>f.message(`burst-${i}`,{msg_seq:i+1,last_event_seq:i+1}));
+ const pending=burst.map(m=>f.m.processE2eeMessage(f.cid,m));
+ await new Promise(setImmediate);
+ assert.ok(f.m._providerMutationQueued<=2,'per-group FIFO queue must not flood the 32-slot provider mutation queue');
+ release.open();await blocker;
+ const results=await Promise.all(pending);
+ assert.deepEqual(results.map(r=>r?.text),burst.map((_,i)=>`burst-${i}`));
+ assert.equal(f.m._providerMutationQueued,0);
+ assert.equal(f.m._realtimeReceiveQueues.size,0);
+ await f.close();
+});
+
+test('realtime receive waits for provider mutation admission when all 32 slots are occupied',async()=>{
+ const f=await fixture(),entered=latch(),release=latch();
+ const first=f.m._withProviderMutation(async()=>{entered.open();await release.promise;});
+ await entered.promise;
+ const fillers=Array.from({length:31},()=>f.m._withProviderMutation(async()=>{}));
+ assert.equal(f.m._providerMutationQueued,32);
+ const msg=f.message('admitted-after-queue-32',{msg_seq:1,last_event_seq:1});
+ let resolved=false;
+ const receive=f.m.processE2eeMessage(f.cid,msg).then(r=>{resolved=true;return r;});
+ await new Promise(setImmediate);
+ assert.equal(resolved,false);
+ release.open();await Promise.all([first,...fillers]);
+ assert.equal((await receive).text,'admitted-after-queue-32');
+ assert.equal(f.m._providerMutationQueued,0);
+ await f.close();
+});

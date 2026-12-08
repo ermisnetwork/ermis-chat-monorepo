@@ -577,6 +577,8 @@ export class EncryptionManager<ErmisChatGenerics extends ExtendableGenerics = De
   private _hotReadyScopes: string[] = [];
   private _retiredHotReady = new Map<string, ReadyReproofOwner>();
   private _providerMutationQueued = 0;
+  private _providerMutationAdmissionWake: { promise: Promise<void>; release: () => void } | null = null;
+  private _realtimeReceiveQueues = new Map<string, Promise<void>>();
   private _providerCheckpointInFlight = false;
   private _providerPersistenceUncertain = false;
   private _providerScopeRevision = 0;
@@ -822,6 +824,53 @@ export class EncryptionManager<ErmisChatGenerics extends ExtendableGenerics = De
         this._destroyDeferredProvider = null;
       }
       this._providerMutationQueued -= 1;
+      this._wakeProviderMutationAdmission();
+      release();
+    }
+  }
+
+  private _wakeProviderMutationAdmission(): void {
+    const wake = this._providerMutationAdmissionWake;
+    if (!wake) return;
+    this._providerMutationAdmissionWake = null;
+    wake.release();
+  }
+
+  private async _waitForProviderMutationAdmission(assertScope: () => void): Promise<void> {
+    while (this._providerMutationQueued >= 32) {
+      assertScope();
+      if (!this._providerMutationAdmissionWake) {
+        let release!: () => void;
+        const promise = new Promise<void>((resolve) => {
+          release = resolve;
+        });
+        this._providerMutationAdmissionWake = { promise, release };
+      }
+      await this._providerMutationAdmissionWake.promise;
+      assertScope();
+    }
+  }
+
+  private async _enqueueRealtimeReceive<T>(
+    groupCid: string,
+    assertScope: () => void,
+    work: () => Promise<T>,
+  ): Promise<T> {
+    const previous = this._realtimeReceiveQueues.get(groupCid) || Promise.resolve();
+    let release!: () => void;
+    const next = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const tail = previous.catch(() => undefined).then(() => next);
+    this._realtimeReceiveQueues.set(groupCid, tail);
+    try {
+      await previous.catch(() => undefined);
+      assertScope();
+      return await work();
+    } finally {
+      if (this._realtimeReceiveQueues.get(groupCid) === tail) {
+        this._realtimeReceiveQueues.delete(groupCid);
+      }
       release();
     }
   }
@@ -14787,7 +14836,8 @@ export class EncryptionManager<ErmisChatGenerics extends ExtendableGenerics = De
     const assertScope = () => { capturedScope(); if (this._providerPersistenceUncertain) throw recoveryControlError('provider_persistence_uncertain'); };
     assertScope();
     message = structuredClone(message);
-    const versionKey = JSON.stringify([cid, this._resolveMessageE2eeGroupId(message, cid), message.group_generation || 0,
+    const groupCid = this._resolveMessageE2eeGroupId(message, cid);
+    const versionKey = JSON.stringify([cid, groupCid, message.group_generation || 0,
       this._messageVersionKey(message), message.mls_ciphertext ? ciphertextSha256(normalizeRequiredBytes(message.mls_ciphertext, 'mls_ciphertext'), this._attachmentCryptoProvider) : null]);
     if (this._decryptPromises.has(versionKey)) {
       sdkLog(
@@ -14798,7 +14848,12 @@ export class EncryptionManager<ErmisChatGenerics extends ExtendableGenerics = De
       const result = await this._decryptPromises.get(versionKey)!; assertScope(); return result;
     }
 
-    const promise = this._processE2eeMessageInternal(cid, message);
+    // Serialize realtime decrypts per MLS group so bursts never overflow the
+    // 32-slot provider checkpoint queue or skip ahead past OpenMLS's
+    // out_of_order_tolerance window.
+    const promise = this._enqueueRealtimeReceive(groupCid, assertScope, () =>
+      this._processE2eeMessageInternal(cid, message),
+    );
     this._decryptPromises.set(versionKey, promise);
 
     try {
@@ -14944,7 +14999,26 @@ export class EncryptionManager<ErmisChatGenerics extends ExtendableGenerics = De
     });
 
     try {
-      const storedMsg = await this._receiveApplicationCheckpoint(routeCid, groupCid, {...message, mls_ciphertext: ciphertext}); assertScope();
+      let storedMsg: StoredMessage;
+      while (true) {
+        await this._waitForProviderMutationAdmission(assertScope);
+        try {
+          storedMsg = await this._receiveApplicationCheckpoint(routeCid, groupCid, {...message, mls_ciphertext: ciphertext});
+          break;
+        } catch (admitErr) {
+          assertScope();
+          if ((admitErr as {code?: string})?.code === 'provider_mutation_busy' && !this._providerPersistenceUncertain) {
+            if (this._providerMutationQueued >= 32) {
+              await this._waitForProviderMutationAdmission(assertScope);
+            } else {
+              await this._providerMutationTail.catch(() => undefined);
+              assertScope();
+            }
+            continue;
+          }
+          throw admitErr;
+        }
+      }
       assertScope();
       this._decryptedMsgIds.add(versionKey);
       await this._clearRepairIssue(routeCid, message); assertScope();
@@ -17112,6 +17186,8 @@ export class EncryptionManager<ErmisChatGenerics extends ExtendableGenerics = De
       this._generationRecoveryRetryTimerAt = null;
     }
     this._channelReadyUntil.clear();
+    this._realtimeReceiveQueues.clear();
+    this._wakeProviderMutationAdmission();
     this._providerRestored = false;
     // Reset storage so next initialize() creates a new user-scoped instance
     this.storage = null as unknown as EncryptionStorageAdapter;
