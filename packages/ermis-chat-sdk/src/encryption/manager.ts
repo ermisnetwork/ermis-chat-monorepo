@@ -1725,6 +1725,13 @@ export class EncryptionManager<ErmisChatGenerics extends ExtendableGenerics = De
     };
     const storage = this.storage, userId = this.userId!, deviceId = this.deviceId!;
     if (storage.providerCheckpointCASVersion === 1 && !storage.loadProviderCheckpoint) throw recoveryControlError('client_upgrade_required');
+    if (typeof storage.rollbackReceiveCheckpointIfSafe === 'function') {
+      const recovered = await storage.rollbackReceiveCheckpointIfSafe(userId, deviceId);
+      assertBase();
+      if (recovered.rolledBack) {
+        sdkLog('warn', '[MLS] receive_checkpoint stage=crash_recovery rolled_back=true');
+      }
+    }
     const checkpoint = await storage.loadIdentityCheckpoint!(userId, deviceId);
     assertBase();
     this._providerDurableBase = {storage, userId, deviceId, revision: checkpoint.revision};
@@ -2481,6 +2488,70 @@ export class EncryptionManager<ErmisChatGenerics extends ExtendableGenerics = De
       await storage.saveMessage(structuredClone(message)); assertScope();
       if (this._pendingApplicationWrites.get(key) === message) this._pendingApplicationWrites.delete(key);
     }
+  }
+
+  /**
+   * Receive-only pre-batch OpenMLS provider checkpoint helpers (0% AEAD nonce reuse).
+   * Every outbound mutation invalidates the checkpoint and increments the persistent
+   * monotonic `outbound_fence` BEFORE executing.
+   */
+  async currentReceiveOutboundFence(scopeCid?: string): Promise<number> {
+    if (!this.userId || !this.deviceId || typeof this.storage.currentReceiveOutboundFence !== 'function') return 0;
+    return this.storage.currentReceiveOutboundFence(this.userId, this.deviceId, scopeCid);
+  }
+
+  async invalidateReceiveCheckpointForOutbound(scopeCid?: string): Promise<number> {
+    if (!this.userId || !this.deviceId || typeof this.storage.invalidateReceiveCheckpointForOutbound !== 'function') return 0;
+    return this.storage.invalidateReceiveCheckpointForOutbound(this.userId, this.deviceId, scopeCid);
+  }
+
+  async captureReceiveCheckpoint(scopeCid: string): Promise<boolean> {
+    if (!this.provider || !this.userId || !this.deviceId || typeof this.storage.captureReceiveCheckpoint !== 'function') {
+      return false;
+    }
+    const bytes = new Uint8Array(this.provider.to_bytes());
+    const revision = this._providerDurableBase?.revision ?? null;
+    return this.storage.captureReceiveCheckpoint(this.userId, this.deviceId, scopeCid, bytes, revision);
+  }
+
+  async commitReceiveCheckpoint(): Promise<void> {
+    if (!this.userId || !this.deviceId || typeof this.storage.commitReceiveCheckpoint !== 'function') return;
+    await this.storage.commitReceiveCheckpoint(this.userId, this.deviceId);
+  }
+
+  async rollbackReceiveCheckpointIfSafe(expectedScopeCid?: string): Promise<boolean> {
+    if (!this.userId || !this.deviceId || typeof this.storage.rollbackReceiveCheckpointIfSafe !== 'function') return false;
+    const result = await this.storage.rollbackReceiveCheckpointIfSafe(this.userId, this.deviceId, expectedScopeCid);
+    if (!result.rolledBack || !result.provider_bytes) return false;
+    if (wasmModule?.Provider?.from_bytes) {
+      const restoredProvider = wasmModule.Provider.from_bytes(new Uint8Array(result.provider_bytes));
+      const oldProvider = this.provider;
+      this.provider = restoredProvider;
+      this._providerDurableBase = {
+        storage: this.storage,
+        userId: this.userId,
+        deviceId: this.deviceId,
+        revision: result.provider_revision ?? null,
+      };
+      for (const [cid, marker] of this._groupGenerations) {
+        const previous = this.groups.get(cid);
+        try {
+          const reloaded = marker?.group_generation && marker.group_id
+            ? wasmModule.Group.load_with_group_id(restoredProvider, marker.group_id)
+            : wasmModule.Group.load(restoredProvider, cid);
+          this.groups.set(cid, reloaded);
+          previous?.free?.();
+        } catch {
+          // Group may not exist in restored snapshot; leave unloaded for normal reload.
+        }
+      }
+      oldProvider?.free?.();
+    }
+    return true;
+  }
+
+  async recoverPendingReceiveCheckpoint(): Promise<boolean> {
+    return this.rollbackReceiveCheckpointIfSafe();
   }
 
   private async _persistProviderStrict(): Promise<void> {
@@ -11123,6 +11194,7 @@ export class EncryptionManager<ErmisChatGenerics extends ExtendableGenerics = De
     let published!: PendingMlsMutation;
     await this._withProviderMutation(async (provider, assertQueue, replaceProvider) => {
       assertTarget(); assertQueue();
+      await this.invalidateReceiveCheckpointForOutbound(cid); assertTarget(); assertQueue();
       await this._flushPendingApplicationWrites(); assertTarget(); assertQueue();
       const bytes = new Uint8Array(provider.to_bytes()), revision = this._providerScopeRevision;
       const handles = new Map(this.groups), markers = new Map(this._groupGenerations);
@@ -11276,6 +11348,7 @@ export class EncryptionManager<ErmisChatGenerics extends ExtendableGenerics = De
     const storage = this.storage, userId = this.userId!, deviceId = this.deviceId!, identity = this.identity;
     await this._withProviderMutation(async (provider, assertQueue, replaceProvider) => {
       owner.assertCurrent(); assertQueue();
+      await this.invalidateReceiveCheckpointForOutbound(cid); owner.assertCurrent(); assertQueue();
       const marker = structuredClone(this._groupGenerations.get(cid));
       const generation = this._mutationGenerationIdentity(cid);
       if (original.cid !== cid || !marker || marker.cid !== cid || generation.group_generation !== original.group_generation ||
@@ -13172,6 +13245,7 @@ export class EncryptionManager<ErmisChatGenerics extends ExtendableGenerics = De
     let welcome: Uint8Array | undefined;
     let groupInfo: Uint8Array;
     let ratchetTree: Uint8Array;
+    await this.invalidateReceiveCheckpointForOutbound(cid);
     for (;;) {
       groupId = crypto.getRandomValues(new Uint8Array(32));
       candidateProvider = wasmModule.Provider.from_bytes(this.provider.to_bytes());
@@ -13782,6 +13856,7 @@ export class EncryptionManager<ErmisChatGenerics extends ExtendableGenerics = De
         const operationId = newUuid();
         job = await this._withExternalJoinBase(cid, operationId, owner, async ({provider, assertCurrent, expected}) => {
           assertCurrent();
+          await this.invalidateReceiveCheckpointForOutbound(cid); assertCurrent();
           if (this.groups.has(cid)) return null;
           if (this._pendingMlsMutations.size) throw this._externalJoinError('mls_mutation_outcome_pending');
           const base = new Uint8Array(provider.to_bytes()),candidate = wasmModule.Provider.from_bytes(base);
@@ -14195,6 +14270,7 @@ export class EncryptionManager<ErmisChatGenerics extends ExtendableGenerics = De
       if (intendedGeneration !== undefined && intendedGeneration !== marker?.group_generation) throw recoveryControlError('old_group_generation');
       if (!previousGroup || !submitted.payload) throw recoveryControlError('mls_group_missing');
       if (this.getE2eeState(cid)?.state !== 'ready') throw recoveryControlError('local_checkpoint_pending');
+      await this.invalidateReceiveCheckpointForOutbound(cid); assertScope(); assertCurrent();
       const candidateProvider = wasmModule.Provider.from_bytes(provider.to_bytes());
       let candidateGroup: any = null, committed = false, published = false;
       const userId = this.userId!, deviceId = this.deviceId!, identity = this.identity, revision = this._providerScopeRevision;

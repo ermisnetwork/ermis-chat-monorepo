@@ -586,6 +586,13 @@ export interface EncryptionStorageAdapter {
   loadProviderCheckpoint?(userId: string, deviceId: string): Promise<ProviderStorageCheckpoint>;
   saveProviderState(userId: string, deviceId: string, providerBytes: Uint8Array, guard?: ProviderWriteGuard): Promise<void>;
   loadProviderState(userId: string, deviceId: string): Promise<Uint8Array | null>;
+  // ---- Receive-Only Pre-Batch Checkpoint (0% AEAD nonce reuse) ----
+  currentReceiveOutboundFence?(userId: string, deviceId: string, scopeCid?: string): Promise<number>;
+  invalidateReceiveCheckpointForOutbound?(userId: string, deviceId: string, scopeCid?: string): Promise<number>;
+  captureReceiveCheckpoint?(userId: string, deviceId: string, scopeCid: string, providerBytes: Uint8Array, providerRevision: string | null): Promise<boolean>;
+  commitReceiveCheckpoint?(userId: string, deviceId: string): Promise<void>;
+  pendingReceiveCheckpoint?(userId: string, deviceId: string): Promise<import('./receive_checkpoint').WebReceiveCheckpointMetadata | null>;
+  rollbackReceiveCheckpointIfSafe?(userId: string, deviceId: string, expectedScopeCid?: string): Promise<import('./receive_checkpoint').WebReceiveRollbackResult>;
   /** Optional on legacy adapters; ownership retirement is deferred without durable continuation. */
   readonly keyPackageOwnershipWorkVersion?: 1;
   loadKeyPackageOwnershipWorkBase?(userId: string, deviceId: string): Promise<import('./ownership_checkpoint').KeyPackageOwnershipWorkBase>;

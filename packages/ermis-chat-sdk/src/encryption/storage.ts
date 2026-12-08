@@ -43,6 +43,18 @@ import {sameValidationAckTuple,validateValidationAckCheckpoint,validationAckMark
 import type {GroupInfoValidationAckCheckpoint,GroupInfoValidationAdmission} from './validation_ack';
 import {validateValidationAdmission,sameValidationAdmission} from './validation_ack';
 import {sha256Hex} from './sha256';
+import {
+  isValidReceiveCheckpointRecord,
+  readNumericFence,
+  receiveCheckpointKey,
+  receiveGlobalOutboundFenceKey,
+  receiveScopeOutboundFenceKey,
+} from './receive_checkpoint';
+import type {
+  WebReceiveCheckpointMetadata,
+  WebReceiveCheckpointRecord,
+  WebReceiveRollbackResult,
+} from './receive_checkpoint';
 import {validateExternalJoinRejection} from './external_join_receipt';
 import type {ExternalJoinWorkBase, ExternalJoinWorkChange} from './external_join_work';
 import {externalWelcomePrefix, externalWelcomeKey, nextExternalJoinWorkBase, validateExternalJoinReadyBase} from './external_join_work';
@@ -1568,6 +1580,192 @@ export class IndexedDBEncryptionStorage implements EncryptionStorageAdapter {
       const request = store.get(`provider:${userId}:${deviceId}`);
       request.onsuccess = () => resolve((request.result as Uint8Array) || null);
       request.onerror = () => reject(request.error);
+    });
+  }
+
+  // ---- Receive-Only Pre-Batch Checkpoint (0% AEAD nonce reuse) ----
+
+  async currentReceiveOutboundFence(userId: string, deviceId: string, scopeCid?: string): Promise<number> {
+    const db = await this.openDB();
+    return new Promise<number>((resolve, reject) => {
+      const tx = db.transaction(STORE_META, 'readonly'), meta = tx.objectStore(STORE_META);
+      const globalReq = meta.get(receiveGlobalOutboundFenceKey(userId, deviceId));
+      const scopeReq = scopeCid ? meta.get(receiveScopeOutboundFenceKey(userId, deviceId, scopeCid)) : null;
+      tx.oncomplete = () => {
+        resolve(readNumericFence(globalReq.result) + (scopeReq ? readNumericFence(scopeReq.result) : 0));
+      };
+      tx.onerror = () => reject(tx.error || new Error('Failed to read receive outbound fence'));
+      tx.onabort = () => reject(tx.error || new Error('Receive outbound fence read aborted'));
+    });
+  }
+
+  async invalidateReceiveCheckpointForOutbound(userId: string, deviceId: string, scopeCid?: string): Promise<number> {
+    const db = await this.openDB();
+    return new Promise<number>((resolve, reject) => {
+      const tx = db.transaction(STORE_META, 'readwrite'), meta = tx.objectStore(STORE_META);
+      const cpKey = receiveCheckpointKey(userId, deviceId);
+      const globalKey = receiveGlobalOutboundFenceKey(userId, deviceId);
+      const globalReq = meta.get(globalKey);
+      const cpReq = meta.get(cpKey);
+      const scopeKey = scopeCid ? receiveScopeOutboundFenceKey(userId, deviceId, scopeCid) : null;
+      const scopeReq = scopeKey ? meta.get(scopeKey) : null;
+      let pending = scopeReq ? 3 : 2;
+      let nextGlobal = 1;
+      const onReady = () => {
+        if (--pending > 0) return;
+        nextGlobal = readNumericFence(globalReq.result) + 1;
+        meta.put(nextGlobal, globalKey);
+        if (scopeKey && scopeReq) {
+          meta.put(readNumericFence(scopeReq.result) + 1, scopeKey);
+        }
+        const existing = cpReq.result;
+        if (isValidReceiveCheckpointRecord(existing) && existing.scope_cid !== scopeCid) {
+          const existingScopeKey = receiveScopeOutboundFenceKey(userId, deviceId, existing.scope_cid);
+          const existingScopeReq = meta.get(existingScopeKey);
+          existingScopeReq.onsuccess = () => {
+            meta.put(readNumericFence(existingScopeReq.result) + 1, existingScopeKey);
+          };
+        }
+        meta.delete(cpKey);
+      };
+      globalReq.onsuccess = onReady;
+      cpReq.onsuccess = onReady;
+      if (scopeReq) scopeReq.onsuccess = onReady;
+      tx.oncomplete = () => resolve(nextGlobal);
+      tx.onerror = () => reject(tx.error || new Error('Failed to invalidate receive checkpoint'));
+      tx.onabort = () => reject(tx.error || new Error('Receive checkpoint invalidation aborted'));
+    });
+  }
+
+  async captureReceiveCheckpoint(
+    userId: string,
+    deviceId: string,
+    scopeCid: string,
+    providerBytes: Uint8Array,
+    providerRevision: string | null,
+  ): Promise<boolean> {
+    if (!userId || !deviceId || !scopeCid || !(providerBytes instanceof Uint8Array) || providerBytes.byteLength === 0) {
+      return false;
+    }
+    const snapshot = new Uint8Array(providerBytes);
+    const db = await this.openDB();
+    return new Promise<boolean>((resolve, reject) => {
+      const tx = db.transaction(STORE_META, 'readwrite'), meta = tx.objectStore(STORE_META);
+      const globalReq = meta.get(receiveGlobalOutboundFenceKey(userId, deviceId));
+      const scopeReq = meta.get(receiveScopeOutboundFenceKey(userId, deviceId, scopeCid));
+      let pending = 2;
+      const onReady = () => {
+        if (--pending > 0) return;
+        const fence = readNumericFence(globalReq.result) + readNumericFence(scopeReq.result);
+        const record: WebReceiveCheckpointRecord = {
+          scope_cid: scopeCid,
+          user_id: userId,
+          device_id: deviceId,
+          provider_revision: providerRevision,
+          outbound_fence: fence,
+          provider_bytes: snapshot,
+          created_at: Date.now(),
+        };
+        meta.put(record, receiveCheckpointKey(userId, deviceId));
+      };
+      globalReq.onsuccess = onReady;
+      scopeReq.onsuccess = onReady;
+      tx.oncomplete = () => resolve(true);
+      tx.onerror = () => reject(tx.error || new Error('Failed to capture receive checkpoint'));
+      tx.onabort = () => reject(tx.error || new Error('Receive checkpoint capture aborted'));
+    });
+  }
+
+  async commitReceiveCheckpoint(userId: string, deviceId: string): Promise<void> {
+    const db = await this.openDB();
+    return new Promise<void>((resolve, reject) => {
+      const tx = db.transaction(STORE_META, 'readwrite');
+      tx.objectStore(STORE_META).delete(receiveCheckpointKey(userId, deviceId));
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error || new Error('Failed to commit receive checkpoint'));
+      tx.onabort = () => reject(tx.error || new Error('Receive checkpoint commit aborted'));
+    });
+  }
+
+  async pendingReceiveCheckpoint(userId: string, deviceId: string): Promise<WebReceiveCheckpointMetadata | null> {
+    const db = await this.openDB();
+    return new Promise<WebReceiveCheckpointMetadata | null>((resolve, reject) => {
+      const tx = db.transaction(STORE_META, 'readonly');
+      const req = tx.objectStore(STORE_META).get(receiveCheckpointKey(userId, deviceId));
+      tx.oncomplete = () => {
+        const value = req.result;
+        if (!isValidReceiveCheckpointRecord(value)) {
+          resolve(null);
+          return;
+        }
+        resolve({
+          scope_cid: value.scope_cid,
+          user_id: value.user_id,
+          device_id: value.device_id,
+          provider_revision: value.provider_revision,
+          outbound_fence: value.outbound_fence,
+          created_at: value.created_at,
+        });
+      };
+      tx.onerror = () => reject(tx.error || new Error('Failed to read pending receive checkpoint'));
+      tx.onabort = () => reject(tx.error || new Error('Pending receive checkpoint read aborted'));
+    });
+  }
+
+  async rollbackReceiveCheckpointIfSafe(
+    userId: string,
+    deviceId: string,
+    expectedScopeCid?: string,
+  ): Promise<WebReceiveRollbackResult> {
+    const db = await this.openDB();
+    return new Promise<WebReceiveRollbackResult>((resolve, reject) => {
+      const tx = db.transaction(STORE_META, 'readwrite'), meta = tx.objectStore(STORE_META);
+      const cpKey = receiveCheckpointKey(userId, deviceId);
+      const cpReq = meta.get(cpKey);
+      let outcome: WebReceiveRollbackResult = { rolledBack: false, reason: 'no_checkpoint' };
+      cpReq.onsuccess = () => {
+        const record = cpReq.result;
+        if (!record) {
+          outcome = { rolledBack: false, reason: 'no_checkpoint' };
+          return;
+        }
+        if (!isValidReceiveCheckpointRecord(record)) {
+          meta.delete(cpKey);
+          outcome = { rolledBack: false, reason: 'invalid_snapshot' };
+          return;
+        }
+        if (expectedScopeCid && record.scope_cid !== expectedScopeCid) {
+          outcome = { rolledBack: false, reason: 'scope_mismatch' };
+          return;
+        }
+        const globalReq = meta.get(receiveGlobalOutboundFenceKey(userId, deviceId));
+        const scopeReq = meta.get(receiveScopeOutboundFenceKey(userId, deviceId, record.scope_cid));
+        let pending = 2;
+        const onFenceReady = () => {
+          if (--pending > 0) return;
+          const currentFence = readNumericFence(globalReq.result) + readNumericFence(scopeReq.result);
+          if (currentFence !== record.outbound_fence) {
+            meta.delete(cpKey);
+            outcome = { rolledBack: false, reason: 'outbound_fence_advanced' };
+            return;
+          }
+          const restoredBytes = new Uint8Array(record.provider_bytes);
+          const nextRevision = randomId();
+          meta.put(restoredBytes, `provider:${userId}:${deviceId}`);
+          meta.put(nextRevision, `provider_revision:${userId}:${deviceId}`);
+          meta.delete(cpKey);
+          outcome = {
+            rolledBack: true,
+            provider_bytes: restoredBytes,
+            provider_revision: nextRevision,
+          };
+        };
+        globalReq.onsuccess = onFenceReady;
+        scopeReq.onsuccess = onFenceReady;
+      };
+      tx.oncomplete = () => resolve(outcome);
+      tx.onerror = () => reject(tx.error || new Error('Failed to rollback receive checkpoint'));
+      tx.onabort = () => reject(tx.error || new Error('Receive checkpoint rollback aborted'));
     });
   }
 
