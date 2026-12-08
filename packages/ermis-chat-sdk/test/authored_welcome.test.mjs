@@ -94,3 +94,30 @@ test('generation disposition survives lost checkpoint completion and reopened ex
  const restarted=new EncryptionManager();Object.assign(restarted,{userId:f.user,deviceId:f.device,storage:new IndexedDBEncryptionStorage(f.user),_injectedWasm:w,_wasmArtifactSha256:sha256Hex(wasmBytes)});await restarted._initWasm();await restarted._initIdentity();await restarted._restoreGroupsLocally();restarted.client=f.m.client;restarted.e2eeClient={getMlsRebootstrapReceipt:async()=>{throw Error('completed proof must replay locally');}};restarted.initialized=true;
  assert.equal(await restarted.processMlsWelcome(f.cid,f.protocol,f.options,f.cursor),'superseded_by_generation');assert.deepEqual(await restarted.storage.loadWelcomeRecoveryCheckpoint(f.cid,f.device,f.cursor.event_id),record);await restarted.storage.close();await f.close();
 });
+test('actual creator Welcome replay after group advanced past Welcome epoch records authored proof without welcome_disposition_required', async () => {
+  const f = await fixture();
+  const g = f.m.groups.get(f.cid);
+  g.commit_self_update_with_removals(f.m.provider, f.m.identity, []); g.merge_pending_commit(f.m.provider); g.save_state(f.m.provider);
+  g.commit_self_update_with_removals(f.m.provider, f.m.identity, []); g.merge_pending_commit(f.m.provider); g.save_state(f.m.provider);
+  f.m._groupGenerations.set(f.cid, {cid: f.cid, group_generation: 0, group_id: null, current_epoch: 3, status: 'active', updated_at: Date.now()});
+  await f.m._writeMlsMutation(f.cid, null);
+  const before = f.m.provider.to_bytes();
+
+  assert.equal(await f.m.processMlsWelcome(f.cid, f.protocol, f.options, f.cursor), 'not_targeted');
+  const row = await f.storage.loadWelcomeRecoveryCheckpoint(f.cid, f.device, f.cursor.event_id);
+  assert.equal(row.status, 'authored');
+  assert.equal(row.epoch, 1);
+  assert.equal(row.checkpoint.marker.current_epoch, 3);
+  assert.equal(row.checkpoint.authored_device_id, f.device);
+  assert.deepEqual(f.m.provider.to_bytes(), before);
+  assert.equal((await f.m.refreshE2eeState(f.cid)).state, 'ready');
+
+  const restarted = new EncryptionManager();
+  Object.assign(restarted, {userId: f.user, deviceId: f.device, storage: new IndexedDBEncryptionStorage(f.user), _injectedWasm: w, _wasmArtifactSha256: sha256Hex(wasmBytes)});
+  await restarted._initWasm(); await restarted._initIdentity(); await restarted._restoreGroupsLocally();
+  restarted.client = f.m.client; restarted.e2eeClient = {}; restarted.initialized = true;
+  assert.equal(await restarted.processMlsWelcome(f.cid, f.protocol, f.options, f.cursor), 'not_targeted');
+  assert.equal(restarted.getEpoch(f.cid), 3);
+  await restarted.storage.close();
+  await f.close();
+});

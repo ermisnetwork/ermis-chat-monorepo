@@ -202,6 +202,24 @@ function acceptedMlsTransitionPending(err: any, expectedEpoch: number): { operat
   return { operation_id: data.operation_id, epoch: data.epoch };
 }
 
+/**
+ * True when Bellboy definitely rejected an `add_members` MLS mutation at pre-commit
+ * validation (HTTP 400) because one or more targets are already active/pending members.
+ * Bellboy performs this check before staging or applying any MLS transition, so the
+ * staged local commit was definitely never accepted.
+ */
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+function isMemberAlreadyExistsOrInvitedError(err: any): boolean {
+  const status = Number(err?.response?.status ?? err?.status);
+  if (status !== 400) return false;
+  const message = getApiErrorMessage(err).toLowerCase();
+  return (
+    message.includes('member_already_exists_or_invited') ||
+    message.includes('already a member') ||
+    message.includes('add_members must not be empty')
+  );
+}
+
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 function getEpochStaleCurrentEpoch(err: any): number | undefined {
   const data = err?.response?.data || err?.data || {};
@@ -8585,7 +8603,8 @@ export class EncryptionManager<ErmisChatGenerics extends ExtendableGenerics = De
             if (this._providerPersistenceUncertain) throw error;
             if (code !== 'mls_protocol_epoch_gap' && code !== 'mls_own_commit_unresolved' &&
                 code !== 'mls_group_missing' && code !== 'mls_protocol_generation_mismatch' &&
-                code !== 'acceptance_metadata_invalid' && code !== 'mls_invalid_message') throw error;
+                code !== 'acceptance_metadata_invalid' && code !== 'mls_invalid_message' &&
+                code !== 'welcome_disposition_required') throw error;
             // Invalid acceptance belongs to this scope: preserve its cursor and
             // strict validation while independent scopes finish their pages.
             // Shared provider/ownership failures still abort the whole sync.
@@ -8596,7 +8615,7 @@ export class EncryptionManager<ErmisChatGenerics extends ExtendableGenerics = De
             // scope, even if an earlier page had applied a valid prefix.
             this._rememberScopeSyncBlocked(scopeCid, savedCursors[scopeCid] || startedCursor, error);
             queueState(this._makeSyncState(scopeCid, 'needs_retry', startedCursor, startedCursor, {
-              needs_retry: true, error: code === 'mls_group_missing' || code === 'mls_protocol_generation_mismatch' || code === 'acceptance_metadata_invalid' || code === 'mls_invalid_message'
+              needs_retry: true, error: code === 'mls_group_missing' || code === 'mls_protocol_generation_mismatch' || code === 'acceptance_metadata_invalid' || code === 'mls_invalid_message' || code === 'welcome_disposition_required'
                 ? code : 'protocol_delivery_pending',
             }));
             continue;
@@ -10335,7 +10354,7 @@ export class EncryptionManager<ErmisChatGenerics extends ExtendableGenerics = De
     }
     if (record.status === 'authored') {
       if (this.storage.welcomeAuthoredDispositionVersion !== 1) throw recoveryControlError('client_upgrade_required');
-      if (marker.current_epoch !== record.epoch || checkpoint.receipt || checkpoint.authored_device_id !== record.device_id ||
+      if (marker.current_epoch < record.epoch || checkpoint.receipt || checkpoint.authored_device_id !== record.device_id ||
           !/^[0-9a-f]{64}$/.test(checkpoint.ratchet_tree_sha256 || '')) throw this._externalJoinError('welcome_checkpoint_invalid');
       return true;
     }
@@ -10520,7 +10539,7 @@ export class EncryptionManager<ErmisChatGenerics extends ExtendableGenerics = De
     await this._withExternalJoinBase(record.cid, '', owner, async ({expected, storage, user, device, provider, assertCurrent}) => {
       const marker = this._groupGenerations.get(record.cid), group = this.groups.get(record.cid), bytes = expected.state.provider_bytes;
       if (protocol.user?.id !== user || protocol.device_id !== device || !marker || !group || !bytes ||
-          marker.status !== 'active' || marker.current_epoch !== record.epoch || marker.group_generation !== record.group_generation ||
+          marker.status !== 'active' || marker.current_epoch < record.epoch || marker.group_generation !== record.group_generation ||
           !sameSyncCheckpointValue(marker, expected.state.cleanup.marker) || this._externalJoinCandidates.has(record.cid) ||
           this._pendingMlsMutations.has(record.cid) || group.has_pending_commit()) throw recoveryControlError('welcome_disposition_required');
       const tree = normalizeRequiredBytes(protocol.ratchet_tree, 'ratchet_tree');
@@ -10529,12 +10548,27 @@ export class EncryptionManager<ErmisChatGenerics extends ExtendableGenerics = De
         candidate = wasmModule.Provider.from_bytes(bytes); signer = wasmModule.Identity.from_bytes(candidate, expected.state.identity_bytes!);
         durable = marker.group_generation > 0 ? wasmModule.Group.load_with_group_id(candidate, marker.group_id!) : wasmModule.Group.load(candidate, record.cid);
         exportedTree = durable.export_ratchet_tree();
-        if (durable.has_pending_commit() || Number(durable.epoch()) !== record.epoch || !bytesEqual(exportedTree.to_bytes(), tree) ||
-            !bytesEqual(durable.group_id(), marker.group_generation > 0 ? marker.group_id! : new TextEncoder().encode(record.cid))) throw recoveryControlError('welcome_disposition_required');
-        validated = wasmModule.Group.validate_group_info_with_policy(candidate, signer,
-          durable.export_group_info(candidate, signer, true), this._allowExpiredJoinTreeLeaves);
-        if (Number(validated.epoch) !== record.epoch || !bytesEqual(validated.group_id, durable.group_id()) ||
-            Array.from(new Uint8Array(validated.ratchet_tree_sha256), b => b.toString(16).padStart(2, '0')).join('') !== sha256Hex(tree)) throw recoveryControlError('local_validation_failed');
+        const durableEpoch = Number(durable.epoch());
+        if (durable.has_pending_commit() || durableEpoch !== marker.current_epoch || durableEpoch < record.epoch ||
+            !bytesEqual(durable.group_id(), marker.group_generation > 0 ? marker.group_id! : new TextEncoder().encode(record.cid))) {
+          throw recoveryControlError('welcome_disposition_required');
+        }
+        if (durableEpoch === record.epoch) {
+          if (!bytesEqual(exportedTree.to_bytes(), tree)) throw recoveryControlError('welcome_disposition_required');
+          validated = wasmModule.Group.validate_group_info_with_policy(candidate, signer,
+            durable.export_group_info(candidate, signer, true), this._allowExpiredJoinTreeLeaves);
+          if (Number(validated.epoch) !== record.epoch || !bytesEqual(validated.group_id, durable.group_id()) ||
+              Array.from(new Uint8Array(validated.ratchet_tree_sha256), b => b.toString(16).padStart(2, '0')).join('') !== sha256Hex(tree)) throw recoveryControlError('local_validation_failed');
+        } else {
+          // Group has already advanced past the Welcome epoch authored by this exact user+device
+          // in the same generation and group_id (e.g. cold replay with savedCursors[cid] == null).
+          // Validate the current durable group state before recording the authored proof.
+          validated = wasmModule.Group.validate_group_info_with_policy(candidate, signer,
+            durable.export_group_info(candidate, signer, true), this._allowExpiredJoinTreeLeaves);
+          if (Number(validated.epoch) !== durableEpoch || !bytesEqual(validated.group_id, durable.group_id())) {
+            throw recoveryControlError('local_validation_failed');
+          }
+        }
       } finally { validated?.free?.(); exportedTree?.free?.(); durable?.free?.(); signer?.free?.(); candidate?.free?.(); }
       assertCurrent();
       const guard = this._providerWriteGuard()!;
@@ -11175,11 +11209,11 @@ export class EncryptionManager<ErmisChatGenerics extends ExtendableGenerics = De
     return owner;
   }
 
-  /** Local cancellation is valid only while the caller can prove no submission occurred. */
+  /** Local cancellation is valid only when no submission occurred or the server returned a definite pre-commit 400 validation rejection. */
   private async _rejectMlsMutation(cid: string, pending = this._pendingMlsMutations.get(cid),
-    evidence?: 'not_submitted'): Promise<void> {
+    evidence?: 'not_submitted' | 'definite_server_rejection'): Promise<void> {
     if (!pending) return;
-    if (evidence !== 'not_submitted' || pending.accepted) throw this._externalJoinError('mls_mutation_outcome_pending');
+    if ((evidence !== 'not_submitted' && evidence !== 'definite_server_rejection') || pending.accepted) throw this._externalJoinError('mls_mutation_outcome_pending');
     const owner = this._captureMlsMutationOwner(cid, pending);
     await this._settleMlsMutation(cid, pending, owner, true);
     owner.assertCurrent();
@@ -11699,6 +11733,11 @@ export class EncryptionManager<ErmisChatGenerics extends ExtendableGenerics = De
         } catch (error) {
           assertOwned(); accepted = !!acceptedMlsTransitionPending(error, pending.expected_epoch + 1);
           if (this._providerPersistenceUncertain) throw error;
+          if (!accepted && kind === 'add' && isMemberAlreadyExistsOrInvitedError(error)) {
+            await this._rejectMlsMutation(cid, pending, 'definite_server_rejection');
+            assertResumeScope();
+            return;
+          }
         }
         if (accepted) { await this._finishMlsMutation(cid, pending); assertResumeScope(); }
       } catch (error) {
@@ -12140,6 +12179,10 @@ export class EncryptionManager<ErmisChatGenerics extends ExtendableGenerics = De
       acceptedPending = acceptedMlsTransitionPending(err, body.epoch + 1);
       if (!acceptedPending) {
         owner.assertCurrent();
+        if (isMemberAlreadyExistsOrInvitedError(err)) {
+          await this._rejectMlsMutation(cid, pending, 'definite_server_rejection');
+          throw err;
+        }
         this._markMlsMutationPending(cid);
         throw err;
       }

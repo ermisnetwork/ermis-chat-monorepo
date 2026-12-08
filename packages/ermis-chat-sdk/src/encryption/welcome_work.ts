@@ -63,7 +63,7 @@ export function nextWelcomeWorkBase(expected: ExternalJoinWorkBase, change: Welc
         !equal(cp.provider_bytes, state.provider_bytes) || !equal(marker, state.cleanup.marker) ||
         Object.values(base.welcome_pending).some(pending => externalWelcomeKey(pending) !== key))) throw recoveryControlError('welcome_checkpoint_invalid');
     if ((!authored && !generationDisposition && row.status !== 'applied') || !marker || marker.cid !== cid || marker.status !== 'active' || (!generationDisposition && marker.group_generation !== row.group_generation) ||
-        (!generationDisposition && marker.current_epoch !== row.epoch) || !Number.isSafeInteger(marker.updated_at) || marker.updated_at <= 0 ||
+        (!generationDisposition && (authored ? marker.current_epoch < row.epoch : marker.current_epoch !== row.epoch)) || !Number.isSafeInteger(marker.updated_at) || marker.updated_at <= 0 ||
         (marker.group_generation === 0 ? marker.group_id !== null : !(marker.group_id instanceof Uint8Array) || !marker.group_id.length || marker.group_id.length > 255) ||
         cp.user_id !== user || cp.device_id !== device || cp.cid !== cid || cp.readiness !== null || !guard || guard.expected_revision !== state.revision ||
         !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(guard.next_revision) || guard.next_revision === state.revision ||

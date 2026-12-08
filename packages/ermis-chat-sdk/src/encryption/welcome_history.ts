@@ -44,7 +44,7 @@ export function validCompletedWelcome(key: string, row: WelcomeRecoveryCheckpoin
         marker.group_generation !== row.group_generation || !Number.isSafeInteger(marker.current_epoch) || marker.current_epoch < row.epoch ||
         (row.group_generation === 0 ? marker.group_id !== null : !(marker.group_id instanceof Uint8Array) || !marker.group_id.length || marker.group_id.length > 255)) return false;
     if (row.status === 'applied') return marker.current_epoch === row.epoch && !cp.receipt;
-    if (row.status === 'authored') return marker.current_epoch === row.epoch && !cp.receipt &&
+    if (row.status === 'authored') return marker.current_epoch >= row.epoch && !cp.receipt &&
       cp.authored_device_id === device && /^[0-9a-f]{64}$/.test(cp.ratchet_tree_sha256 || '');
     const r = cp.receipt;
     if (row.status !== 'superseded_by_recovery' || !r || r.version !== 1 || r.state !== 'accepted' || r.cid !== cid || r.epoch !== marker.current_epoch ||
