@@ -1,5 +1,11 @@
 import { ChannelState } from './channel_state';
-import { normalizeFileName, isVideoFile, buildAttachmentPayload } from './attachment_utils';
+import {
+  normalizeFileName,
+  isVideoFile,
+  buildAttachmentPayload,
+  resolveMaxAttachmentsPerMessage,
+  validateAttachmentCount,
+} from './attachment_utils';
 import type { VoiceRecordingMeta } from './attachment_utils';
 import {
   getPresignedUploadSize,
@@ -212,6 +218,15 @@ export class Channel<ErmisChatGenerics extends ExtendableGenerics = DefaultGener
     /** E2EE: called only after the exact intent is durably reserved. */
     onLocalEnqueued?: () => void;
   } = {}) {
+    const maxAttachments = this.getMaxAttachmentsPerMessage();
+    const userAttachmentsCount = Array.isArray(message.attachments)
+      ? message.attachments.filter((att: any) => att?.type !== 'linkPreview').length
+      : 0;
+    const e2eeAttachmentIdsCount = Array.isArray((message as any).e2ee_attachment_ids)
+      ? (message as any).e2ee_attachment_ids.length
+      : 0;
+    validateAttachmentCount(Math.max(userAttachmentsCount, e2eeAttachmentIdsCount), maxAttachments);
+
     // 1. Generate ID upfront
     if (!message.id) {
       message = { ...message, id: randomId() };
@@ -627,16 +642,18 @@ export class Channel<ErmisChatGenerics extends ExtendableGenerics = DefaultGener
   completePendingE2eeAttachmentUpload(messageId: string, response: any): void {
     const pendingSend = this._pendingE2eeAttachmentSends.get(messageId);
     this._pendingE2eeAttachmentSends.delete(messageId);
-    this._revokePendingLocalAttachments(pendingSend?.localAttachments || []);
+    const existingLocalMsg = this._findLocalMessageById(messageId);
     const responseMessage = response?.message;
     const isEncryptedEnvelope =
       responseMessage?.content_type === 'mls' || Boolean(responseMessage?.mls_ciphertext);
     if (responseMessage && !isEncryptedEnvelope) {
+      this._revokePendingLocalAttachments(pendingSend?.localAttachments || []);
       const responseUserId =
         responseMessage.user?.id || responseMessage.user_id || this.getClient().userID || '';
       const confirmedMessage = {
         ...responseMessage,
         id: responseMessage.id || messageId,
+        msg_seq: responseMessage.msg_seq ?? (existingLocalMsg as any)?.msg_seq,
         status: 'received',
         user: pickUserWithDisplayName(
           responseUserId,
@@ -687,11 +704,16 @@ export class Channel<ErmisChatGenerics extends ExtendableGenerics = DefaultGener
     this._dispatchLocalMessageStateEvent('message.updated', this._findLocalMessageById(messageId) as any, true);
   }
 
+  getMaxAttachmentsPerMessage(): number {
+    return resolveMaxAttachmentsPerMessage((this.getClient() as any)?.options?.maxAttachmentsPerMessage);
+  }
+
   async enqueueE2eeAttachmentMessage(
     message: Message<ErmisChatGenerics>,
     files: Blob[],
     options: { displayOverrides?: Map<number, Record<string, unknown>> } = {},
   ) {
+    validateAttachmentCount(files.length, this.getMaxAttachmentsPerMessage());
     if (!this._isEffectiveE2ee()) {
       return await this.sendMessage(message);
     }
@@ -870,6 +892,7 @@ export class Channel<ErmisChatGenerics extends ExtendableGenerics = DefaultGener
     files: File[],
     options: { displayOverrides?: Map<number, Record<string, unknown>> } = {},
   ) {
+    validateAttachmentCount(files.length, this.getMaxAttachmentsPerMessage());
     if (this._isEffectiveE2ee()) {
       return await this.enqueueE2eeAttachmentMessage(message, files, options);
     }
@@ -2098,7 +2121,49 @@ export class Channel<ErmisChatGenerics extends ExtendableGenerics = DefaultGener
       if (!manager?.initialized) {
         return { attachments: [] };
       }
-      return await manager.queryE2eeAttachmentMessages(this.type, this.id, { limit: 50 });
+      // E2EE `/e2ee_attachments/query` returns one chronological stream across all types
+      // (images, videos, files, voice) capped at 100/page. Paginate across pages so a 50-photo
+      // message does not crowd out older files and voice recordings in Channel Info.
+      const e2eeResult = await manager.queryE2eeAttachmentMessages(this.type, this.id, {
+        limit: 100,
+        fetchAllPages: true,
+        maxPages: 10,
+      });
+      const hasPreE2eeHistory = Boolean((this.data as any)?.mls_enabled_at);
+      if (!hasPreE2eeHistory) {
+        return e2eeResult;
+      }
+      try {
+        const standardResponse = await this.getClient().post<AttachmentResponse<ErmisChatGenerics>>(
+          this.getClient().baseURL + `/channels/${this.type}/${this.id}/attachment`,
+          {
+            attachment_types: ['image', 'video', 'file', 'voiceRecording', 'linkPreview'],
+          },
+        );
+        const standardItems = standardResponse?.attachments || [];
+        if (standardItems.length === 0) {
+          return e2eeResult;
+        }
+        const mergedByKey = new Map<string, any>();
+        for (const item of [...standardItems, ...(e2eeResult.attachments || [])]) {
+          const dedupeKey =
+            item?.attachment_type === 'linkPreview' && item?.message_id && item?.url
+              ? `link::${item.message_id}::${String(item.url).replace(/\/+$/, '').toLowerCase()}`
+              : item?.id || `${item?.message_id}::${item?.file_name}::${item?.created_at}`;
+          if (!mergedByKey.has(dedupeKey)) {
+            mergedByKey.set(dedupeKey, item);
+          }
+        }
+        const combined = Array.from(mergedByKey.values()).sort(
+          (a: any, b: any) => new Date(b.created_at || 0).getTime() - new Date(a.created_at || 0).getTime(),
+        );
+        return {
+          ...e2eeResult,
+          attachments: combined,
+        };
+      } catch {
+        return e2eeResult;
+      }
     }
 
     const response = await this.getClient().post<AttachmentResponse<ErmisChatGenerics>>(
@@ -3791,29 +3856,51 @@ export class Channel<ErmisChatGenerics extends ExtendableGenerics = DefaultGener
                 }
               }
               if (existingLocalMsg) {
-                const updatedMsg = {
-                  ...existingLocalMsg,
-                  id: event.message.id,
-                  msg_seq: event.message.msg_seq ?? (existingLocalMsg as any).msg_seq,
-                  status: 'received',
-                };
-                channelState.addMessageSorted(updatedMsg as any, true, true);
-                if (encryptionMgr?.storage?.saveMessage && this.cid) {
-                  void encryptionMgr.storage
-                    .saveMessage({
-                      ...updatedMsg,
-                      cid: this.cid,
-                      content_type: 'standard',
-                      text: updatedMsg.text || '',
-                      user_id: clientUserId,
-                      created_at:
-                        typeof updatedMsg.created_at === 'string'
-                          ? updatedMsg.created_at
-                          : new Date(updatedMsg.created_at || Date.now()).toISOString(),
-                    })
-                    .catch(() => {});
+                const hasPendingLocalE2eeAttachments =
+                  this._pendingE2eeAttachmentSends.has(event.message.id) ||
+                  this._pendingE2eeAttachmentSends.has(existingLocalMsg.id) ||
+                  (Array.isArray(existingLocalMsg.attachments) &&
+                    existingLocalMsg.attachments.some(
+                      (att: any) =>
+                        Boolean(att?.local_object_url) ||
+                        (typeof att?.upload_status === 'string' && att.upload_status !== 'sent'),
+                    ));
+                if (hasPendingLocalE2eeAttachments) {
+                  // Do not clobber IndexedDB's authoritative E2EE attachment manifest
+                  // with local blob: placeholders while completePendingE2eeAttachmentUpload
+                  // is settling the confirmed message.
+                  const updatedPendingMsg = {
+                    ...existingLocalMsg,
+                    id: event.message.id,
+                    msg_seq: event.message.msg_seq ?? (existingLocalMsg as any).msg_seq,
+                  };
+                  channelState.addMessageSorted(updatedPendingMsg as any, true, true);
+                  this._dispatchLocalMessageStateEvent('message.updated', updatedPendingMsg as any);
+                } else {
+                  const updatedMsg = {
+                    ...existingLocalMsg,
+                    id: event.message.id,
+                    msg_seq: event.message.msg_seq ?? (existingLocalMsg as any).msg_seq,
+                    status: 'received',
+                  };
+                  channelState.addMessageSorted(updatedMsg as any, true, true);
+                  if (encryptionMgr?.storage?.saveMessage && this.cid) {
+                    void encryptionMgr.storage
+                      .saveMessage({
+                        ...updatedMsg,
+                        cid: this.cid,
+                        content_type: 'standard',
+                        text: updatedMsg.text || '',
+                        user_id: clientUserId,
+                        created_at:
+                          typeof updatedMsg.created_at === 'string'
+                            ? updatedMsg.created_at
+                            : new Date(updatedMsg.created_at || Date.now()).toISOString(),
+                      })
+                      .catch(() => {});
+                  }
+                  this._dispatchLocalMessageStateEvent('message.updated', updatedMsg as any);
                 }
-                this._dispatchLocalMessageStateEvent('message.updated', updatedMsg as any);
               } else {
                 channelState.addMessageSorted(event.message, ownMessage);
               }

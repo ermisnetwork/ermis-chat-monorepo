@@ -3,6 +3,15 @@ import { buildAttachmentPayload } from '@ermis-network/ermis-chat-sdk';
 import type { Channel, FormatMessageResponse } from '@ermis-network/ermis-chat-sdk';
 import type { FilePreviewItem } from '../types';
 
+const DEFAULT_MAX_ATTACHMENTS = 50;
+
+function resolveEffectiveMaxAttachments(limit?: number): number {
+  if (typeof limit === 'number' && Number.isFinite(limit) && Number.isInteger(limit) && limit > 0) {
+    return limit;
+  }
+  return DEFAULT_MAX_ATTACHMENTS;
+}
+
 export type UseMessageSendOptions = {
   activeChannel: Channel | null;
   editableRef: React.RefObject<HTMLDivElement | null>;
@@ -24,6 +33,10 @@ export type UseMessageSendOptions = {
   editingMessage?: FormatMessageResponse | null;
   /** Clear edited message after send */
   clearEditingMessage?: () => void;
+  /** Maximum total attachments allowed per message (defaults to channel/client limit, 50) */
+  maxAttachments?: number;
+  /** Called if send is attempted with more than maxAttachments files */
+  onAttachmentLimitExceeded?: (limit: number) => void;
 };
 
 export function useMessageSend({
@@ -43,6 +56,8 @@ export function useMessageSend({
   clearQuotedMessage,
   editingMessage,
   clearEditingMessage,
+  maxAttachments,
+  onAttachmentLimitExceeded,
 }: UseMessageSendOptions) {
   const [sending, setSending] = useState(false);
   const isProcessingRef = useRef(false);
@@ -58,7 +73,21 @@ export function useMessageSend({
     const text = payload.text.trim();
     const uploadedFiles = files.filter((f) => f.status === 'done' || f.status === 'pending');
 
-    if (!text && uploadedFiles.length === 0) return;
+    if (!text && uploadedFiles.length === 0) {
+      isProcessingRef.current = false;
+      return;
+    }
+
+    const effectiveMaxAttachments = resolveEffectiveMaxAttachments(
+      maxAttachments ??
+        (activeChannel as any)?.getMaxAttachmentsPerMessage?.() ??
+        (activeChannel as any)?.getClient?.()?.options?.maxAttachmentsPerMessage,
+    );
+    if (!editingMessage && uploadedFiles.length > effectiveMaxAttachments) {
+      onAttachmentLimitExceeded?.(effectiveMaxAttachments);
+      isProcessingRef.current = false;
+      return;
+    }
 
     // onBeforeSend hook — return false to cancel
     if (onBeforeSend) {
@@ -224,6 +253,8 @@ export function useMessageSend({
     clearQuotedMessage,
     editingMessage,
     clearEditingMessage,
+    maxAttachments,
+    onAttachmentLimitExceeded,
   ]);
 
   return { sending, handleSend };

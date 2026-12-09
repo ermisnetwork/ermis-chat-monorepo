@@ -634,6 +634,64 @@
   grid-template-columns: 1fr 1fr;
 }
 
+/* Android MediaAttachmentsGroupView-aligned layouts (1..9 tiles + +N overlay on tile 9) */
+.ermis-attachment-grid--count-2,
+.ermis-attachment-grid--count-4 {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+
+.ermis-attachment-grid--count-3 {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  grid-template-rows: repeat(2, minmax(0, 1fr));
+}
+
+.ermis-attachment-grid--count-3 > :first-child {
+  grid-row: span 2;
+  height: 100%;
+  aspect-ratio: auto;
+}
+
+.ermis-attachment-grid--count-5,
+.ermis-attachment-grid--count-6,
+.ermis-attachment-grid--count-7,
+.ermis-attachment-grid--count-8,
+.ermis-attachment-grid--count-9 {
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+}
+
+.ermis-attachment-grid--count-5,
+.ermis-attachment-grid--count-6,
+.ermis-attachment-grid--count-7,
+.ermis-attachment-grid--count-8,
+.ermis-attachment-grid--count-9 {
+  min-width: 240px;
+}
+
+.ermis-attachment-grid--count-5 .ermis-attachment-aspect-box,
+.ermis-attachment-grid--count-6 .ermis-attachment-aspect-box,
+.ermis-attachment-grid--count-7 .ermis-attachment-aspect-box,
+.ermis-attachment-grid--count-8 .ermis-attachment-aspect-box,
+.ermis-attachment-grid--count-9 .ermis-attachment-aspect-box {
+  min-height: 84px;
+  aspect-ratio: 1 / 1;
+}
+
+.ermis-attachment-grid__more-overlay {
+  position: absolute;
+  inset: 0;
+  z-index: 4;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: rgba(0, 0, 0, 0.58);
+  color: #ffffff;
+  font-size: 22px;
+  font-weight: 700;
+  letter-spacing: -0.02em;
+  pointer-events: none;
+  user-select: none;
+}
+
 .ermis-attachment-grid .ermis-attachment--image,
 .ermis-attachment-grid .ermis-attachment--video,
 .ermis-attachment-grid .ermis-attachment--video-poster {
@@ -662,9 +720,10 @@
   max-height: 300px;
 }
 
-/* If odd number of media in multi-grid, last item spans full width */
-.ermis-attachment-grid--multi > :last-child:nth-child(odd) {
+/* 5-tile and 8-tile grids: fill trailing row cleanly; 7-tile spans full bottom row like Android showSeven */
+.ermis-attachment-grid--count-7 > :nth-child(7) {
   grid-column: 1 / -1;
+  aspect-ratio: 3 / 1;
 }
 
 /* --- Aspect Ratio Box — prevents CLS (Cumulative Layout Shift) --- */

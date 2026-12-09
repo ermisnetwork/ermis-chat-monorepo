@@ -1,4 +1,5 @@
 import {STANDARD_CHANNEL_SCOPE, sessionChannelIndex, sessionApplicationInventory, standardMessagingReady} from '../session_readiness';
+import { resolveMaxAttachmentsPerMessage, validateAttachmentCount } from '../attachment_utils';
 import {selectWarmScopes, selectAllScopes} from './bootstrap_scopes';
 import {validateWelcomeGenerationDisposition} from './welcome_generation';
 import {ClientDrivenGroupInfoRepair} from './gi_publication';
@@ -15568,7 +15569,10 @@ export class EncryptionManager<ErmisChatGenerics extends ExtendableGenerics = De
     if (!this.e2eeClient) throw new Error('[Encryption] E2EE client is not initialized');
     const e2eeClient = this.e2eeClient;
     if (files.length === 0) return { attachments: [], e2ee_attachment_ids: [] };
-    if (files.length > 10) throw new Error('[Encryption] E2EE messages support at most 10 attachments');
+    const maxAttachments = resolveMaxAttachmentsPerMessage(
+      (this.client as any)?.options?.maxAttachmentsPerMessage,
+    );
+    validateAttachmentCount(files.length, maxAttachments, '[Encryption]');
 
     const attachments: E2eeAttachmentManifest[] = [];
     const ids: string[] = [];
@@ -15944,11 +15948,45 @@ export class EncryptionManager<ErmisChatGenerics extends ExtendableGenerics = De
   async queryE2eeAttachmentMessages(
     channelType: string,
     channelId: string,
-    options: QueryE2eeAttachmentsRequest = {},
+    options: QueryE2eeAttachmentsRequest & { fetchAllPages?: boolean; maxPages?: number } = {},
   ): Promise<{ attachments: any[]; next_cursor?: unknown; has_more: boolean }> {
     if (!this.e2eeClient) throw new Error('[Encryption] E2EE client is not initialized');
-    const response = await this.e2eeClient.queryE2eeAttachments(channelType, channelId, options);
-    const messageIds = response.attachments.map((item) => item.message_id);
+    const cid = `${channelType}:${channelId}`;
+    const pageLimit = Math.min(Math.max(Number(options.limit) || 100, 1), 100);
+    const maxPages = options.fetchAllPages ? Math.max(1, Number(options.maxPages) || 10) : 1;
+
+    const allProjections: QueryE2eeAttachmentProjection[] = [];
+    const seenAttachmentIds = new Set<string>();
+    const seenCursors = new Set<string>();
+    let cursor = options.cursor ?? undefined;
+    let lastResponse: { next_cursor?: unknown; has_more: boolean } = { has_more: false };
+
+    for (let page = 0; page < maxPages; page++) {
+      const response = await this.e2eeClient.queryE2eeAttachments(channelType, channelId, {
+        limit: pageLimit,
+        cursor,
+      });
+      lastResponse = response;
+      for (const projection of response.attachments || []) {
+        if (!projection?.attachment_id || seenAttachmentIds.has(projection.attachment_id)) {
+          continue;
+        }
+        seenAttachmentIds.add(projection.attachment_id);
+        allProjections.push(projection);
+      }
+
+      if (!options.fetchAllPages || !response.has_more || !response.next_cursor) {
+        break;
+      }
+      const cursorKey = JSON.stringify(response.next_cursor);
+      if (seenCursors.has(cursorKey)) {
+        break;
+      }
+      seenCursors.add(cursorKey);
+      cursor = response.next_cursor;
+    }
+
+    const messageIds = Array.from(new Set(allProjections.map((item) => item.message_id).filter(Boolean)));
     const storedMessages = this.storage.loadMessages
       ? await this.storage.loadMessages(messageIds)
       : new Map<string, StoredMessage>();
@@ -15959,19 +15997,31 @@ export class EncryptionManager<ErmisChatGenerics extends ExtendableGenerics = De
       }
     }
 
-    const attachments = response.attachments.map((projection) =>
+    // Fall back to active in-memory channel messages if a recently decrypted message has not
+    // yet been materialized in IndexedDB or lacked attachments in storage.
+    const activeChannel = this._getActiveChannel(cid);
+    const liveMessages = activeChannel?.state?.latestMessages || [];
+    for (const msg of liveMessages) {
+      if (!msg?.id || !Array.isArray(msg.attachments) || msg.attachments.length === 0) continue;
+      const existing = storedMessages.get(msg.id);
+      if (!existing || !Array.isArray(existing.attachments) || existing.attachments.length === 0) {
+        storedMessages.set(msg.id, { ...(existing || {}), ...msg } as StoredMessage);
+      }
+    }
+
+    const attachments = allProjections.map((projection) =>
       this._mapE2eeAttachmentProjectionToDisplayItem(projection, storedMessages.get(projection.message_id)),
     );
     const linkAttachments = !options.cursor
-      ? await this._extractLocalE2eeLinkItems(`${channelType}:${channelId}`)
+      ? await this._extractLocalE2eeLinkItems(cid)
       : [];
     const combined = [...attachments, ...linkAttachments].sort(
       (a: any, b: any) => new Date(b.created_at || 0).getTime() - new Date(a.created_at || 0).getTime(),
     );
     return {
       attachments: combined,
-      next_cursor: response.next_cursor,
-      has_more: response.has_more,
+      next_cursor: lastResponse.next_cursor,
+      has_more: lastResponse.has_more,
     };
   }
 
@@ -16114,11 +16164,13 @@ export class EncryptionManager<ErmisChatGenerics extends ExtendableGenerics = De
         ? sizeValue
         : original?.plaintext_size || projectionOriginal?.cipher_size || original?.cipher_size || 0;
     const attachmentType =
-      attachmentTypeValue === 'voiceRecording'
+      attachmentTypeValue === 'voiceRecording' ||
+      attachmentTypeValue === 'audio' ||
+      mimeType.toLowerCase().startsWith('audio/')
         ? 'voiceRecording'
-        : mimeType.startsWith('image/')
+        : mimeType.toLowerCase().startsWith('image/')
         ? 'image'
-        : mimeType.startsWith('video/')
+        : mimeType.toLowerCase().startsWith('video/')
         ? 'video'
         : 'file';
 
@@ -16224,6 +16276,10 @@ export class EncryptionManager<ErmisChatGenerics extends ExtendableGenerics = De
 
   async enqueueE2eeAttachmentMessage(params: QueuedE2eeAttachmentSendParams): Promise<PendingE2eeSendRecord> {
     if (!params.files.length) throw new Error('[Encryption] enqueueE2eeAttachmentMessage requires at least one file');
+    const maxAttachments = resolveMaxAttachmentsPerMessage(
+      (this.client as any)?.options?.maxAttachmentsPerMessage,
+    );
+    validateAttachmentCount(params.files.length, maxAttachments, '[Encryption]');
     const e2eeGroupId = this._resolveChannelE2eeGroupId(params.cid, this._getActiveChannel(params.cid));
     const displayOverrides = params.displayOverrides
       ? params.files.map((_, index) => params.displayOverrides?.get(index))

@@ -40,7 +40,8 @@ export { usePreviewState } from './hooks/usePreviewState';
 export { useTopicGroupUpdates } from './hooks/useTopicGroupUpdates';
 export { useDragAndDrop } from './hooks/useDragAndDrop';
 export { useMessageSend } from './hooks/useMessageSend';
-export { useFileUpload } from './hooks/useFileUpload';
+export { useFileUpload, evaluateAttachmentSelection } from './hooks/useFileUpload';
+export type { AttachmentLimitExceededInfo, AttachmentSelectionDecision } from './hooks/useFileUpload';
 export { useE2eeFileUpload } from './hooks/useE2eeFileUpload';
 export { useE2eeAttachmentRenderer } from './hooks/useE2eeAttachmentRenderer';
 export { useDownloadHandler } from './hooks/useDownloadHandler';
@@ -172,8 +173,17 @@ export {
   ErrorMessage,
   AttachmentList,
   MessageAttachment,
+  MAX_MEDIA_GRID_TILES,
+  partitionMessageAttachments,
+  buildMediaGridModel,
 } from './components/MessageRenderers';
-export type { MessageRendererProps, AttachmentProps } from './components/MessageRenderers';
+export type {
+  MessageRendererProps,
+  AttachmentProps,
+  UnifiedMediaEntry,
+  PartitionedAttachments,
+  MediaGridModel,
+} from './components/MessageRenderers';
 
 export { MediaLightbox } from './components/MediaLightbox';
 export type { MediaLightboxProps, MediaLightboxItem } from './types';
@@ -244,6 +254,7 @@ export {
   ChannelSettingsPanel,
   useChannelSettings,
 } from './components/ChannelInfo';
+export { shouldRefreshChannelInfoAttachmentsForEvent } from './components/ChannelInfo/useChannelInfoTabs';
 
 export { Modal } from './components/Modal';
 export { Panel } from './components/Panel';

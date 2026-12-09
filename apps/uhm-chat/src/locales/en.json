@@ -171,6 +171,7 @@
     "joinChannel": "Join Channel",
     "linksDisabled": "Message blocked: Sending links is disabled for members.",
     "maxCharsExceeded": "Message blocked: Maximum 5000 characters allowed.",
+    "maxAttachmentsExceeded": "Message blocked: Maximum {{max}} attachments allowed per message.",
     "deleted_message": "This message was deleted",
     "history_cleared": "History cleared",
     "history_clear_failed": "Failed to clear history",

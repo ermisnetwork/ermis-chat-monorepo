@@ -15,7 +15,7 @@ const VIDEO_RETRY_BASE_DELAY = 1000;
  * Renders via React portal into document.body.
  */
 export const MediaLightbox: React.FC<MediaLightboxProps> = React.memo(
-  ({ items, initialIndex = 0, isOpen, onClose }) => {
+  ({ items, initialIndex = 0, isOpen, onClose, onIndexChange }) => {
     const [currentIndex, setCurrentIndex] = useState(initialIndex);
     const [zoom, setZoom] = useState(1);
     const [pan, setPan] = useState({ x: 0, y: 0 });
@@ -46,6 +46,13 @@ export const MediaLightbox: React.FC<MediaLightboxProps> = React.memo(
         if (videoRetryTimerRef.current) clearTimeout(videoRetryTimerRef.current);
       };
     }, [isOpen, initialIndex]);
+
+    // Notify parent of active slide changes (used for on-demand E2EE loading in multi-item galleries)
+    useEffect(() => {
+      if (isOpen) {
+        onIndexChange?.(currentIndex);
+      }
+    }, [isOpen, currentIndex, onIndexChange]);
 
     // Preload adjacent images
     useEffect(() => {

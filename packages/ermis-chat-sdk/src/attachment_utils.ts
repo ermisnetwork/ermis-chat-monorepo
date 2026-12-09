@@ -1,5 +1,40 @@
 import type { Attachment } from './types';
 
+/** Default per-message attachment limit shared across Standard and E2EE channels. */
+export const DEFAULT_MAX_ATTACHMENTS_PER_MESSAGE = 50;
+
+export function resolveMaxAttachmentsPerMessage(limit?: number): number {
+  if (typeof limit === 'number' && Number.isFinite(limit) && Number.isInteger(limit) && limit > 0) {
+    return limit;
+  }
+  return DEFAULT_MAX_ATTACHMENTS_PER_MESSAGE;
+}
+
+export function createMaxAttachmentsExceededError(
+  limit: number,
+  prefix?: string,
+): Error & { code: 'max_attachments_exceeded'; limit: number } {
+  const effectiveLimit = resolveMaxAttachmentsPerMessage(limit);
+  const message = prefix
+    ? `${prefix} Maximum ${effectiveLimit} attachments allowed per message`
+    : `Maximum ${effectiveLimit} attachments allowed per message`;
+  const error = new Error(message) as Error & { code: 'max_attachments_exceeded'; limit: number };
+  error.code = 'max_attachments_exceeded';
+  error.limit = effectiveLimit;
+  return error;
+}
+
+export function validateAttachmentCount(
+  count: number,
+  maxAttachments: number = DEFAULT_MAX_ATTACHMENTS_PER_MESSAGE,
+  prefix?: string,
+): void {
+  const effectiveLimit = resolveMaxAttachmentsPerMessage(maxAttachments);
+  if (count > effectiveLimit) {
+    throw createMaxAttachmentsExceededError(effectiveLimit, prefix);
+  }
+}
+
 /**
  * Normalize a file name for upload:
  * - Remove Vietnamese diacritics

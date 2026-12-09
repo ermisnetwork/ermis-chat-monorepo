@@ -5,8 +5,9 @@ import type {
   MessageLabel,
 } from '@ermis-network/ermis-chat-sdk';
 import { CallType, parseSignalMessage, parseSystemMessage } from '@ermis-network/ermis-chat-sdk';
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
 import ReactDOM from 'react-dom';
+import { ChatCoreContext } from '../context/ChatProvider';
 import { useChatCore } from '../hooks/useChatCore';
 import { useDownloadHandler } from '../hooks/useDownloadHandler';
 import {
@@ -32,7 +33,7 @@ export type { AttachmentProps, MessageBubbleProps, MessageRendererProps } from '
    Attachment renderers
    ---------------------------------------------------------- */
 const ImageAttachment: React.FC<AttachmentProps> = React.memo(
-  ({ attachment, onClick }) => {
+  ({ attachment, onClick, overflowCount }) => {
     const src = attachment.image_url || attachment.thumb_url || attachment.url || (attachment as any).asset_url;
     const thumbSrc = attachment.thumb_url;
     if (!src) return null;
@@ -78,7 +79,7 @@ const ImageAttachment: React.FC<AttachmentProps> = React.memo(
           loading="lazy"
           onLoad={() => setLoaded(true)}
         />
-        {clickable && (
+        {clickable && !overflowCount && (
           <div className="ermis-attachment__overlay">
             <svg
               width="18"
@@ -97,13 +98,24 @@ const ImageAttachment: React.FC<AttachmentProps> = React.memo(
             </svg>
           </div>
         )}
+        {overflowCount && overflowCount > 0 ? (
+          <span
+            className="ermis-attachment-grid__more-overlay"
+            data-overflow-count={overflowCount}
+            aria-label={`+${overflowCount} more`}
+          >
+            +{overflowCount}
+          </span>
+        ) : null}
         <LocalUploadOverlay attachment={attachment} />
       </div>
     );
   },
   (prev, next) => {
     return (
-      attachmentRenderKey(prev.attachment) === attachmentRenderKey(next.attachment) && prev.onClick === next.onClick
+      attachmentRenderKey(prev.attachment) === attachmentRenderKey(next.attachment) &&
+      prev.onClick === next.onClick &&
+      prev.overflowCount === next.overflowCount
     );
   },
 );
@@ -482,7 +494,7 @@ const E2eeAttachment: React.FC<{ attachment: E2eeAttachmentManifest; grantReady?
 (ImageAttachment as any).displayName = 'ImageAttachment';
 
 const VideoAttachment: React.FC<AttachmentProps> = React.memo(
-  ({ attachment, onClick }) => {
+  ({ attachment, onClick, overflowCount }) => {
     const src = attachment.asset_url || attachment.url;
     const posterSrc = attachment.image_url || attachment.thumb_url;
     const blurThumb = attachment.thumb_url;
@@ -536,11 +548,22 @@ const VideoAttachment: React.FC<AttachmentProps> = React.memo(
               onLoadedData={() => setLoaded(true)}
             />
           )}
-          <div className="ermis-attachment__overlay">
-            <svg width="20" height="20" viewBox="0 0 24 24" fill="currentColor">
-              <polygon points="5 3 19 12 5 21 5 3" />
-            </svg>
-          </div>
+          {!overflowCount && (
+            <div className="ermis-attachment__overlay">
+              <svg width="20" height="20" viewBox="0 0 24 24" fill="currentColor">
+                <polygon points="5 3 19 12 5 21 5 3" />
+              </svg>
+            </div>
+          )}
+          {overflowCount && overflowCount > 0 ? (
+            <span
+              className="ermis-attachment-grid__more-overlay"
+              data-overflow-count={overflowCount}
+              aria-label={`+${overflowCount} more`}
+            >
+              +{overflowCount}
+            </span>
+          ) : null}
           <LocalUploadOverlay attachment={attachment} />
         </div>
       );
@@ -582,7 +605,9 @@ const VideoAttachment: React.FC<AttachmentProps> = React.memo(
   },
   (prev, next) => {
     return (
-      attachmentRenderKey(prev.attachment) === attachmentRenderKey(next.attachment) && prev.onClick === next.onClick
+      attachmentRenderKey(prev.attachment) === attachmentRenderKey(next.attachment) &&
+      prev.onClick === next.onClick &&
+      prev.overflowCount === next.overflowCount
     );
   },
 );
@@ -1084,31 +1109,296 @@ export const MessageAttachment: React.FC<AttachmentProps> = ({ attachment }) => 
   return <FileAttachment attachment={attachment} />;
 };
 
-export const AttachmentList: React.FC<{
-  attachments?: Array<Attachment | E2eeAttachmentManifest>;
-  e2eeGrantReady?: boolean;
+export const MAX_MEDIA_GRID_TILES = 9;
+
+export type UnifiedMediaEntry =
+  | {
+      kind: 'standard';
+      attachment: Attachment;
+      mediaType: 'image' | 'video';
+      key: string;
+    }
+  | {
+      kind: 'e2ee';
+      attachment: E2eeAttachmentManifest;
+      mediaType: 'image' | 'video';
+      key: string;
+    };
+
+export type PartitionedAttachments = {
+  media: UnifiedMediaEntry[];
+  e2eeOther: E2eeAttachmentManifest[];
+  files: Attachment[];
+  voices: Attachment[];
+  links: Attachment[];
+};
+
+export type MediaGridModel<T> = {
+  visibleItems: T[];
+  totalCount: number;
+  overflowCount: number;
+  gridCount: number;
+};
+
+function classifyE2eeMediaType(manifest: E2eeAttachmentManifest): 'image' | 'video' | null {
+  const asset = manifest.assets.find((item) => item.kind === 'original') || manifest.assets[0];
+  const display = asset?.display;
+  const title = e2eeDisplayString(display, 'name') || '';
+  const mimeType = e2eeDisplayString(display, 'mime_type');
+  const attachmentType = e2eeDisplayString(display, 'attachment_type');
+  if (isLikelyAudio(title, mimeType, attachmentType)) return null;
+  if (attachmentType === 'file') return null;
+  if (attachmentType === 'video' || isLikelyVideo(title, mimeType)) return 'video';
+  if (attachmentType === 'image' || isLikelyImage(title, mimeType)) return 'image';
+  return null;
+}
+
+export function partitionMessageAttachments(
+  attachments?: Array<Attachment | E2eeAttachmentManifest>,
+): PartitionedAttachments {
+  const media: UnifiedMediaEntry[] = [];
+  const e2eeOther: E2eeAttachmentManifest[] = [];
+  const files: Attachment[] = [];
+  const voices: Attachment[] = [];
+  const links: Attachment[] = [];
+
+  if (!attachments || attachments.length === 0) {
+    return { media, e2eeOther, files, voices, links };
+  }
+
+  attachments.forEach((att, index) => {
+    if (isE2eeAttachmentManifest(att)) {
+      const mediaType = classifyE2eeMediaType(att);
+      if (mediaType) {
+        media.push({
+          kind: 'e2ee',
+          attachment: att,
+          mediaType,
+          key: `e2ee-${att.attachment_id || index}`,
+        });
+      } else {
+        e2eeOther.push(att);
+      }
+      return;
+    }
+
+    if (isImage(att)) {
+      media.push({
+        kind: 'standard',
+        attachment: att,
+        mediaType: 'image',
+        key: att.id || `img-${index}`,
+      });
+    } else if (isVideo(att)) {
+      media.push({
+        kind: 'standard',
+        attachment: att,
+        mediaType: 'video',
+        key: att.id || `vid-${index}`,
+      });
+    } else if (isAudio(att)) {
+      voices.push(att);
+    } else if (isLinkPreviewAttachment(att)) {
+      links.push(att);
+    } else {
+      files.push(att);
+    }
+  });
+
+  return { media, e2eeOther, files, voices, links };
+}
+
+export function buildMediaGridModel<T>(
+  media: T[],
+  maxVisible: number = MAX_MEDIA_GRID_TILES,
+): MediaGridModel<T> {
+  const safeMax = Math.max(1, maxVisible);
+  const visibleItems = media.slice(0, safeMax);
+  const overflowCount = Math.max(0, media.length - safeMax);
+  return {
+    visibleItems,
+    totalCount: media.length,
+    overflowCount,
+    gridCount: visibleItems.length,
+  };
+}
+
+const E2eeMediaGridTile: React.FC<{
+  attachment: E2eeAttachmentManifest;
+  mediaType: 'image' | 'video';
+  grantReady?: boolean;
+  onClick: () => void;
+  overflowCount?: number;
 }> = React.memo(
-  ({ attachments, e2eeGrantReady = true }) => {
-    if (!attachments || attachments.length === 0) return null;
+  ({ attachment, mediaType, grantReady = true, onClick, overflowCount }) => {
+    const core = useContext(ChatCoreContext);
+    const activeChannel = core?.activeChannel ?? null;
+    const preview = useE2eeAttachmentRenderer(activeChannel, attachment, 'preview');
+    const [mediaError, setMediaError] = useState(false);
+    const tileRef = useRef<HTMLButtonElement | null>(null);
 
-    // Group by type
-    const e2eeAttachments = attachments.filter(isE2eeAttachmentManifest);
-    const standardAttachments = attachments.filter((a): a is Attachment => !isE2eeAttachmentManifest(a));
-    const media = standardAttachments.filter((a) => isImage(a) || isVideo(a));
-    const files = standardAttachments.filter(
-      (a) => !isImage(a) && !isVideo(a) && !isAudio(a) && !isLinkPreviewAttachment(a),
+    const asset = attachment.assets.find((item) => item.kind === 'original') || attachment.assets[0];
+    const previewAsset = attachment.assets.find((item) => item.kind === 'preview');
+    const hasPreview = Boolean(previewAsset);
+    const display = asset?.display;
+    const title = e2eeDisplayString(display, 'name') || (mediaType === 'video' ? 'Encrypted video' : 'Encrypted image');
+    const mimeType = e2eeDisplayString(display, 'mime_type');
+    const isVideoAsset = mediaType === 'video';
+
+    useEffect(() => {
+      if (!grantReady || !activeChannel) return;
+      if (!hasPreview || preview.url || preview.loading || preview.error) return;
+      const element = tileRef.current;
+      if (!element || typeof IntersectionObserver === 'undefined') {
+        scheduleE2eePreviewLoad(preview.load);
+        return;
+      }
+      let scheduled = false;
+      const observer = new IntersectionObserver(
+        (entries) => {
+          if (scheduled) return;
+          if (entries.some((entry) => entry.isIntersecting)) {
+            scheduled = true;
+            observer.disconnect();
+            scheduleE2eePreviewLoad(preview.load);
+          }
+        },
+        { rootMargin: '160px' },
+      );
+      observer.observe(element);
+      return () => observer.disconnect();
+    }, [activeChannel, grantReady, hasPreview, preview.error, preview.load, preview.loading, preview.url]);
+
+    const showImage = Boolean(preview.url && !mediaError);
+
+    return (
+      <button
+        ref={tileRef}
+        type="button"
+        className="ermis-e2ee-attachment-placeholder ermis-attachment-aspect-box ermis-attachment-aspect-box--4-3 ermis-attachment--clickable"
+        onClick={onClick}
+        disabled={!grantReady}
+      >
+        {showImage ? (
+          <img
+            className={
+              'ermis-attachment ermis-attachment--loaded ' +
+              (isVideoAsset ? 'ermis-attachment--video-poster' : 'ermis-attachment--image')
+            }
+            src={preview.url}
+            alt={title}
+            loading="lazy"
+            onError={() => setMediaError(true)}
+          />
+        ) : (
+          <span className="ermis-attachment-shimmer" />
+        )}
+        {!overflowCount && (
+          <span className="ermis-attachment__overlay">
+            {preview.loading ? (
+              <span className="ermis-e2ee-attachment-spinner" />
+            ) : isVideoAsset ? (
+              <E2eePlayIcon />
+            ) : showImage ? (
+              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+                <circle cx="11" cy="11" r="8" />
+                <line x1="21" y1="21" x2="16.65" y2="16.65" />
+                <line x1="11" y1="8" x2="11" y2="14" />
+                <line x1="8" y1="11" x2="14" y2="11" />
+              </svg>
+            ) : (
+              getFileIcon(mimeType || 'image/*', title)
+            )}
+          </span>
+        )}
+        {overflowCount && overflowCount > 0 ? (
+          <span
+            className="ermis-attachment-grid__more-overlay"
+            data-overflow-count={overflowCount}
+            aria-label={`+${overflowCount} more`}
+          >
+            +{overflowCount}
+          </span>
+        ) : null}
+      </button>
     );
-    const voices = standardAttachments.filter(isAudio);
-    const links = standardAttachments.filter(isLinkPreviewAttachment);
+  },
+  (prev, next) =>
+    prev.attachment === next.attachment &&
+    prev.mediaType === next.mediaType &&
+    prev.grantReady === next.grantReady &&
+    prev.onClick === next.onClick &&
+    prev.overflowCount === next.overflowCount,
+);
+(E2eeMediaGridTile as any).displayName = 'E2eeMediaGridTile';
 
-    // Lightbox state
-    const [lightboxOpen, setLightboxOpen] = useState(false);
-    const [lightboxIndex, setLightboxIndex] = useState(0);
+const UnifiedAttachmentLightbox: React.FC<{
+  media: UnifiedMediaEntry[];
+  initialIndex: number;
+  isOpen: boolean;
+  onClose: () => void;
+  grantReady?: boolean;
+}> = ({ media, initialIndex, isOpen, onClose, grantReady = true }) => {
+  const core = useContext(ChatCoreContext);
+  const activeChannel = core?.activeChannel ?? null;
+  const [activeIndex, setActiveIndex] = useState(initialIndex);
 
-    // Build lightbox items from media attachments
-    const lightboxItems = useMemo<MediaLightboxItem[]>(() => {
-      return media.map((att) => {
-        if (isImage(att)) {
+  useEffect(() => {
+    if (isOpen) {
+      setActiveIndex(initialIndex);
+    }
+  }, [isOpen, initialIndex]);
+
+  const activeEntry = media[activeIndex];
+  const activeE2eeManifest =
+    isOpen && activeEntry?.kind === 'e2ee' ? activeEntry.attachment : undefined;
+  const activeIsVideo = activeEntry?.mediaType === 'video';
+
+  const original = useE2eeAttachmentRenderer(activeChannel, activeE2eeManifest, 'original');
+  const preview = useE2eeAttachmentRenderer(activeChannel, activeE2eeManifest, 'preview');
+
+  useEffect(() => {
+    if (!isOpen || !grantReady || !activeE2eeManifest) return;
+    const hasPreviewAsset = activeE2eeManifest.assets.some((item) => item.kind === 'preview');
+    if (hasPreviewAsset && !preview.url && !preview.loading && !preview.error) {
+      void preview.load();
+    }
+    if (activeIsVideo) {
+      if (!original.streamUrl && !original.streamLoading && !original.url && !original.loading && !original.error) {
+        void original.loadStream().then((streamUrl) => {
+          if (!streamUrl && !original.url && !original.loading) {
+            void original.load();
+          }
+        });
+      }
+      return;
+    }
+    if (!original.url && !original.loading && !original.streamUrl && !original.error) {
+      void original.load();
+    }
+  }, [
+    isOpen,
+    grantReady,
+    activeE2eeManifest,
+    activeIsVideo,
+    preview.url,
+    preview.loading,
+    preview.error,
+    preview.load,
+    original.url,
+    original.loading,
+    original.streamUrl,
+    original.streamLoading,
+    original.error,
+    original.load,
+    original.loadStream,
+  ]);
+
+  const lightboxItems = useMemo<MediaLightboxItem[]>(() => {
+    return media.map((entry, idx) => {
+      if (entry.kind === 'standard') {
+        const att = entry.attachment;
+        if (entry.mediaType === 'image') {
           return {
             type: 'image' as const,
             src: att.image_url || att.thumb_url || att.url || (att as any).asset_url || '',
@@ -1121,8 +1411,72 @@ export const AttachmentList: React.FC<{
           alt: att.file_name || att.title,
           posterSrc: att.image_url || att.thumb_url,
         };
-      });
-    }, [media]);
+      }
+
+      const asset = entry.attachment.assets.find((item) => item.kind === 'original') || entry.attachment.assets[0];
+      const title =
+        e2eeDisplayString(asset?.display, 'name') ||
+        (entry.mediaType === 'video' ? 'Encrypted video' : 'Encrypted image');
+      const isActive = idx === activeIndex;
+
+      if (!isActive) {
+        return {
+          type: entry.mediaType,
+          src: undefined,
+          alt: title,
+          loading: true,
+        };
+      }
+
+      return {
+        type: entry.mediaType,
+        src: original.streamUrl || original.url,
+        posterSrc: preview.url,
+        alt: title,
+        loading:
+          original.loading ||
+          original.streamLoading ||
+          (isOpen && !original.streamUrl && !original.url && !original.error),
+        progressLabel: formatE2eeProgress(original.progress || preview.progress),
+        download: async () => {
+          await original.download(title);
+        },
+        onPlaybackError: async () => {
+          await original.disposeStream();
+          if (!original.url && !original.loading) await original.load();
+        },
+        onDispose: original.disposeStream,
+      };
+    });
+  }, [media, activeIndex, isOpen, original, preview.url, preview.progress]);
+
+  return (
+    <MediaLightbox
+      items={lightboxItems}
+      initialIndex={initialIndex}
+      isOpen={isOpen}
+      onClose={onClose}
+      onIndexChange={setActiveIndex}
+    />
+  );
+};
+
+export const AttachmentList: React.FC<{
+  attachments?: Array<Attachment | E2eeAttachmentManifest>;
+  e2eeGrantReady?: boolean;
+}> = React.memo(
+  ({ attachments, e2eeGrantReady = true }) => {
+    if (!attachments || attachments.length === 0) return null;
+
+    const { media, e2eeOther, files, voices, links } = useMemo(
+      () => partitionMessageAttachments(attachments),
+      [attachments],
+    );
+    const gridModel = useMemo(() => buildMediaGridModel(media, MAX_MEDIA_GRID_TILES), [media]);
+
+    // Lightbox state
+    const [lightboxOpen, setLightboxOpen] = useState(false);
+    const [lightboxIndex, setLightboxIndex] = useState(0);
 
     const openLightbox = useCallback((index: number) => {
       setLightboxIndex(index);
@@ -1134,28 +1488,59 @@ export const AttachmentList: React.FC<{
     }, []);
 
     const mediaGridClass =
-      media.length === 1
-        ? 'ermis-attachment-grid ermis-attachment-grid--single'
-        : 'ermis-attachment-grid ermis-attachment-grid--multi';
+      gridModel.gridCount === 1
+        ? 'ermis-attachment-grid ermis-attachment-grid--single ermis-attachment-grid--count-1'
+        : `ermis-attachment-grid ermis-attachment-grid--multi ermis-attachment-grid--count-${gridModel.gridCount}`;
 
     return (
       <div className="ermis-attachment-list">
-        {/* Media group: images + videos in grid */}
-        {media.length > 0 && (
-          <div className={mediaGridClass}>
-            {media.map((att, i) =>
-              isImage(att) ? (
-                <ImageAttachment key={att.id || `img-${i}`} attachment={att} onClick={() => openLightbox(i)} />
+        {/* Unified media group: max 9 images + videos in Android-aligned grid with +N on tile 9 */}
+        {gridModel.visibleItems.length > 0 && (
+          <div
+            className={mediaGridClass}
+            data-media-total={gridModel.totalCount}
+            data-media-visible={gridModel.visibleItems.length}
+          >
+            {gridModel.visibleItems.map((entry, i) => {
+              const tileOverflow =
+                i === gridModel.visibleItems.length - 1 && gridModel.overflowCount > 0
+                  ? gridModel.overflowCount
+                  : undefined;
+              if (entry.kind === 'e2ee') {
+                return (
+                  <E2eeMediaGridTile
+                    key={entry.key}
+                    attachment={entry.attachment}
+                    mediaType={entry.mediaType}
+                    grantReady={e2eeGrantReady}
+                    onClick={() => openLightbox(i)}
+                    overflowCount={tileOverflow}
+                  />
+                );
+              }
+              return entry.mediaType === 'image' ? (
+                <ImageAttachment
+                  key={entry.key}
+                  attachment={entry.attachment}
+                  onClick={() => openLightbox(i)}
+                  overflowCount={tileOverflow}
+                />
               ) : (
-                <VideoAttachment key={att.id || `vid-${i}`} attachment={att} onClick={() => openLightbox(i)} />
-              ),
-            )}
+                <VideoAttachment
+                  key={entry.key}
+                  attachment={entry.attachment}
+                  onClick={() => openLightbox(i)}
+                  overflowCount={tileOverflow}
+                />
+              );
+            })}
           </div>
         )}
-        {/* File group */}
-        {e2eeAttachments.map((att) => (
+        {/* Non-media E2EE attachments (document files + voice recordings) */}
+        {e2eeOther.map((att) => (
           <E2eeAttachment key={att.attachment_id} attachment={att} grantReady={e2eeGrantReady} />
         ))}
+        {/* Standard file attachments */}
         {files.map((att, i) => (
           <FileAttachment key={att.id || `file-${i}`} attachment={att} />
         ))}
@@ -1168,13 +1553,14 @@ export const AttachmentList: React.FC<{
           <LinkPreviewAttachment key={att.id || `link-${i}`} attachment={att} />
         ))}
 
-        {/* Media Lightbox */}
-        {lightboxItems.length > 0 && (
-          <MediaLightbox
-            items={lightboxItems}
+        {/* Unified on-demand Media Lightbox spanning all media attachments (up to 50) */}
+        {lightboxOpen && media.length > 0 && (
+          <UnifiedAttachmentLightbox
+            media={media}
             initialIndex={lightboxIndex}
             isOpen={lightboxOpen}
             onClose={closeLightbox}
+            grantReady={e2eeGrantReady}
           />
         )}
       </div>

@@ -18,6 +18,51 @@ import {
   canDemoteTargetMember,
 } from '../../channelRoleUtils';
 
+const TRANSIENT_MESSAGE_STATUSES = new Set(['sending', 'pending', 'paused', 'failed', 'error']);
+const TRANSIENT_ATTACHMENT_UPLOAD_STATUSES = new Set([
+  'preparing',
+  'encrypting',
+  'uploading',
+  'completing',
+  'finalizing',
+  'pending',
+  'paused',
+  'failed',
+  'error',
+]);
+
+const hasUrlInText = (text?: string) => typeof text === 'string' && /https?:\/\/\S+/i.test(text);
+
+/**
+ * Determines whether a realtime channel message event represents a committed server-side
+ * attachment/link change that should refresh Channel Info's Media/Links/Files tabs.
+ *
+ * Local optimistic/uploading/progress/failed events emitted while uploading a batch (e.g. up to
+ * 50 files) are ignored so the Media tab does not thrash or repeatedly query the backend mid-upload.
+ */
+export const shouldRefreshChannelInfoAttachmentsForEvent = (event: any): boolean => {
+  if (!event) return false;
+  if (event.type === 'message.deleted' || event.type === 'message.deleted_for_me') {
+    return true;
+  }
+  const msg = event.message;
+  if (!msg) return false;
+  if (typeof msg.status === 'string' && TRANSIENT_MESSAGE_STATUSES.has(msg.status)) {
+    return false;
+  }
+  const attachments = Array.isArray(msg.attachments) ? msg.attachments : [];
+  if (
+    attachments.some(
+      (att: any) =>
+        typeof att?.upload_status === 'string' &&
+        TRANSIENT_ATTACHMENT_UPLOAD_STATUSES.has(att.upload_status),
+    )
+  ) {
+    return false;
+  }
+  return attachments.length > 0 || hasUrlInText(msg.text);
+};
+
 export const useChannelInfoTabs = (props: ChannelInfoTabsProps) => {
   const {
     channel,
@@ -63,6 +108,8 @@ export const useChannelInfoTabs = (props: ChannelInfoTabsProps) => {
 
   const [attachmentsFetchedForCid, setAttachmentsFetchedForCid] = useState<string | null>(null);
   const lastFetchedCidRef = useRef<string | null>(null);
+  const hasLoadedOnceForCidRef = useRef<string | null>(null);
+  const refreshDebounceTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const transitionRafRef = useRef<any>(null);
 
   const handleTabChange = useCallback(
@@ -97,12 +144,17 @@ export const useChannelInfoTabs = (props: ChannelInfoTabsProps) => {
   // Reset tab when user switches channels
   useEffect(() => {
     if (transitionRafRef.current) clearTimeout(transitionRafRef.current);
+    if (refreshDebounceTimerRef.current) {
+      clearTimeout(refreshDebounceTimerRef.current);
+      refreshDebounceTimerRef.current = null;
+    }
     setActiveTab(availableTabs[0]);
     setContentTab(availableTabs[0]);
     setIsPending(false);
     setAttachmentsFetchedForCid(null);
     setAllAttachments([]);
     lastFetchedCidRef.current = null;
+    hasLoadedOnceForCidRef.current = null;
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [channel?.cid, availableTabs]);
 
@@ -130,8 +182,14 @@ export const useChannelInfoTabs = (props: ChannelInfoTabsProps) => {
   const [refreshAttachmentsCount, setRefreshAttachmentsCount] = useState(0);
 
   const forceRefreshAttachments = useCallback(() => {
-    lastFetchedCidRef.current = null;
-    setRefreshAttachmentsCount((c) => c + 1);
+    if (refreshDebounceTimerRef.current) {
+      clearTimeout(refreshDebounceTimerRef.current);
+    }
+    refreshDebounceTimerRef.current = setTimeout(() => {
+      refreshDebounceTimerRef.current = null;
+      lastFetchedCidRef.current = null;
+      setRefreshAttachmentsCount((c) => c + 1);
+    }, 250);
   }, []);
 
   const sortedMembers = useMemo(() => {
@@ -172,7 +230,12 @@ export const useChannelInfoTabs = (props: ChannelInfoTabsProps) => {
     }
 
     const fetchMedia = async () => {
-      setLoading(true);
+      // Only show the loading skeleton on the initial load for this channel.
+      // Background refreshes after new committed messages update smoothly in place.
+      const isInitialLoad = hasLoadedOnceForCidRef.current !== channel?.cid;
+      if (isInitialLoad) {
+        setLoading(true);
+      }
       try {
         const response: any = await channel.queryAttachmentMessages();
         if (active) {
@@ -181,10 +244,11 @@ export const useChannelInfoTabs = (props: ChannelInfoTabsProps) => {
             setAllAttachments(items);
           });
           lastFetchedCidRef.current = channel?.cid || null;
+          hasLoadedOnceForCidRef.current = channel?.cid || null;
         }
       } catch (err) {
         console.error('Failed to query media for channel info', err);
-        if (active) setAllAttachments([]);
+        if (active && isInitialLoad) setAllAttachments([]);
       } finally {
         if (active) setLoading(false);
       }
@@ -200,15 +264,8 @@ export const useChannelInfoTabs = (props: ChannelInfoTabsProps) => {
   useEffect(() => {
     if (!channel || !isVisible) return;
 
-    const hasUrl = (text?: string) => typeof text === 'string' && /https?:\/\/\S+/i.test(text);
-
     const handleEvent = (event: any) => {
-      if (
-        event.type === 'message.deleted' ||
-        event.type === 'message.deleted_for_me' ||
-        (event.message?.attachments && event.message.attachments.length > 0) ||
-        hasUrl(event.message?.text)
-      ) {
+      if (shouldRefreshChannelInfoAttachmentsForEvent(event)) {
         forceRefreshAttachments();
       }
     };
@@ -228,6 +285,10 @@ export const useChannelInfoTabs = (props: ChannelInfoTabsProps) => {
     const postJoinSub = client?.on('e2ee.post_join_sync' as any, handleE2eeDecrypted);
 
     return () => {
+      if (refreshDebounceTimerRef.current) {
+        clearTimeout(refreshDebounceTimerRef.current);
+        refreshDebounceTimerRef.current = null;
+      }
       channel.off('message.new', handleEvent);
       channel.off('message.deleted', handleEvent);
       channel.off('message.deleted_for_me', handleEvent);

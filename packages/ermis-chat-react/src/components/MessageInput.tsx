@@ -64,6 +64,8 @@ export const MessageInput: React.FC<MessageInputProps> = React.memo(({
   dragAndDropLabel = 'Drop files here to upload',
   DragAndDropOverlayComponent = DefaultDragAndDropOverlay,
   maxCharsLabel = 'Tin nhắn không được vượt quá 5000 ký tự.',
+  maxAttachments,
+  maxAttachmentsLabel = (limit: number) => `Maximum ${limit} attachments allowed per message.`,
 }) => {
   const { client, activeChannel, syncMessages, setDraft, getDraft } = useChatCore();
   const { quotedMessage, setQuotedMessage, editingMessage, setEditingMessage } = useChatComposer();
@@ -229,7 +231,16 @@ export const MessageInput: React.FC<MessageInputProps> = React.memo(({
   const {
     files, setFiles, fileInputRef,
     handleFilesSelected, handleRemoveFile, handleAttachClick, cleanupFiles,
-  } = useFileUpload({ activeChannel, editableRef, setHasContent });
+    maxAttachments: effectiveMaxAttachments,
+  } = useFileUpload({
+    activeChannel,
+    editableRef,
+    setHasContent,
+    maxAttachments,
+    onLimitExceeded: ({ limit }) => {
+      setKeywordError(maxAttachmentsLabel(limit));
+    },
+  });
 
   const filesRef = useRef(files);
   filesRef.current = files;
@@ -346,6 +357,10 @@ export const MessageInput: React.FC<MessageInputProps> = React.memo(({
     clearQuotedMessage: () => setQuotedMessage(null),
     editingMessage,
     clearEditingMessage: () => setEditingMessage(null),
+    maxAttachments: effectiveMaxAttachments,
+    onAttachmentLimitExceeded: (limit) => {
+      setKeywordError(maxAttachmentsLabel(limit));
+    },
   });
 
   useEffect(() => {
@@ -356,6 +371,7 @@ export const MessageInput: React.FC<MessageInputProps> = React.memo(({
     }
 
     reset();
+    setKeywordError(null);
     handleEmojiClose();
     // Do not revoke Object URLs here since we save files in drafts and need previews when returning
     setFiles([]);
@@ -422,7 +438,7 @@ export const MessageInput: React.FC<MessageInputProps> = React.memo(({
       }
       if (e.key === 'Enter' && !e.shiftKey) {
         e.preventDefault();
-        if (!isSlowModeBlocked && !keywordError) {
+        if (!isSlowModeBlocked && (!keywordError || files.length <= effectiveMaxAttachments)) {
           handleSend();
         }
       }

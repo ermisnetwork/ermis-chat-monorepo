@@ -156,6 +156,7 @@
     "joinChannel": "Tham gia kênh",
     "linksDisabled": "Tin nhắn bị chặn: Chức năng gửi link bị vô hiệu hóa cho thành viên.",
     "maxCharsExceeded": "Tin nhắn bị chặn: Không được vượt quá 5000 ký tự.",
+    "maxAttachmentsExceeded": "Tin nhắn bị chặn: Tối đa {{max}} tệp đính kèm cho mỗi tin nhắn.",
     "deleted_message": "Tin nhắn đã bị xoá",
     "history_cleared": "Đã xoá lịch sử",
     "history_clear_failed": "Xoá lịch sử thất bại",

@@ -116,7 +116,7 @@ export const UhmMessageInput: React.FC<UhmMessageInputProps> = ({
   }, [client, client.userID, activeChannel?.cid, activeChannel?.initialized, encrypted, scope, isPending]);
 
   const [keywordError, setKeywordError] = useState<string | null>(null);
-  const [errorType, setErrorType] = useState<'maxChars' | 'links' | null>(null);
+  const [errorType, setErrorType] = useState<'maxChars' | 'links' | 'maxAttachments' | null>(null);
 
   // Voice Recording state
   const [isRecording, setIsRecording] = useState(false);
@@ -329,20 +329,61 @@ export const UhmMessageInput: React.FC<UhmMessageInputProps> = ({
     }
   };
 
+  // File Upload Hook
+  const {
+    files,
+    setFiles,
+    fileInputRef,
+    handleFilesSelected: rawHandleFilesSelected,
+    handleRemoveFile: rawHandleRemoveFile,
+    handleAttachClick,
+    cleanupFiles,
+    maxAttachments,
+  } = useFileUpload({
+    activeChannel,
+    editableRef,
+    setHasContent,
+    onLimitExceeded: () => {
+      setErrorType('maxAttachments');
+    },
+  });
+
+  const handleFilesSelected = useCallback(
+    (selectedFiles: FileList | File[] | null) => {
+      const accepted = rawHandleFilesSelected(selectedFiles);
+      if (accepted && errorType === 'maxAttachments') {
+        setErrorType(null);
+      }
+    },
+    [rawHandleFilesSelected, errorType],
+  );
+
+  const handleRemoveFile = useCallback(
+    (id: string) => {
+      rawHandleRemoveFile(id);
+      if (errorType === 'maxAttachments') {
+        setErrorType(null);
+      }
+    },
+    [rawHandleRemoveFile, errorType],
+  );
+
   // Refresh error message when language changes
   useEffect(() => {
     if (errorType === 'maxChars') {
       setKeywordError(t('chat.maxCharsExceeded', 'Message blocked: Maximum 5000 characters allowed.'));
     } else if (errorType === 'links') {
       setKeywordError(t('chat.linksDisabled', 'Message blocked: Sending links is disabled for members.'));
+    } else if (errorType === 'maxAttachments') {
+      setKeywordError(
+        t('chat.maxAttachmentsExceeded', 'Message blocked: Maximum {{max}} attachments allowed per message.', {
+          max: maxAttachments,
+        }),
+      );
     } else {
       setKeywordError(null);
     }
-  }, [t, errorType]);
-
-  // File Upload Hook
-  const { files, setFiles, fileInputRef, handleFilesSelected, handleRemoveFile, handleAttachClick, cleanupFiles } =
-    useFileUpload({ activeChannel, editableRef, setHasContent });
+  }, [t, errorType, maxAttachments]);
 
   const filesRef = useRef(files);
   filesRef.current = files;
@@ -401,7 +442,12 @@ export const UhmMessageInput: React.FC<UhmMessageInputProps> = ({
         setDraft(activeChannel.cid, { html: '', files: [] });
       }
     },
-    onBeforeSend: async (text: string) => {
+    onBeforeSend: async (text: string, attachments) => {
+      if (attachments.length > maxAttachments) {
+        setErrorType('maxAttachments');
+        return false;
+      }
+
       // Keyword validation (links)
       if (!canSendLinks && text) {
         const urlRegex = /(https?:\/\/[^\s]+)|(www\.[^\s]+)|([a-zA-Z0-9-]+\.[a-zA-Z]{2,}(\/[^\s]*)?)/i;
@@ -424,10 +470,20 @@ export const UhmMessageInput: React.FC<UhmMessageInputProps> = ({
     clearQuotedMessage: () => setQuotedMessage(null),
     editingMessage,
     clearEditingMessage: () => setEditingMessage(null),
+    maxAttachments,
+    onAttachmentLimitExceeded: () => {
+      setErrorType('maxAttachments');
+    },
   });
+  const isBlockingKeywordError =
+    Boolean(keywordError) && (errorType !== 'maxAttachments' || files.length > maxAttachments);
+
   const handleSend = useCallback(() => {
+    if (errorType === 'maxAttachments' && files.length <= maxAttachments) {
+      setErrorType(null);
+    }
     if (secureReady) submitMessage();
-  }, [secureReady, submitMessage]);
+  }, [secureReady, submitMessage, errorType, files.length, maxAttachments]);
   const handleInput = useCallback(() => {
     const el = editableRef.current;
     if (!el) return;
@@ -523,7 +579,7 @@ export const UhmMessageInput: React.FC<UhmMessageInputProps> = ({
 
       if (e.key === 'Enter' && !e.shiftKey) {
         e.preventDefault();
-        if (!keywordError) {
+        if (!isBlockingKeywordError) {
           handleSend();
         }
       }
@@ -543,7 +599,7 @@ export const UhmMessageInput: React.FC<UhmMessageInputProps> = ({
       cleanupFiles,
       setFiles,
       setHasContent,
-      keywordError,
+      isBlockingKeywordError,
     ],
   );
 
@@ -685,6 +741,7 @@ export const UhmMessageInput: React.FC<UhmMessageInputProps> = ({
     // Clear attachments, mentions, pickers, and recording from previous channel
     resetMentions();
     setSlashQuery(null);
+    setErrorType(null);
     closePickers();
     cancelRecording();
     // Do not revoke Object URLs here since we save files in drafts and need previews when returning
@@ -1107,7 +1164,7 @@ export const UhmMessageInput: React.FC<UhmMessageInputProps> = ({
                   {hasContent ? (
                     <button
                       type="button"
-                      disabled={!hasContent || disabledSend || !!keywordError}
+                      disabled={!hasContent || disabledSend || isBlockingKeywordError}
                       onClick={handleSend}
                       className="inline-flex items-center justify-center w-8 h-8 rounded-full text-primary-foreground bg-primary hover:bg-primary/90 disabled:opacity-50 transition-all shadow-sm active:scale-95 disabled:scale-100"
                       title={t('chat.send', 'Send')}

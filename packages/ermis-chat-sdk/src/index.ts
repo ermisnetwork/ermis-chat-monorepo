@@ -18,6 +18,10 @@ export type { SystemMessageTranslations } from './system_message';
 export { parseSignalMessage, CallType } from './signal_message';
 export type { SignalMessageResult, CallTypeValue, SignalMessageTranslations } from './signal_message';
 export {
+  DEFAULT_MAX_ATTACHMENTS_PER_MESSAGE,
+  resolveMaxAttachmentsPerMessage,
+  createMaxAttachmentsExceededError,
+  validateAttachmentCount,
   normalizeFileName,
   getAttachmentCategory,
   isVideoFile,

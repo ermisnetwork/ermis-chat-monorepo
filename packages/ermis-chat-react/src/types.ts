@@ -653,6 +653,8 @@ export type AttachmentProps = {
   attachment: Attachment;
   /** Click handler — when provided, attachment becomes clickable (opens lightbox) */
   onClick?: () => void;
+  /** Optional overflow count rendered as a +N badge on the final visible media tile */
+  overflowCount?: number;
 };
 
 export type MessageRendererProps = {
@@ -703,6 +705,7 @@ export type MediaLightboxProps = {
   initialIndex?: number;
   isOpen: boolean;
   onClose: () => void;
+  onIndexChange?: (index: number) => void;
 };
 
 /* ----------------------------------------------------------
@@ -1077,6 +1080,10 @@ export type MessageInputProps = {
   StickerButtonComponent?: React.ComponentType<{ active: boolean; onClick: () => void }>;
   /** I18n Label for maximum characters exceeded error */
   maxCharsLabel?: string;
+  /** Maximum total attachments allowed per message (defaults to client/SDK limit, 50) */
+  maxAttachments?: number;
+  /** I18n Label for maximum attachments exceeded error */
+  maxAttachmentsLabel?: (limit: number) => string;
 };
 
 /* ----------------------------------------------------------
