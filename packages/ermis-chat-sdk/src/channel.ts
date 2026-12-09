@@ -2312,44 +2312,49 @@ export class Channel<ErmisChatGenerics extends ExtendableGenerics = DefaultGener
 
     // Hydrate cached E2EE topic previews from local IndexedDB (no network or MLS mutation)
     // so sidebar topic rows display already-decrypted plaintext immediately after reload.
+    this._hydrateTopicPreviewsFromLocalCache();
+  }
+
+  /** Hydrate cached E2EE topic previews from local IndexedDB (no network or MLS mutation). */
+  _hydrateTopicPreviewsFromLocalCache(): void {
+    const channels = this.state?.topics;
     const manager = this.getClient().encryptionManager;
-    if (manager?.initialized) {
-      void Promise.all(
-        channels.map(async (topic: any) => {
-          const latest = topic.state?.latestMessages || [];
-          const hasEncrypted = latest.some((m: any) => Boolean(m?.mls_ciphertext));
-          if (!hasEncrypted || typeof topic._hydrateE2eeMessagesFromLocalCache !== 'function') return;
-          const hydrated = await topic._hydrateE2eeMessagesFromLocalCache(latest, topic.data, false, false);
-          let changed = false;
-          for (let i = 0; i < hydrated.length; i++) {
-            if (hydrated[i]?.content_type === 'standard' && latest[i]?.content_type !== 'standard') {
-              changed = true;
-              break;
-            }
+    if (!manager?.initialized || !Array.isArray(channels) || channels.length === 0) return;
+    void Promise.all(
+      channels.map(async (topic: any) => {
+        const latest = topic.state?.latestMessages || [];
+        const hasEncrypted = latest.some((m: any) => Boolean(m?.mls_ciphertext));
+        if (!hasEncrypted || typeof topic._hydrateE2eeMessagesFromLocalCache !== 'function') return;
+        const hydrated = await topic._hydrateE2eeMessagesFromLocalCache(latest, topic.data, false, false);
+        let changed = false;
+        for (let i = 0; i < hydrated.length; i++) {
+          if (hydrated[i]?.content_type === 'standard' && latest[i]?.content_type !== 'standard') {
+            changed = true;
+            break;
           }
-          if (changed && topic.state?.messageSets) {
-            const hydratedById = new Map(hydrated.map((m: any) => [m.id, m]));
-            topic.state.messageSets.forEach((set: any) => {
-              for (let i = 0; i < set.messages.length; i++) {
-                const dec = hydratedById.get(set.messages[i]?.id) as any;
-                if (dec && dec.content_type === 'standard') {
-                  set.messages[i] = {
-                    ...set.messages[i],
-                    ...dec,
-                    content_type: 'standard',
-                    e2ee_status: undefined,
-                  };
-                }
+        }
+        if (changed && topic.state?.messageSets) {
+          const hydratedById = new Map(hydrated.map((m: any) => [m.id, m]));
+          topic.state.messageSets.forEach((set: any) => {
+            for (let i = 0; i < set.messages.length; i++) {
+              const dec = hydratedById.get(set.messages[i]?.id) as any;
+              if (dec && dec.content_type === 'standard') {
+                set.messages[i] = {
+                  ...set.messages[i],
+                  ...dec,
+                  content_type: 'standard',
+                  e2ee_status: undefined,
+                };
               }
-            });
-            this.getClient().dispatchEvent({
-              type: 'e2ee.local_messages_loaded' as any,
-              cid: topic.cid,
-            } as any);
-          }
-        }),
-      ).catch(() => {});
-    }
+            }
+          });
+          this.getClient().dispatchEvent({
+            type: 'e2ee.local_messages_loaded' as any,
+            cid: topic.cid,
+          } as any);
+        }
+      }),
+    ).catch(() => {});
   }
 
   async muteNotification(duration: number | null) {
@@ -2530,11 +2535,14 @@ export class Channel<ErmisChatGenerics extends ExtendableGenerics = DefaultGener
   }
 
   create = async () => {
-    if (this.type === 'messaging') {
-      return await this.createDirectChannel('latest');
-    } else {
-      return await this.query({}, 'latest');
+    const res = this.type === 'messaging'
+      ? await this.createDirectChannel('latest')
+      : await this.query({}, 'latest');
+    if (this.data?.mls_enabled === true && this.cid) {
+      const scope = (this.data as any)?.e2ee_group_id || (this.data as any)?.mls_cid || this.cid;
+      (this.getClient() as any)._includeSessionReadiness?.(this.cid, scope);
     }
+    return res;
   };
 
   async createTopic(data: CreateTopicData) {

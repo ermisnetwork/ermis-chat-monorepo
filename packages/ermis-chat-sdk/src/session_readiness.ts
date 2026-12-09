@@ -138,6 +138,28 @@ export class SessionReadinessProgress {
     }
     this.changed(scope);
   }
+  include(cid: string, scope: string, initialResult?: SessionScopeResult): void {
+    if (!this.channels || this.channels.has(cid)) return;
+    this.channels.set(cid, scope);
+    const members = this.reverse.get(scope);
+    const standard = scope.startsWith(STANDARD_CHANNEL_SCOPE);
+    if (members) {
+      members.add(cid);
+      const existing = this.results.get(scope) || 'pending';
+      if (existing === 'ready') this.ready++;
+      else if (existing === 'blocked') this.blocked++;
+      else if (existing === 'failed') this.failed++;
+      if (!standard && (existing === 'blocked' || existing === 'failed')) this.encryptedBlocked++;
+    } else {
+      this.reverse.set(scope, new Set([cid]));
+      if (standard) this.standardCount++;
+      const res = initialResult || this.results.get(scope) || 'pending';
+      if (res !== 'pending') this.results.set(scope, res);
+      this.add(res, 1, 1, standard);
+    }
+    this.cycle = `session-readiness-${++serial}`;
+    this.changed(scope);
+  }
   exclude(cid: string): void { this.remove([cid]); }
   excludeScope(scope: string): void { this.remove(this.reverse.get(scope) || []); }
   private remove(ids: Iterable<string>): void {

@@ -58,3 +58,17 @@ test('inherited topics use the parent scope and gated topics keep their own', ()
   assert.equal(scope({ cid: 'topic:gated', data: { parent_cid: cid, gate: true } }), 'topic:gated');
   assert.equal(scope({ cid: 'topic:child', data: { parent_cid: cid, e2ee_group_id: 'team:own' } }), 'team:own');
 });
+
+test('BUG-WEB-TRANSIENT-RETRY-BANNER-01: active sync suppresses false red badge and retry banner when no recovery error is observed', () => {
+  const notice = scopedRecoveryPresentation(undefined, 'blocked', true);
+  assert.equal(notice?.phase, 'syncing');
+  assert.equal(hasSecureSessionIssue(undefined, 'blocked', true), false);
+  assert.deepEqual(present(notice, 50_000, true), { message: 'syncing', working: true });
+  // Once sync finishes (syncing=false), genuinely blocked channels still surface retry.
+  assert.equal(hasSecureSessionIssue(undefined, 'blocked', false), true);
+  assert.equal(scopedRecoveryPresentation(undefined, 'blocked', false)?.phase, 'retry');
+  // Explicit observed recovery errors are never suppressed even while syncing.
+  const retained = Object.freeze({ phase: 'waiting', startedAt: 1000 });
+  assert.equal(hasSecureSessionIssue(retained, 'blocked', true), true);
+  assert.equal(scopedRecoveryPresentation(retained, 'blocked', true), retained);
+});

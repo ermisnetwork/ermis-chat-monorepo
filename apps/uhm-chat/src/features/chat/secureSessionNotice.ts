@@ -3,17 +3,26 @@ import type { MlsRecoveryPresentation } from '@ermis-network/ermis-chat-sdk';
 export const SECURE_SESSION_WORKING_LIMIT_MS = 30_000;
 
 const blocked: MlsRecoveryPresentation = Object.freeze({ phase: 'retry' });
+const syncingNotice: MlsRecoveryPresentation = Object.freeze({ phase: 'syncing' });
 
 export function scopedRecoveryPresentation(
   observed: MlsRecoveryPresentation | undefined,
   readiness: string | undefined,
+  syncing = false,
 ): MlsRecoveryPresentation | undefined {
   if (readiness === 'ready') return undefined;
-  return observed ?? (readiness === 'blocked' || readiness === 'failed' ? blocked : undefined);
+  if (observed) return observed;
+  if (syncing && (readiness === 'blocked' || readiness === 'pending')) return syncingNotice;
+  return readiness === 'blocked' || readiness === 'failed' ? blocked : undefined;
 }
 
-export function hasSecureSessionIssue(notice: MlsRecoveryPresentation | undefined, readiness?: string) {
+export function hasSecureSessionIssue(
+  notice: MlsRecoveryPresentation | undefined,
+  readiness?: string,
+  syncing = false,
+) {
   if (readiness === 'ready') return false;
+  if (!notice && syncing && readiness === 'blocked') return false;
   return readiness === 'blocked' || readiness === 'failed' ||
     (!!notice && notice.phase !== 'checking' && notice.phase !== 'syncing');
 }
@@ -27,8 +36,10 @@ export function secureSessionPresentation(
   if (!online) return { message: 'offline', working: false };
   const pending = phase === 'checking' || phase === 'restoring' || phase === 'syncing' ||
     (phase === 'confirming' && actionable === false);
-  const working = pending && startedAt !== undefined &&
-    now < startedAt + SECURE_SESSION_WORKING_LIMIT_MS;
+  const working = pending && (
+    (phase === 'syncing' && startedAt === undefined) ||
+    (startedAt !== undefined && now < startedAt + SECURE_SESSION_WORKING_LIMIT_MS)
+  );
   const due = retryAt ? Date.parse(retryAt) : NaN;
   if (working) return { message: phase, working };
   if (pending) return { message: phase === 'confirming' ? 'unconfirmed' : 'pending', working };

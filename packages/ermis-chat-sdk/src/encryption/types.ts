@@ -504,6 +504,15 @@ export interface ApplicationReceiveCheckpoint {
   message: StoredMessage;
 }
 
+/** Batched application-only ratchet and plaintexts committed under one provider CAS. */
+export interface ApplicationReceiveBatchCheckpoint {
+  user_id: string;
+  device_id: string;
+  provider_bytes: Uint8Array;
+  provider_write_guard: ProviderWriteGuard;
+  messages: StoredMessage[];
+}
+
 export interface EncryptionStorageAdapter {
   /** Local storage connection/format owner. A versionchange retires captured continuations. */
   readonly storageScopeRevision?: unknown;
@@ -539,6 +548,8 @@ export interface EncryptionStorageAdapter {
   applicationReceiveCheckpointVersion?: 1;
   saveApplicationReceiveCheckpoint?(checkpoint: ApplicationReceiveCheckpoint): Promise<void>;
   verifyApplicationReceiveCheckpoint?(checkpoint: ApplicationReceiveCheckpoint): Promise<boolean>;
+  saveApplicationReceiveBatchCheckpoint?(checkpoint: ApplicationReceiveBatchCheckpoint): Promise<void>;
+  verifyApplicationReceiveBatchCheckpoint?(checkpoint: ApplicationReceiveBatchCheckpoint): Promise<boolean>;
   loadMessage(messageId: string): Promise<StoredMessage | null>;
   /** Bulk display read; unresolved outgoing outcomes must retain sending/error presentation. */
   loadMessages?(messageIds: string[]): Promise<Map<string, StoredMessage>>;

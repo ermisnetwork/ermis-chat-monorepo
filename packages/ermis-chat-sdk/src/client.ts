@@ -2457,6 +2457,12 @@ export class ErmisChat<ErmisChatGenerics extends ExtendableGenerics = DefaultGen
     value.progress.record(cid, result, invalidateReady);
   }
 
+  _includeSessionReadiness(cid: string, scope: string, initialResult?: SessionScopeResult): void {
+    const value = this._sessionReadiness; if (!value) return;
+    try { value.current(); } catch { return; }
+    value.progress.include(cid, scope, initialResult);
+  }
+
   _excludeSessionReadiness(cid: string, scope = false): void {
     const value = this._sessionReadiness; if (!value) return;
     try { value.current(); } catch { return; }
@@ -2656,7 +2662,18 @@ export class ErmisChat<ErmisChatGenerics extends ExtendableGenerics = DefaultGen
           if (!remaining.length) return;
           // The existing sync owner now prepares joins and then batches transport.
           // A late metadata tail must use that same owner, never the old point loop.
+          const joinedInFlightSync = Boolean(manager.isSyncing?.());
           await manager.sync();
+          if (manager.isSyncing?.()) {
+            await manager.waitForSync?.();
+          }
+          owner.current();
+          if (joinedInFlightSync && scopes.some(cid => owner.progress.isPending(cid))) {
+            await manager.sync();
+            if (manager.isSyncing?.()) {
+              await manager.waitForSync?.();
+            }
+          }
         })
           .then(() => {
             owner.current();

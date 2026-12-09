@@ -78,6 +78,7 @@ export function useTopicGroupUpdates(
     subs.push(channel.on('channel.topic.created', bump));
     subs.push(channel.on('channel.pinned', bump));
     subs.push(channel.on('channel.unpinned', bump));
+    subs.push(client.on('e2ee.initialized' as any, bump));
     subs.push(client.on('e2ee.message_decrypted' as any, handleE2eePreviewUpdate));
     subs.push(client.on('e2ee.local_messages_loaded' as any, handleE2eePreviewUpdate));
     subs.push(client.on('e2ee.post_join_sync' as any, handleE2eePreviewUpdate));

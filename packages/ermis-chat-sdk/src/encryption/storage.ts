@@ -15,7 +15,7 @@ import {recoveryControlError} from './recovery_control';
 import {groupInfoWorkKey, groupInfoWorkDueKey, groupInfoWorkCursorKey, validateGroupInfoWork, validateGroupInfoRequest, newGroupInfoWork} from './group_info_work';
 import {discoveryWorkKey,discoveryDueKey,validateDiscoveryWork} from './discovery_work';
 import type {RecoveryDiscoveryWork, RecoveryDiscoveryOwner, RecoveryDiscoveryChange} from './discovery_work';
-import type {MlsGroupGenerationMarker} from './types';
+import type {ApplicationReceiveBatchCheckpoint, MlsGroupGenerationMarker} from './types';
 import type {MlsReadyBase, MlsReadyCheckpoint, ValidationAckWorkBase, ValidationAdmissionWorkChange} from './common_state';
 /**
  * Encryption Storage — Persistence layer for encryption (E2EE) state
@@ -765,6 +765,91 @@ export class IndexedDBEncryptionStorage implements EncryptionStorageAdapter {
         revision.result === submitted.provider_write_guard.next_revision && sameSyncCheckpointValue(message.result, submitted.message));
       tx.onerror = () => reject(tx.error || new Error('Application receive verification aborted'));
       tx.onabort = () => reject(tx.error || new Error('Application receive verification aborted'));
+    });
+  }
+
+  async saveApplicationReceiveBatchCheckpoint(checkpoint: ApplicationReceiveBatchCheckpoint): Promise<void> {
+    const submitted = structuredClone(checkpoint);
+    const msgs = submitted.messages;
+    if (!submitted.user_id || !submitted.device_id || !submitted.provider_write_guard || !Array.isArray(msgs) || msgs.length === 0) {
+      throw Object.assign(new Error('Application batch plaintext proof required'), {code: 'application_receive_checkpoint_invalid'});
+    }
+    for (const message of msgs) {
+      if (!message.id || !message.cid || !message.mls_ciphertext_hash || message.content_type !== 'standard') {
+        throw Object.assign(new Error('Application plaintext proof required'), {code: 'application_receive_checkpoint_invalid'});
+      }
+    }
+    const db = await this.openDB();
+    await new Promise<void>((resolve, reject) => {
+      const tx = db.transaction([STORE_META, STORE_MESSAGES], 'readwrite');
+      const store = tx.objectStore(STORE_MESSAGES);
+      const getReqs = msgs.map((m) => store.get(m.id));
+      let remaining = getReqs.length;
+      let aborted = false;
+      const fail = (err: unknown) => {
+        if (aborted) return;
+        aborted = true;
+        reject(err);
+        try { tx.abort(); } catch { /* already aborted */ }
+      };
+      getReqs.forEach((req, idx) => {
+        req.onsuccess = () => {
+          if (aborted) return;
+          try {
+            const message = msgs[idx];
+            const existing = req.result as StoredMessage | undefined;
+            if (existing && (existing.display_type === 'deleted' || existing.type === 'deleted' || existing.cid !== message.cid ||
+                (typeof existing.last_event_seq === 'number' && (typeof message.last_event_seq !== 'number' ||
+                 message.last_event_seq < existing.last_event_seq)))) {
+              throw Object.assign(new Error('Application projection changed; retain ciphertext for reconciliation'), {code: 'application_receive_conflict'});
+            }
+            if (--remaining === 0) {
+              this._writeProviderCheckpoint(tx, submitted.user_id, submitted.device_id, submitted.provider_bytes,
+                submitted.provider_write_guard, () => {
+                  for (const m of msgs) store.put(m);
+                }, fail);
+            }
+          } catch (error) { fail(error); }
+        };
+        req.onerror = () => fail(req.error);
+      });
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => { if (!aborted) reject(tx.error || new Error('Application receive batch checkpoint aborted')); };
+      tx.onabort = () => { if (!aborted) reject(tx.error || new Error('Application receive batch checkpoint aborted')); };
+    });
+    for (const message of msgs) this._indexMessage(message);
+  }
+
+  async verifyApplicationReceiveBatchCheckpoint(checkpoint: ApplicationReceiveBatchCheckpoint): Promise<boolean> {
+    const submitted = structuredClone(checkpoint);
+    const msgs = submitted.messages;
+    if (!submitted.provider_write_guard || !Array.isArray(msgs) || msgs.length === 0) {
+      throw Object.assign(new Error('Application receive CAS proof required'), {code: 'application_receive_checkpoint_invalid'});
+    }
+    const db = await this.openDB();
+    return new Promise<boolean>((resolve, reject) => {
+      const tx = db.transaction([STORE_META, STORE_MESSAGES], 'readonly');
+      const meta = tx.objectStore(STORE_META);
+      const store = tx.objectStore(STORE_MESSAGES);
+      const bytes = meta.get(`provider:${submitted.user_id}:${submitted.device_id}`);
+      const revision = meta.get(`provider_revision:${submitted.user_id}:${submitted.device_id}`);
+      const msgReqs = msgs.map((m) => store.get(m.id));
+      tx.oncomplete = () => {
+        if (!sameSyncCheckpointValue(bytes.result, submitted.provider_bytes) ||
+            revision.result !== submitted.provider_write_guard.next_revision) {
+          resolve(false);
+          return;
+        }
+        for (let i = 0; i < msgs.length; i++) {
+          if (!sameSyncCheckpointValue(msgReqs[i].result, msgs[i])) {
+            resolve(false);
+            return;
+          }
+        }
+        resolve(true);
+      };
+      tx.onerror = () => reject(tx.error || new Error('Application receive batch verification aborted'));
+      tx.onabort = () => reject(tx.error || new Error('Application receive batch verification aborted'));
     });
   }
 

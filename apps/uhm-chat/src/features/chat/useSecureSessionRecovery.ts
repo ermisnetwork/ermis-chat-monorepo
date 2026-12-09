@@ -25,7 +25,17 @@ export function useSecureSessionRecovery(client: ErmisChat, channelCid: string, 
     if (!manager?.initialized || manager.userId !== user || !scopeCid) return indicator ? false : undefined;
     const readiness = client.getChannelSessionReadiness(channelCid);
     const observed = manager.getMlsRecoveryPresentation(scopeCid);
-    return indicator ? hasSecureSessionIssue(observed, readiness) : scopedRecoveryPresentation(observed, readiness);
+    const e2eeState = (manager as any).getE2eeState?.(scopeCid);
+    const sessionProgress = (client as any).getSessionSyncProgress?.();
+    const syncing = Boolean(
+      manager.isSyncing?.() ||
+      (manager as any).isScopeSyncing?.(scopeCid) ||
+      sessionProgress?.status === 'running' ||
+      (e2eeState?.state === 'repairing' && e2eeState?.reason === 'local_checkpoint_pending'),
+    );
+    return indicator
+      ? hasSecureSessionIssue(observed, readiness, syncing)
+      : scopedRecoveryPresentation(observed, readiness, syncing);
   }, [client, user, channelCid, scopeCid, indicator]);
   return useSyncExternalStore(subscribe, read);
 }

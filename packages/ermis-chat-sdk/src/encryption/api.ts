@@ -855,9 +855,10 @@ export class E2eeClient<ErmisChatGenerics extends ExtendableGenerics = DefaultGe
       // A successful status line is insufficient: an incomplete response body
       // must not hold the manager's global receive gate indefinitely. The host
       // carries this read budget through token renewal and any auth retry.
+      const scopeCount = Object.keys(body.cursors).length;
       const raw = await (this.client as any).doAxiosRequest('post', this.baseURL + '/sync', {...body, project_id: this.client.projectId}, {
         headers: this.deviceHeaders,
-        timeout: 5000,
+        timeout: Math.min(30000, Math.max(5000, scopeCount * 500)),
       });
       return normalizeScopeSyncResponseBytes(raw);
     });
