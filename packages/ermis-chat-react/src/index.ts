@@ -255,6 +255,7 @@ export {
   useChannelSettings,
 } from './components/ChannelInfo';
 export { shouldRefreshChannelInfoAttachmentsForEvent } from './components/ChannelInfo/useChannelInfoTabs';
+export { isAudioAttachmentItem } from './components/ChannelInfo/utils';
 
 export { Modal } from './components/Modal';
 export { Panel } from './components/Panel';

@@ -231,6 +231,7 @@ const E2eeAttachment: React.FC<{ attachment: E2eeAttachmentManifest; grantReady?
     const preview = useE2eeAttachmentRenderer(activeChannel, attachment, 'preview');
     const [mediaError, setMediaError] = useState(false);
     const [lightboxOpen, setLightboxOpen] = useState(false);
+    const [audioAutoPlayRequested, setAudioAutoPlayRequested] = useState(false);
     const previewRef = useRef<HTMLDivElement | null>(null);
     const asset = attachment.assets.find((item) => item.kind === 'original') || attachment.assets[0];
     const previewAsset = attachment.assets.find((item) => item.kind === 'preview');
@@ -314,9 +315,12 @@ const E2eeAttachment: React.FC<{ attachment: E2eeAttachmentManifest; grantReady?
       (event?: React.MouseEvent) => {
         event?.preventDefault();
         event?.stopPropagation();
+        if (isAudioAsset) {
+          setAudioAutoPlayRequested(true);
+        }
         ensureOriginal();
       },
-      [ensureOriginal],
+      [ensureOriginal, isAudioAsset],
     );
 
     const handleDownload = useCallback(
@@ -360,7 +364,12 @@ const E2eeAttachment: React.FC<{ attachment: E2eeAttachmentManifest; grantReady?
       return (
         <div className="ermis-e2ee-voice-attachment">
           {original.url ? (
-            <CustomAudioPlayer src={original.url} durationLabel={durationLabel} fileName={title} />
+            <CustomAudioPlayer
+              src={original.url}
+              durationLabel={durationLabel}
+              fileName={title}
+              autoPlayOnMount={audioAutoPlayRequested}
+            />
           ) : (
             <button
               type="button"
@@ -925,15 +934,22 @@ const DownloadIcon = () => (
   </svg>
 );
 
-const CustomAudioPlayer: React.FC<{ src: string; durationLabel: string; fileName?: string }> = ({
+const CustomAudioPlayer: React.FC<{
+  src: string;
+  durationLabel: string;
+  fileName?: string;
+  autoPlayOnMount?: boolean;
+}> = ({
   src,
   durationLabel,
   fileName,
+  autoPlayOnMount = false,
 }) => {
   const [isPlaying, setIsPlaying] = useState(false);
   const [progress, setProgress] = useState(0);
   const [dynamicDuration, setDynamicDuration] = useState(durationLabel);
   const audioRef = React.useRef<HTMLAudioElement>(null);
+  const didAutoPlayRef = React.useRef(false);
   const { downloadFile } = useDownloadHandler();
 
   const handleDownload = useCallback(
@@ -951,6 +967,8 @@ const CustomAudioPlayer: React.FC<{ src: string; durationLabel: string; fileName
     const updateProgress = () => {
       setProgress((audio.currentTime / audio.duration) * 100 || 0);
     };
+    const onPlay = () => setIsPlaying(true);
+    const onPause = () => setIsPlaying(false);
     const onEnded = () => {
       setIsPlaying(false);
       setProgress(0);
@@ -963,14 +981,22 @@ const CustomAudioPlayer: React.FC<{ src: string; durationLabel: string; fileName
       }
     };
     audio.addEventListener('timeupdate', updateProgress);
+    audio.addEventListener('play', onPlay);
+    audio.addEventListener('pause', onPause);
     audio.addEventListener('ended', onEnded);
     audio.addEventListener('loadedmetadata', onLoadedMetadata);
+    if (autoPlayOnMount && !didAutoPlayRef.current) {
+      didAutoPlayRef.current = true;
+      audio.play().catch((e) => console.error(e));
+    }
     return () => {
       audio.removeEventListener('timeupdate', updateProgress);
+      audio.removeEventListener('play', onPlay);
+      audio.removeEventListener('pause', onPause);
       audio.removeEventListener('ended', onEnded);
       audio.removeEventListener('loadedmetadata', onLoadedMetadata);
     };
-  }, [durationLabel]);
+  }, [autoPlayOnMount, durationLabel]);
 
   const togglePlay = () => {
     if (audioRef.current) {
@@ -979,7 +1005,6 @@ const CustomAudioPlayer: React.FC<{ src: string; durationLabel: string; fileName
       } else {
         audioRef.current.play().catch((e) => console.error(e));
       }
-      setIsPlaying(!isPlaying);
     }
   };
 

@@ -1,6 +1,24 @@
 import React from 'react';
 import type { MediaTab } from '../../types';
 
+export const AUDIO_FILE_EXTENSIONS = new Set(['wav', 'mp3', 'm4a', 'aac', 'ogg', 'oga', 'opus', 'flac', 'webm']);
+
+export function isAudioAttachmentItem(item: {
+  attachment_type?: string;
+  content_type?: string;
+  file_name?: string;
+}): boolean {
+  if (item.attachment_type === 'voiceRecording' || item.attachment_type === 'audio') {
+    return true;
+  }
+  const contentType = (item.content_type || '').toLowerCase();
+  if (contentType.startsWith('audio/')) {
+    return true;
+  }
+  const ext = (item.file_name || '').split('.').pop()?.toLowerCase() || '';
+  return ext.length > 0 && AUDIO_FILE_EXTENSIONS.has(ext);
+}
+
 export function getFileIcon(contentType: string, fileName: string): React.ReactNode {
   const ext = fileName.split('.').pop()?.toLowerCase() || '';
 
@@ -26,10 +44,7 @@ export function getFileIcon(contentType: string, fileName: string): React.ReactN
     );
   }
 
-  if (
-    contentType.toLowerCase().startsWith('audio/') ||
-    ['wav', 'mp3', 'm4a', 'aac', 'ogg', 'oga', 'opus', 'flac'].includes(ext)
-  ) {
+  if (isAudioAttachmentItem({ content_type: contentType, file_name: fileName })) {
     return (
       <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
         <path d="M12 1a3 3 0 0 0-3 3v8a3 3 0 0 0 6 0V4a3 3 0 0 0-3-3z" />

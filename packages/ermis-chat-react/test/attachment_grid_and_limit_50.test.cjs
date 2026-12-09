@@ -204,3 +204,28 @@ test('Channel Info Media tab ignores in-flight uploading/encrypting/failed event
     true,
   );
 });
+
+test('isAudioAttachmentItem detects voice recordings, audio MIME types, and audio extensions', () => {
+  const { isAudioAttachmentItem } = require('../dist/index.cjs');
+  assert.equal(typeof isAudioAttachmentItem, 'function');
+  assert.equal(
+    isAudioAttachmentItem({ attachment_type: 'voiceRecording', content_type: 'application/octet-stream', file_name: 'clip' }),
+    true,
+  );
+  assert.equal(
+    isAudioAttachmentItem({ attachment_type: 'file', content_type: 'audio/wav', file_name: 'CH1-R3B-1073-AUDIO-W2.wav' }),
+    true,
+  );
+  assert.equal(
+    isAudioAttachmentItem({ attachment_type: 'file', content_type: '', file_name: 'file.aac' }),
+    true,
+  );
+  assert.equal(
+    isAudioAttachmentItem({ attachment_type: 'file', content_type: 'application/pdf', file_name: 'qa_doc_01.pdf' }),
+    false,
+  );
+  assert.equal(
+    isAudioAttachmentItem({ attachment_type: 'file', content_type: 'text/plain', file_name: 'notes.txt' }),
+    false,
+  );
+});

@@ -646,6 +646,48 @@
   gap: 1px;
 }
 
+.ermis-channel-info__file-icon--audio {
+  border: none;
+  border-radius: 50%;
+  cursor: pointer;
+  color: var(--ermis-accent, #6366f1);
+  transition: background-color 0.15s ease, color 0.15s ease;
+}
+
+.ermis-channel-info__file-icon--audio:hover:not(:disabled) {
+  background: var(--ermis-accent, #6366f1);
+  color: #ffffff;
+}
+
+.ermis-channel-info__file-icon--playing {
+  background: var(--ermis-accent, #6366f1);
+  color: #ffffff;
+}
+
+.ermis-channel-info__audio-progress {
+  margin-top: 4px;
+  width: 100%;
+  height: 3px;
+  border-radius: 999px;
+  background: var(--ermis-border-base);
+  overflow: hidden;
+}
+
+.ermis-channel-info__audio-progress-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: var(--ermis-accent, #6366f1);
+  transition: width 0.1s linear;
+}
+
+.ermis-channel-info__audio-error {
+  color: var(--ermis-danger, #ef4444);
+}
+
+.ermis-channel-info__audio-hidden {
+  display: none;
+}
+
 .ermis-channel-info__file-ext {
   font-size: 8px;
   font-weight: 700;
