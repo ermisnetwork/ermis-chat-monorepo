@@ -1,0 +1,803 @@
+import assert from 'node:assert/strict';
+import { randomUUID, webcrypto } from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import test from 'node:test';
+import { fileURLToPath } from 'node:url';
+import 'fake-indexeddb/auto';
+
+globalThis.crypto ??= webcrypto;
+
+import {
+  EncryptionManager,
+  IndexedDBEncryptionStorage,
+  RealtimeMsgSeqGapGate,
+  REALTIME_SMALL_GAP_MAX,
+  REALTIME_REORDER_HOLD_MS,
+  normalizeMlsOperationError,
+} from '../dist/encryption/index.mjs';
+import { ErmisChat } from '../dist/index.mjs';
+import initWasm, * as wasm from '../src/encryption/wasm/openmls_wasm.js';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const wasmBytes = fs.readFileSync(path.join(__dirname, '../src/encryption/wasm/openmls_wasm_bg.wasm'));
+await initWasm({ module_or_path: wasmBytes });
+wasm.init();
+
+const enc = new TextEncoder();
+const dec = new TextDecoder();
+let fixtureSeq = 0;
+
+async function createRealFixture() {
+  const user = `def5-bob-${++fixtureSeq}`;
+  const device = 'dev-bob-1';
+  const cid = `team:def5-${fixtureSeq}-${randomUUID().slice(0, 8)}`;
+
+  const storage = new IndexedDBEncryptionStorage(user);
+  const manager = new EncryptionManager();
+  Object.assign(manager, {
+    storage,
+    userId: user,
+    deviceId: device,
+    _injectedWasm: wasm,
+    _epochArchiveEnabled: false,
+  });
+  await manager._initWasm();
+  await manager._initIdentity();
+  manager.initialized = true;
+  manager.client = {
+    activeChannels: {},
+    user: { id: user },
+    state: { users: {} },
+    dispatchEvent: () => {},
+  };
+  manager._buildFullMessageWithQuoted = async (stored) => stored;
+  const repairIssues = [];
+  manager._clearRepairIssue = async () => {};
+  manager._recordRepairIssue = async (_cid, _msg, reason) => {
+    repairIssues.push(reason);
+  };
+
+  const aliceProvider = new wasm.Provider();
+  const alice = new wasm.Identity(aliceProvider, 'alice');
+  const aliceGroup = wasm.Group.create_with_cid(aliceProvider, alice, cid);
+  const bobKp = manager.identity.key_package_typed(manager.provider);
+  const add = aliceGroup.add_members(aliceProvider, alice, [bobKp]);
+  aliceGroup.merge_pending_commit(aliceProvider);
+  aliceGroup.save_state(aliceProvider);
+
+  const bobGroup = wasm.Group.join_with_welcome(
+    manager.provider,
+    add.welcome,
+    aliceGroup.export_ratchet_tree(),
+  );
+  bobGroup.save_state(manager.provider);
+  manager.groups.set(cid, bobGroup);
+  const marker = {
+    cid,
+    group_generation: 0,
+    group_id: null,
+    current_epoch: Number(bobGroup.epoch()),
+    status: 'active',
+    updated_at: 1,
+  };
+  manager._groupGenerations.set(cid, marker);
+  await manager._persistProviderStrict();
+
+  function encryptSeq(seq, text) {
+    const id = `msg-${seq.toString().padStart(4, '0')}`;
+    const ts = new Date(Date.UTC(2026, 11, 11, 0, 0, 0, seq * 10)).toISOString();
+    const env = {
+      id,
+      cid,
+      e2ee_group_id: cid,
+      msg_seq: seq,
+      mls_epoch: Number(aliceGroup.epoch()),
+      group_generation: 0,
+      user: { id: 'alice' },
+      created_at: ts,
+      updated_at: ts,
+    };
+    const aad = manager._expectedAadForMessage(cid, cid, env);
+    env.mls_ciphertext = aliceGroup.create_message(
+      aliceProvider,
+      alice,
+      enc.encode(JSON.stringify({ text })),
+      aad,
+    );
+    aliceGroup.save_state(aliceProvider);
+    return env;
+  }
+
+  async function restart() {
+    const next = new EncryptionManager();
+    const nextStorage = new IndexedDBEncryptionStorage(user);
+    Object.assign(next, {
+      storage: nextStorage,
+      userId: user,
+      deviceId: device,
+      _injectedWasm: wasm,
+      _epochArchiveEnabled: false,
+    });
+    await next._initWasm();
+    await next._initIdentity();
+    next.initialized = true;
+    next.client = {
+      activeChannels: {},
+      user: { id: user },
+      state: { users: {} },
+      dispatchEvent: () => {},
+    };
+    next._buildFullMessageWithQuoted = async (stored) => stored;
+    next._clearRepairIssue = async () => {};
+    next._recordRepairIssue = async () => {};
+    next.groups.set(cid, wasm.Group.load(next.provider, cid));
+    next._groupGenerations.set(cid, marker);
+    return next;
+  }
+
+  async function close() {
+    manager.destroy();
+    await storage.close();
+    aliceGroup.free();
+    alice.free();
+    aliceProvider.free();
+  }
+
+  return { cid, user, device, storage, manager, aliceProvider, alice, aliceGroup, repairIssues, encryptSeq, restart, close };
+}
+
+test('DEF5-L3-WASM: out_of_order_tolerance=128, max_past_epochs=16, and structured decrypt error codes', () => {
+  const cid = 'team:def5-wasm-l3';
+  const aliceProvider = new wasm.Provider();
+  const bobProvider = new wasm.Provider();
+  const alice = new wasm.Identity(aliceProvider, 'alice');
+  const bob = new wasm.Identity(bobProvider, 'bob');
+  const aliceGroup = wasm.Group.create_with_cid(aliceProvider, alice, cid);
+  const add = aliceGroup.add_members(aliceProvider, alice, [bob.key_package_typed(bobProvider)]);
+  aliceGroup.merge_pending_commit(aliceProvider);
+  const bobGroup = wasm.Group.join_with_welcome(bobProvider, add.welcome, aliceGroup.export_ratchet_tree());
+  try {
+    const cts = [];
+    for (let i = 0; i < 140; i += 1) {
+      cts.push(aliceGroup.create_message(aliceProvider, alice, enc.encode(JSON.stringify({ text: `m-${i}` }))));
+    }
+
+    // Distance 120 (<= 128) MUST succeed
+    const p120 = bobGroup.process_application_message(bobProvider, cts[120], undefined);
+    assert.equal(JSON.parse(dec.decode(p120.content)).text, 'm-120');
+    const p0 = bobGroup.process_application_message(bobProvider, cts[0], undefined);
+    assert.equal(JSON.parse(dec.decode(p0.content)).text, 'm-0');
+
+    // Replay of consumed #0 MUST report MessageAlreadyConsumed
+    assert.throws(
+      () => bobGroup.process_application_message(bobProvider, cts[0], undefined),
+      (err) => /\[MessageAlreadyConsumed\]/.test(String(err)),
+    );
+
+    // Distance 138 (> 128) MUST report TooDistantInThePast
+    bobGroup.process_application_message(bobProvider, cts[139], undefined);
+    assert.throws(
+      () => bobGroup.process_application_message(bobProvider, cts[1], undefined),
+      (err) => /\[TooDistantInThePast\]/.test(String(err)),
+    );
+
+    // Own-message MUST report CannotDecryptOwnMessage
+    assert.throws(
+      () => aliceGroup.process_application_message(aliceProvider, cts[2], undefined),
+      (err) => /\[CannotDecryptOwnMessage\]/.test(String(err)),
+    );
+
+    // Tampered AEAD ciphertext (within tolerance window, gen 138) MUST report AeadDecryptionError
+    const tampered = new Uint8Array(cts[138]);
+    tampered[tampered.length - 1] ^= 0x01;
+    assert.throws(
+      () => bobGroup.process_application_message(bobProvider, tampered, undefined),
+      (err) => /\[AeadDecryptionError\]/.test(String(err)),
+    );
+
+    // max_past_epochs = 16: advance 12 epochs (<= 16), message from epoch 1 still decrypts
+    const ep1Late = aliceGroup.create_message(aliceProvider, alice, enc.encode(JSON.stringify({ text: 'ep1-late' })));
+    for (let r = 0; r < 12; r += 1) {
+      const upd = aliceGroup.self_update(aliceProvider, alice);
+      aliceGroup.merge_pending_commit(aliceProvider);
+      bobGroup.process_message(bobProvider, upd.commit);
+    }
+    const lateDecoded = bobGroup.process_application_message(bobProvider, ep1Late, undefined);
+    assert.equal(JSON.parse(dec.decode(lateDecoded.content)).text, 'ep1-late');
+
+    // Advance 17 more epochs (> 16): message from epoch 13 MUST report NoPastEpochData
+    const ep13Old = aliceGroup.create_message(aliceProvider, alice, enc.encode(JSON.stringify({ text: 'ep13-old' })));
+    for (let r = 0; r < 17; r += 1) {
+      const upd = aliceGroup.self_update(aliceProvider, alice);
+      aliceGroup.merge_pending_commit(aliceProvider);
+      bobGroup.process_message(bobProvider, upd.commit);
+    }
+    assert.throws(
+      () => bobGroup.process_application_message(bobProvider, ep13Old, undefined),
+      (err) => /\[NoPastEpochData\]/.test(String(err)),
+    );
+
+    // Future epoch MUST report WrongEpoch
+    const nextUpd = aliceGroup.self_update(aliceProvider, alice);
+    aliceGroup.merge_pending_commit(aliceProvider);
+    const futureMsg = aliceGroup.create_message(aliceProvider, alice, enc.encode(JSON.stringify({ text: 'future' })));
+    assert.throws(
+      () => bobGroup.process_application_message(bobProvider, futureMsg, undefined),
+      (err) => /\[WrongEpoch\]/.test(String(err)),
+    );
+    void nextUpd;
+  } finally {
+    aliceGroup.free();
+    bobGroup.free();
+    alice.free();
+    bob.free();
+    aliceProvider.free();
+    bobProvider.free();
+  }
+});
+
+test('DEF5-L5-CHAOS-1: Out-of-Order WS Storm (100 shuffled msgs, skips > 15 & > 50) -> 100/100 via Gap Gate + scope_sync, 0 TooDistantInThePast', async () => {
+  const f = await createRealFixture();
+  try {
+    const dbRows = [];
+    for (let seq = 1; seq <= 100; seq += 1) {
+      dbRows.push(f.encryptSeq(seq, `storm-${seq}`));
+    }
+
+    let syncCalls = 0;
+    f.manager.e2eeClient = { scopeSync: async () => ({}) };
+    f.manager._syncChannelFromCursor = async (scopeCid) => {
+      syncCalls += 1;
+      await f.manager.decryptApplicationMessages(scopeCid, dbRows.slice(1), scopeCid);
+      f.manager._getRealtimeGapGate().unlockScope(scopeCid);
+      return { cid: scopeCid, status: 'ready' };
+    };
+
+    // 1. Anchor lastContiguousSeq = 1
+    const first = await f.manager.processE2eeMessage(f.cid, dbRows[0]);
+    assert.equal(first?.text, 'storm-1');
+    assert.equal(f.manager._getRealtimeGapGate().getLastContiguousSeq(f.cid), 1);
+
+    // 2. Blast #2..#100 completely shuffled (jumps > 15 & > 50)
+    const shuffled = [
+      dbRows[99], // #100 right after #1 (gap 99 > 5)
+      dbRows[60],
+      dbRows[25],
+      ...dbRows.slice(1, 25).reverse(),
+      ...dbRows.slice(26, 60).reverse(),
+      ...dbRows.slice(61, 99).reverse(),
+    ];
+    for (const env of shuffled) {
+      await f.manager.processE2eeMessage(f.cid, env);
+    }
+    const inflight = f.manager._gapSyncInFlight.get(f.cid);
+    if (inflight) await inflight;
+
+    assert.equal(syncCalls, 1, '100-msg WS storm must coalesce into 1 scope_sync');
+    for (let seq = 1; seq <= 100; seq += 1) {
+      const stored = await f.storage.loadMessage(`msg-${seq.toString().padStart(4, '0')}`);
+      assert.equal(stored?.text, `storm-${seq}`, `missing or corrupt storm-${seq}`);
+    }
+    assert.equal(
+      f.repairIssues.filter((r) => r === 'forward_secrecy_consumed').length,
+      0,
+      'zero TooDistantInThePast quarantines',
+    );
+    assert.equal(f.manager._getRealtimeGapGate().getLastContiguousSeq(f.cid), 100);
+  } finally {
+    await f.close();
+  }
+});
+
+test('DEF5-L5-CHAOS-2: (a) Micro-reorder 50ms -> 0 HTTP /sync; (b) Dropped 25 msgs + #50 -> blocks ratchet & recovers 1..50 via scope_sync', async () => {
+  const f = await createRealFixture();
+  try {
+    const dbRows = [];
+    for (let seq = 1; seq <= 50; seq += 1) {
+      dbRows.push(f.encryptSeq(seq, `gap-${seq}`));
+    }
+
+    let syncCalls = 0;
+    f.manager.e2eeClient = { scopeSync: async () => ({}) };
+    f.manager._syncChannelFromCursor = async (scopeCid) => {
+      syncCalls += 1;
+      await f.manager.decryptApplicationMessages(scopeCid, dbRows.slice(24), scopeCid);
+      f.manager._getRealtimeGapGate().unlockScope(scopeCid);
+      return { cid: scopeCid, status: 'ready' };
+    };
+
+    // Part (a): Micro-reorder (#1 arrives, then #3 arrives 50ms BEFORE #2 -> 0 /sync!)
+    const m1 = await f.manager.processE2eeMessage(f.cid, dbRows[0]);
+    assert.equal(m1?.text, 'gap-1');
+    const m3Held = await f.manager.processE2eeMessage(f.cid, dbRows[2]);
+    assert.equal(m3Held, null, 'seq=3 must be held in 250ms reorder buffer');
+    assert.equal(syncCalls, 0);
+    assert.equal(f.manager._getRealtimeGapGate().getHoldCount(f.cid), 1);
+
+    await new Promise((r) => setTimeout(r, 50));
+    const m2 = await f.manager.processE2eeMessage(f.cid, dbRows[1]);
+    assert.equal(m2?.text, 'gap-2');
+    // Wait for queued sequential drain of held #3
+    await new Promise((r) => setTimeout(r, 80));
+
+    assert.equal(syncCalls, 0, 'micro-reorder within 250ms must spend 0 HTTP /sync calls');
+    assert.equal((await f.storage.loadMessage('msg-0003'))?.text, 'gap-3');
+    assert.equal(f.manager._getRealtimeGapGate().microReorderHits, 1);
+    assert.equal(f.manager._getRealtimeGapGate().getLastContiguousSeq(f.cid), 3);
+
+    // Part (b): Deliver #4..#24 normally, drop #25..#49 on WS, inject #50
+    for (let seq = 4; seq <= 24; seq += 1) {
+      const m = await f.manager.processE2eeMessage(f.cid, dbRows[seq - 1]);
+      assert.equal(m?.text, `gap-${seq}`);
+    }
+    assert.equal(syncCalls, 0);
+
+    const m50 = await f.manager.processE2eeMessage(f.cid, dbRows[49]);
+    assert.equal(m50, null, '#50 must not decrypt ahead of dropped #25..#49');
+    const inflight = f.manager._gapSyncInFlight.get(f.cid);
+    if (inflight) await inflight;
+
+    assert.equal(syncCalls, 1, 'large dropped gap must trigger 1 scope_sync');
+    for (let seq = 1; seq <= 50; seq += 1) {
+      assert.equal(
+        (await f.storage.loadMessage(`msg-${seq.toString().padStart(4, '0')}`))?.text,
+        `gap-${seq}`,
+        `expected gap-${seq} recovered in exact order`,
+      );
+    }
+    assert.equal(f.manager._getRealtimeGapGate().getLastContiguousSeq(f.cid), 50);
+  } finally {
+    await f.close();
+  }
+});
+
+test('DEF5-L5-CHAOS-3: Crash/SIGKILL between decrypt & DB persist + Same-epoch TooDistantInThePast LKG self-rescue -> 0 lost msgs', async () => {
+  const f = await createRealFixture();
+  let restarted = null;
+  try {
+    const env1 = f.encryptSeq(1, 'crash-safe-1');
+    const env2 = f.encryptSeq(2, 'lkg-rescued-2');
+
+    // Part (a): Inject crash right before IndexedDB checkpoint commit after process_application_message
+    const realSave = f.storage.saveApplicationReceiveCheckpoint.bind(f.storage);
+    let failOnce = true;
+    f.storage.saveApplicationReceiveCheckpoint = async (cp) => {
+      if (failOnce) {
+        failOnce = false;
+        throw new Error('simulated_sigkill_before_idb_commit');
+      }
+      return realSave(cp);
+    };
+
+    const crashed = await f.manager.processE2eeMessage(f.cid, env1);
+    assert.equal(crashed, null, 'crash before DB commit must not return plaintext');
+    assert.equal(await f.storage.loadMessage('msg-0001'), null);
+
+    // Cold restart from IndexedDB: durable provider never advanced ratchet -> replay succeeds with 0 loss!
+    restarted = await f.restart();
+    const replayed = await restarted.processE2eeMessage(f.cid, env1);
+    assert.equal(replayed?.text, 'crash-safe-1');
+    assert.equal((await restarted.storage.loadMessage('msg-0001'))?.text, 'crash-safe-1');
+
+    // Part (b): Save verified LKG backup at current epoch BEFORE forcing same-epoch ratchet overrun (> 128)
+    restarted._scheduleLkgBackup('commit_merged');
+    await restarted.flushPendingLkgBackup();
+    const lkg = await restarted.storage.loadLkgProviderBackup(restarted.userId, restarted.deviceId);
+    assert.ok(lkg, 'LKG backup must be persisted before fault');
+
+    const liveGroup = restarted.groups.get(f.cid);
+    for (let k = 0; k < 135; k += 1) {
+      const skip = f.aliceGroup.create_message(
+        f.aliceProvider,
+        f.alice,
+        enc.encode(JSON.stringify({ text: `skip-${k}` })),
+      );
+      liveGroup.process_application_message(restarted.provider, skip, undefined);
+    }
+    liveGroup.save_state(restarted.provider);
+    await restarted._persistProviderStrict();
+
+    let lkgRescueSyncTriggered = false;
+    const rescueIssues = [];
+    restarted._recordRepairIssue = async (_c, _m, reason) => rescueIssues.push(reason);
+    restarted.e2eeClient = { scopeSync: async () => ({}) };
+    restarted._syncChannelFromCursor = async (scopeCid) => {
+      lkgRescueSyncTriggered = true;
+      await restarted.decryptApplicationMessages(scopeCid, [env2], scopeCid);
+      restarted._getRealtimeGapGate().unlockScope(scopeCid);
+      return { cid: scopeCid, status: 'ready' };
+    };
+
+    // Deliver env2 -> live group hits [TooDistantInThePast] in same epoch -> LKG rollback + scope_sync rescues it!
+    await restarted.processE2eeMessage(f.cid, env2);
+    const inflight = restarted._gapSyncInFlight.get(f.cid);
+    if (inflight) await inflight;
+
+    assert.equal(lkgRescueSyncTriggered, true, 'same-epoch TooDistantInThePast must trigger LKG self-rescue');
+    assert.equal((await restarted.storage.loadMessage('msg-0002'))?.text, 'lkg-rescued-2');
+    assert.equal(
+      rescueIssues.filter((r) => r === 'forward_secrecy_consumed').length,
+      0,
+      'rescued message must NOT be quarantined',
+    );
+  } finally {
+    if (restarted) {
+      const s = restarted.storage;
+      restarted.destroy();
+      await s?.close?.();
+    }
+    await f.close();
+  }
+});
+
+test('DEF5-L1-UNIT: RealtimeMsgSeqGapGate defaults match spec (smallGapMax=5, reorderHoldMs=250) and timer escalates on timeout', async () => {
+  assert.equal(REALTIME_SMALL_GAP_MAX, 5);
+  assert.equal(REALTIME_REORDER_HOLD_MS, 250);
+  const escalations = [];
+  const gate = new RealtimeMsgSeqGapGate({
+    reorderHoldMs: 40,
+    onGapEscalated: (scope, cid, reason) => escalations.push({ scope, cid, reason }),
+  });
+  try {
+    gate.recordContiguousSeq('team:c1', 'team:c1', 10);
+    const d1 = gate.evaluateIncoming('team:c1', 'team:c1', 12, { id: 'm12' });
+    assert.equal(d1.action, 'hold_reorder');
+    assert.equal(escalations.length, 0);
+    await new Promise((r) => setTimeout(r, 70));
+    assert.equal(escalations.length, 1);
+    assert.equal(escalations[0].reason, 'reorder_timeout');
+    assert.equal(gate.isScopeGapLocked('team:c1'), true);
+    assert.equal(gate.evaluateIncoming('team:c1', 'team:c1', 13, { id: 'm13' }).action, 'defer_locked');
+    gate.unlockScope('team:c1');
+    assert.equal(gate.isScopeGapLocked('team:c1'), false);
+  } finally {
+    gate.destroy();
+  }
+});
+
+test('DEF5-L3-ERRORS: normalizeMlsOperationError maps WrongEpoch to mls_protocol_epoch_gap and all structured decrypt codes', () => {
+  const mk = (name) => ({ code_name: () => name, free: () => {} });
+  assert.equal(normalizeMlsOperationError(mk('WrongEpoch')).code, 'mls_protocol_epoch_gap');
+  assert.equal(normalizeMlsOperationError(mk('EpochConflict')).code, 'mls_protocol_epoch_gap');
+  assert.equal(normalizeMlsOperationError(mk('TooDistantInThePast')).code, 'mls_too_distant_in_the_past');
+  assert.equal(normalizeMlsOperationError(mk('TooDistantInTheFuture')).code, 'mls_too_distant_in_the_future');
+  assert.equal(normalizeMlsOperationError(mk('NoPastEpochData')).code, 'mls_no_past_epoch_data');
+  assert.equal(normalizeMlsOperationError(mk('CannotDecryptOwnMessage')).code, 'mls_cannot_decrypt_own_message');
+  assert.equal(normalizeMlsOperationError(mk('AeadDecryptionError')).code, 'mls_aead_decryption_error');
+  assert.equal(normalizeMlsOperationError(mk('MessageAlreadyConsumed')).code, 'mls_message_already_consumed');
+});
+
+test('BUG-WEB-STALE-WELCOME-DEADLOCK-01: _recoverEpochStaleGroup catches welcome_disposition_required on replay and self-heals via retained rejoin', async () => {
+  const f = await createRealFixture();
+  try {
+    let rejoinCalled = false;
+    let fakeEpoch = 2;
+    f.manager.getEpoch = () => fakeEpoch;
+    f.manager.ensureChannelReady = async () => {
+      const err = new Error('[Encryption] welcome_disposition_required');
+      err.code = 'welcome_disposition_required';
+      throw err;
+    };
+    f.manager._syncChannelFromCursor = async () => {
+      const err = new Error('[Encryption] welcome_disposition_required');
+      err.code = 'welcome_disposition_required';
+      throw err;
+    };
+    f.manager._rejoinEpochStaleGroup = async () => {
+      rejoinCalled = true;
+      fakeEpoch = 5;
+      return fakeEpoch;
+    };
+    const staleErr = { response: { status: 400, data: { code: 'epoch_stale', current_epoch: 4 } } };
+    const recovered = await f.manager._recoverEpochStaleGroup('team', f.cid.slice(5), f.cid, staleErr);
+    assert.equal(rejoinCalled, true, 'Must fall through to retained rejoin when replay throws welcome_disposition_required');
+    assert.equal(recovered, 5);
+  } finally {
+    await f.close();
+  }
+});
+
+test('BUG-WEB-PAST-EPOCH-AEAD-01: _isPastEpochTerminalDecryptError quarantines past-epoch AeadDecryptionError while keeping same-epoch non-terminal', async () => {
+  const f = await createRealFixture();
+  try {
+    assert.equal(f.manager._isPastEpochTerminalDecryptError(39, { mls_epoch: 37 }, 'AeadDecryptionError'), true);
+    assert.equal(f.manager._isPastEpochTerminalDecryptError(39, { mls_epoch: 39 }, 'AeadDecryptionError'), false);
+    assert.equal(f.manager._isPastEpochTerminalDecryptError(39, { mls_epoch: 40 }, 'AeadDecryptionError'), false);
+  } finally {
+    await f.close();
+  }
+});
+
+test('BUG-WEB-GAP-GATE-LOCK-STUCK-01: _triggerGapScopeSync drains multi-page has_more, unlocks scope, and includes observed topic CIDs', async () => {
+  const f = await createRealFixture();
+  try {
+    const topicCid = `topic:sub-${randomUUID().slice(0, 8)}`;
+    f.manager._getRealtimeGapGate().recordContiguousSeq(topicCid, f.cid, 10);
+    assert.ok(f.manager._pendingRouteCidsForScope(f.cid).includes(topicCid));
+
+    let calls = 0;
+    let flushed = false;
+    f.manager.e2eeClient = { scopeSync: async () => ({}) };
+    f.manager._syncChannelFromCursor = async (scopeCid) => {
+      calls += 1;
+      if (calls === 1) {
+        return {
+          cid: scopeCid,
+          status: 'syncing',
+          has_more: true,
+          needs_retry: false,
+          processed_event_cursor: { created_at: '2026-12-11T00:00:01.000Z', event_id: 'ev-1' },
+        };
+      }
+      return {
+        cid: scopeCid,
+        status: 'ready',
+        has_more: false,
+        needs_retry: false,
+        processed_event_cursor: { created_at: '2026-12-11T00:00:02.000Z', event_id: 'ev-2' },
+      };
+    };
+    f.manager._flushPendingSnapshotsForScope = async () => {
+      flushed = true;
+      return { decrypted: [], pending: [] };
+    };
+
+    f.manager._getRealtimeGapGate().lockScope(f.cid);
+    await f.manager._triggerGapScopeSync(f.cid, 'reorder_timeout');
+    assert.equal(calls, 2, 'Must drain has_more pages until ready');
+    assert.equal(f.manager._getRealtimeGapGate().isScopeGapLocked(f.cid), false, 'Must unlock scope after converging ready');
+    assert.equal(flushed, true, 'Must flush pending snapshots after unlocking');
+  } finally {
+    await f.close();
+  }
+});
+
+test('BUG-WEB-TIMELINE-ORDER-INVERSION-01: ChannelState.addMessageSorted orders concurrent messages by canonical msg_seq over skewed timestamps', () => {
+  const client = new ErmisChat('local-key', 'local-project', 'http://example.test', { browser: false, logger: () => {} });
+  client.userID = 'u1';
+  client.user = { id: 'u1' };
+  const ch = client.channel('team', 'order-test');
+  ch.state.addMessageSorted({
+    id: 'm-own',
+    text: 'W1-001',
+    status: 'sending',
+    created_at: '2026-12-11T02:25:00.100Z',
+  });
+  ch.state.addMessageSorted({
+    id: 'm-peer',
+    text: 'W2-001',
+    status: 'received',
+    msg_seq: 1473,
+    created_at: '2026-12-11T02:25:00.200Z',
+  });
+  // Server confirmation updates m-own with canonical msg_seq 1474 (created_at still earlier than m-peer!).
+  ch.state.addMessageSorted({
+    id: 'm-own',
+    text: 'W1-001',
+    status: 'received',
+    msg_seq: 1474,
+    created_at: '2026-12-11T02:25:00.100Z',
+  }, false, false);
+  const seqs = ch.state.latestMessages.map((m) => m.msg_seq);
+  assert.deepEqual(seqs, [1473, 1474], 'Canonical msg_seq 1473 MUST precede 1474');
+});
+
+test('BUG-WEB-OUTBOUND-SEQ-GAP-SKIP-01: observeKnownSeq preserves missing gap, resolves micro-races without /sync, and escalates genuine offline gaps', async () => {
+  const escalations = [];
+  const gate = new RealtimeMsgSeqGapGate({
+    reorderHoldMs: 40,
+    onGapEscalated: (scope, cid, reason) => escalations.push({ scope, cid, reason }),
+  });
+  try {
+    // 1. Concurrent micro-race: last=100, own POST returns 102 before peer 101 arrives -> 0 /sync!
+    gate.recordContiguousSeq('topic:t1', 'team:g1', 100);
+    assert.deepEqual(gate.observeKnownSeq('topic:t1', 'team:g1', 102), []);
+    assert.equal(gate.getLastContiguousSeq('topic:t1'), 100, 'Must NOT jump lastContiguous past missing 101');
+    const held103 = gate.evaluateIncoming('topic:t1', 'team:g1', 103, { id: 'm103' });
+    assert.equal(held103.action, 'hold_reorder');
+    // Peer 101 arrives within 40ms -> advances seamlessly across known 102 and drains 103!
+    const ready = gate.recordContiguousSeq('topic:t1', 'team:g1', 101);
+    assert.deepEqual(ready.map((m) => m.id), ['m103']);
+    assert.equal(gate.getLastContiguousSeq('topic:t1'), 102);
+    assert.equal(escalations.length, 0);
+
+    // 2. Genuine offline gap (4 missed msgs 1444..1447, own POST returns 1448):
+    //    Must NOT jump anchor to 1448 and MUST escalate to scope_sync after reorderHoldMs!
+    gate.recordContiguousSeq('topic:t2', 'team:g2', 1443);
+    gate.observeKnownSeq('topic:t2', 'team:g2', 1448);
+    assert.equal(gate.getLastContiguousSeq('topic:t2'), 1443);
+    // Repeated cached WS echo of 1448 must still NOT jump anchor
+    gate.observeKnownSeq('topic:t2', 'team:g2', 1448);
+    assert.equal(gate.getLastContiguousSeq('topic:t2'), 1443);
+    await new Promise((r) => setTimeout(r, 70));
+    assert.equal(escalations.length, 1);
+    assert.equal(escalations[0].scope, 'team:g2');
+    assert.equal(escalations[0].reason, 'reorder_timeout');
+    assert.equal(gate.isScopeGapLocked('team:g2'), true);
+
+    // 3. Large outbound gap (> 5): escalates immediately with large_gap!
+    gate.recordContiguousSeq('topic:t3', 'team:g3', 500);
+    gate.observeKnownSeq('topic:t3', 'team:g3', 510);
+    assert.equal(gate.getLastContiguousSeq('topic:t3'), 500);
+    assert.equal(gate.isScopeGapLocked('team:g3'), true);
+    assert.equal(escalations.length, 2);
+    assert.equal(escalations[1].reason, 'large_gap');
+  } finally {
+    gate.destroy();
+  }
+});
+
+test('BUG-WEB-GAP-SYNC-RELOCK-RACE-01: re-locking scope while _flushPendingSnapshotsForScope is awaiting automatically triggers follow-up sync and never strands scope locked', async () => {
+  const f = await createRealFixture();
+  try {
+    let syncCalls = 0;
+    let relockedOnce = false;
+    f.manager.e2eeClient = { scopeSync: async () => ({}) };
+    f.manager._syncChannelFromCursor = async (scopeCid) => {
+      syncCalls += 1;
+      return {
+        cid: scopeCid,
+        status: 'ready',
+        has_more: false,
+        needs_retry: false,
+      };
+    };
+    f.manager._flushPendingSnapshotsForScope = async (scopeCid) => {
+      if (!relockedOnce) {
+        relockedOnce = true;
+        // Simulate a concurrent reorder_timeout re-locking the scope while work1 is awaiting flush!
+        f.manager._getRealtimeGapGate().lockScope(scopeCid);
+        void f.manager._triggerGapScopeSync(scopeCid, 'reorder_timeout');
+      }
+      return { decrypted: [], pending: [] };
+    };
+
+    f.manager._getRealtimeGapGate().lockScope(f.cid);
+    await f.manager._triggerGapScopeSync(f.cid, 'reorder_timeout');
+    // Wait for follow-up sync spawned in finally()
+    const followUp = f.manager._gapSyncInFlight.get(f.cid);
+    if (followUp) await followUp;
+
+    assert.equal(syncCalls, 2, 'Follow-up scope_sync MUST run after re-lock during flush');
+    assert.equal(
+      f.manager._getRealtimeGapGate().isScopeGapLocked(f.cid),
+      false,
+      'Scope must NEVER remain stranded in _gapLockedScopes',
+    );
+  } finally {
+    await f.close();
+  }
+});
+
+test('BUG-WEB-UNCERTAIN-NO-AUTOHEAL-01: setting _providerPersistenceUncertain automatically arms LKG auto-heal without manual sync()', async () => {
+  const f = await createRealFixture();
+  try {
+    f.manager._scheduleLkgBackup('commit_merged');
+    await f.manager.flushPendingLkgBackup();
+    assert.equal(f.manager._autoHealState, null);
+    let rollbackCalls = 0;
+    const origRollback = f.manager.recoverFromLkgProviderBackup.bind(f.manager);
+    f.manager.recoverFromLkgProviderBackup = async (reason) => {
+      rollbackCalls += 1;
+      return origRollback(reason);
+    };
+    f.manager.sync = async () => {};
+    // Speed up test backoff cleanly
+    const origBackoff = EncryptionManager._AUTO_HEAL_BACKOFF_MS;
+    EncryptionManager._AUTO_HEAL_BACKOFF_MS = [30, 60, 120];
+    try {
+      // Simulate live event flipping _providerPersistenceUncertain = true (NO sync() called!)
+      f.manager._providerPersistenceUncertain = true;
+      assert.ok(f.manager._autoHealState?.timer, 'Auto-heal timer MUST be armed immediately when uncertain flips true');
+      await new Promise((r) => setTimeout(r, 150));
+      assert.ok(rollbackCalls >= 1, 'recoverFromLkgProviderBackup MUST run automatically');
+      assert.equal(f.manager._providerPersistenceUncertain, false, 'provider_persistence_uncertain MUST self-heal to false');
+    } finally {
+      EncryptionManager._AUTO_HEAL_BACKOFF_MS = origBackoff;
+    }
+  } finally {
+    await f.close();
+  }
+});
+
+test('SH-MANUAL-RETRY-WEB-01: manual Try again recovers LKG uncertainty, escalates stuck groups, restores retry button on failure, and respects manual_intervention_required', async () => {
+  const f = await createRealFixture();
+  try {
+    // (a) provider_persistence_uncertain -> manual Try again rolls back to LKG backup and restores ready
+    f.manager._scheduleLkgBackup('commit_merged');
+    await f.manager.flushPendingLkgBackup();
+    const origBackoff = EncryptionManager._AUTO_HEAL_BACKOFF_MS;
+    EncryptionManager._AUTO_HEAL_BACKOFF_MS = [60_000];
+    try {
+      f.manager._providerPersistenceUncertain = true;
+      let ensureCalls = 0;
+      const origReconcileRefresh = f.manager.reconcileGroupInfoRefresh.bind(f.manager);
+      f.manager.reconcileGroupInfoRefresh = async () => {};
+      f.manager.recoverMlsGeneration = async () => ({
+        cid: f.cid,
+        generation: 0,
+        epoch: f.manager.getEpoch(f.cid),
+        status: 'recovered',
+        reason: 'ok',
+        retryable: false,
+      });
+      f.manager.ensureChannelReady = async () => {
+        ensureCalls += 1;
+        f.manager._publishCommonState(f.manager._commonSnapshot(f.cid, 'ready', 'local_checkpoint_verified'));
+        return { status: 'ready', epoch: f.manager.getEpoch(f.cid) };
+      };
+      await f.manager.retryMlsChannelRecovery(f.cid);
+      assert.equal(f.manager._providerPersistenceUncertain, false, 'Manual retry MUST recover from LKG backup');
+      assert.equal(ensureCalls, 1);
+      assert.equal(f.manager.getMlsRecoveryPresentation(f.cid), undefined, 'Ready scope MUST clear recovery banner');
+
+      // (b) Stuck local group (welcome_disposition_required) -> manual Try again escalates to _rejoinEpochStaleGroup -> ready
+      let rejoinCalls = 0;
+      f.manager._publishCommonState(f.manager._commonSnapshot(f.cid, 'repairing', 'welcome_disposition_required'));
+      f.manager.ensureChannelReady = async () => ({
+        status: 'needs_retry',
+        epoch: f.manager.getEpoch(f.cid),
+        sync_state: { status: 'needs_retry', needs_retry: true, error: 'welcome_disposition_required' },
+      });
+      f.manager._rejoinEpochStaleGroup = async () => {
+        rejoinCalls += 1;
+        return f.manager.getEpoch(f.cid) + 1;
+      };
+      f.manager.refreshE2eeState = async () => {
+        const snap = f.manager._commonSnapshot(f.cid, 'ready', 'local_checkpoint_verified');
+        f.manager._publishCommonState(snap);
+        return snap;
+      };
+      await f.manager.retryMlsChannelRecovery(f.cid);
+      assert.equal(rejoinCalls, 1, 'Manual retry MUST escalate stuck local group via retained rejoin');
+      assert.equal(f.manager.getMlsRecoveryPresentation(f.cid), undefined);
+
+      // (c) Transient failure returning needs_retry without throwing -> MUST NOT hang in checking; MUST restore retry button
+      f.manager._publishCommonState(f.manager._commonSnapshot(f.cid, 'repairing', 'network_offline'));
+      f.manager._setMlsRecoveryPresentation(f.cid, { phase: 'retry' });
+      f.manager.ensureChannelReady = async () => ({
+        status: 'needs_retry',
+        epoch: f.manager.getEpoch(f.cid),
+        sync_state: { status: 'needs_retry', needs_retry: true, error: 'network_offline' },
+      });
+      rejoinCalls = 0;
+      await f.manager.retryMlsChannelRecovery(f.cid);
+      assert.equal(rejoinCalls, 0, 'Transient network failure MUST NOT trigger external rejoin on healthy group');
+      assert.equal(
+        f.manager.getMlsRecoveryPresentation(f.cid)?.phase,
+        'retry',
+        'Non-ready outcome MUST restore phase=retry so Try again button reappears immediately',
+      );
+
+      // (d) manual_intervention_required MUST NEVER be bypassed by manual retry
+      f.manager._recoveryControls.set(f.cid, {
+        group_generation: 0,
+        recovery_action: 'manual_intervention_required',
+        recovery_revision: 'rev-1',
+      });
+      f.manager._publishCommonState(f.manager._commonSnapshot(f.cid, 'repairing', 'welcome_disposition_required'));
+      f.manager.recoverMlsGeneration = async () => {
+        const res = {
+          cid: f.cid,
+          generation: 0,
+          epoch: f.manager.getEpoch(f.cid),
+          status: 'manual_intervention_required',
+          reason: 'repair_timeout_elapsed',
+          retryable: false,
+        };
+        f.manager._presentGenerationRecovery(f.cid, res);
+        return res;
+      };
+      rejoinCalls = 0;
+      await f.manager.retryMlsChannelRecovery(f.cid);
+      assert.equal(rejoinCalls, 0, 'manual_intervention_required MUST NEVER escalate');
+      assert.equal(f.manager.getMlsRecoveryPresentation(f.cid)?.phase, 'support');
+      f.manager.reconcileGroupInfoRefresh = origReconcileRefresh;
+    } finally {
+      EncryptionManager._AUTO_HEAL_BACKOFF_MS = origBackoff;
+    }
+  } finally {
+    await f.close();
+  }
+});

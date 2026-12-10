@@ -31,7 +31,9 @@ export function useSecureSessionRecovery(client: ErmisChat, channelCid: string, 
       manager.isSyncing?.() ||
       (manager as any).isScopeSyncing?.(scopeCid) ||
       sessionProgress?.status === 'running' ||
-      (e2eeState?.state === 'repairing' && e2eeState?.reason === 'local_checkpoint_pending'),
+      (e2eeState?.state === 'repairing' &&
+        e2eeState?.reason === 'local_checkpoint_pending' &&
+        Boolean((manager as any).isCheckpointInFlight?.())),
     );
     return indicator
       ? hasSecureSessionIssue(observed, readiness, syncing)

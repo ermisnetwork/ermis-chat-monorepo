@@ -4419,9 +4419,29 @@ export class Channel<ErmisChatGenerics extends ExtendableGenerics = DefaultGener
             this.cid
           ) {
             const inviteReadSetRetryDelaysMs = [0, 50, 150, 300, 600, 1200];
+            let readdReconcileAttempted = false;
             const runInviteAcceptedReady = (attempt: number): Promise<void> =>
               encryptionMgrAccept
                 .ensureChannelReady(this.type, this.id, this.cid, { source: 'invite_accepted' })
+                .catch(async (err: unknown) => {
+                  const code = (err as { code?: string } | null)?.code;
+                  if (
+                    code === 'mls_readd_reconciliation_required' &&
+                    !readdReconcileAttempted &&
+                    typeof encryptionMgrAccept.reconcileReaddOnInviteAccepted === 'function' &&
+                    this.getClient().encryptionManager === encryptionMgrAccept &&
+                    encryptionMgrAccept.initialized &&
+                    this.getClient().activeChannels?.[this.cid] === this
+                  ) {
+                    readdReconcileAttempted = true;
+                    return await encryptionMgrAccept.reconcileReaddOnInviteAccepted(
+                      this.type,
+                      this.id,
+                      this.cid,
+                    );
+                  }
+                  throw err;
+                })
                 .then(async () => {
                   if (!encryptionMgrAccept.isRecoveryVaultUnlocked()) return;
                   await encryptionMgrAccept.repairRecoveryChannel(this.type, this.id, { mode: 'recheck_channel' });

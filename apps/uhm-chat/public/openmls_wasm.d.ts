@@ -151,6 +151,13 @@ export enum MlsErrorCode {
   EpochConflict = 18,
   TransportUnknown = 19,
   AcceptanceMetadataInvalid = 20,
+  MessageAlreadyConsumed = 21,
+  TooDistantInThePast = 22,
+  TooDistantInTheFuture = 23,
+  WrongEpoch = 24,
+  NoPastEpochData = 25,
+  CannotDecryptOwnMessage = 26,
+  AeadDecryptionError = 27,
 }
 /**
  * Messages generated when adding a member (legacy format)
@@ -1060,6 +1067,11 @@ export interface InitOutput {
   readonly init: () => void;
   readonly recoverykeypair_ciphersuite: (a: number) => number;
   readonly greet: () => void;
+  readonly __wbg_mlserror_free: (a: number, b: number) => void;
+  readonly mlserror_code: (a: number) => number;
+  readonly mlserror_code_name: (a: number) => [number, number];
+  readonly mlserror_message: (a: number) => [number, number];
+  readonly mlserror_new: (a: number, b: number, c: number) => number;
   readonly __wbg_addmessages_free: (a: number, b: number) => void;
   readonly __wbg_archivedmessage_free: (a: number, b: number) => void;
   readonly __wbg_archivedsenderdata_free: (a: number, b: number) => void;
@@ -1173,11 +1185,6 @@ export interface InitOutput {
   readonly archivedsenderdata_epoch: (a: number) => bigint;
   readonly processedmessage_epoch: (a: number) => bigint;
   readonly processedmessage_sender_index: (a: number) => number;
-  readonly __wbg_mlserror_free: (a: number, b: number) => void;
-  readonly mlserror_code: (a: number) => number;
-  readonly mlserror_code_name: (a: number) => [number, number];
-  readonly mlserror_message: (a: number) => [number, number];
-  readonly mlserror_new: (a: number, b: number, c: number) => number;
   readonly __wbindgen_exn_store: (a: number) => void;
   readonly __externref_table_alloc: () => number;
   readonly __wbindgen_export_2: WebAssembly.Table;

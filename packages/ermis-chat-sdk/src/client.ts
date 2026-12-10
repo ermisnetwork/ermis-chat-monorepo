@@ -1787,6 +1787,19 @@ export class ErmisChat<ErmisChatGenerics extends ExtendableGenerics = DefaultGen
                 void mgr
                   .ensureChannelReady(c.type, c.id, c.cid, { source: 'invite_accepted' })
                   .catch((err: unknown) => {
+                    const code = (err as { code?: string } | null)?.code;
+                    if (
+                      code === 'mls_readd_reconciliation_required' &&
+                      typeof mgr.reconcileReaddOnInviteAccepted === 'function' &&
+                      this.encryptionManager === mgr &&
+                      mgr.initialized &&
+                      this.activeChannels[c.cid] === c
+                    ) {
+                      return mgr.reconcileReaddOnInviteAccepted(c.type, c.id, c.cid);
+                    }
+                    throw err;
+                  })
+                  .catch((err: unknown) => {
                     this.logger('error', '[Encryption Event] Failed to join channel after remote invite_accepted', {
                       err,
                       cid: c.cid,
@@ -3098,7 +3111,7 @@ export class ErmisChat<ErmisChatGenerics extends ExtendableGenerics = DefaultGen
 
   private async _removeChannelLocally(
     cid: string,
-    removedEvent?: { channel_id?: string; channel_type?: string; removal_type?: string; removed_at?: string },
+    removedEvent?: { event_id?: string; channel_id?: string; channel_type?: string; removal_type?: string; removed_at?: string; group_generation?: number },
     assertCurrent = this._captureHostSyncScope().assertCurrent,
   ): Promise<void> {
     assertCurrent();
@@ -3106,7 +3119,18 @@ export class ErmisChat<ErmisChatGenerics extends ExtendableGenerics = DefaultGen
     // the same authenticated re-add check as MLS replay before clearing any
     // messages, cursor, or hydrated channel from a newer membership.
     if (removedEvent?.removal_type !== 'channel_deleted' && this.userID &&
-        this.encryptionManager?.isObsoleteMlsRemoval(cid, this.userID, removedEvent?.removed_at)) return;
+        this.encryptionManager?.isObsoleteMlsRemoval(cid, this.userID, removedEvent?.removed_at)) {
+      // Preserve the newer membership in activeChannels, but retire any proven-older
+      // pre-removal MLS group BEFORE Standard sync advances the shared removed_sync_cursor.
+      if (removedEvent?.removed_at && this.encryptionManager?.initialized) {
+        await this.encryptionManager.retireStaleLocalGroupFromTombstone?.({
+          ...removedEvent,
+          cid,
+        }).catch(() => undefined);
+        assertCurrent();
+      }
+      return;
+    }
     const channel = this.activeChannels[cid];
     const [fallbackType, fallbackId] = cid.split(':');
     const channelType = removedEvent?.channel_type || channel?.type || fallbackType;

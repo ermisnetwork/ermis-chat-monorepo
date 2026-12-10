@@ -37,6 +37,19 @@ import {externalWelcomeKey, validateExternalJoinWelcomeBase, validateExternalJoi
 
 import { E2eeClient } from './api';
 import { sha256Hex } from './sha256';
+import {
+  normalizeBackendOrigin,
+  sha256HexAsync,
+} from './lkg_provider_backup';
+import type {
+  LkgBackupTrigger,
+  LkgProviderBackupRecord,
+  LkgProviderOwnerFence,
+} from './lkg_provider_backup';
+import {
+  RealtimeMsgSeqGapGate,
+  extractCanonicalMsgSeq,
+} from './realtime_gap_gate';
 import { validateMlsAcceptanceContext, validateMlsAcceptanceContextDigest, mlsProtocolProcessingOptions } from './acceptance_context';
 import type { MlsProtocolProcessingOptions } from './acceptance_context';
 import { normalizeMlsOperationError, isMlsJoinAdmissionFailure } from './mls_errors';
@@ -581,8 +594,23 @@ export class EncryptionManager<ErmisChatGenerics extends ExtendableGenerics = De
   private _providerMutationAdmissionWake: { promise: Promise<void>; release: () => void } | null = null;
   private _realtimeReceiveQueues = new Map<string, Promise<void>>();
   private _providerCheckpointInFlight = false;
-  private _providerPersistenceUncertain = false;
+  private _providerPersistenceUncertainFlag = false;
+  private get _providerPersistenceUncertain(): boolean {
+    return this._providerPersistenceUncertainFlag;
+  }
+  private set _providerPersistenceUncertain(value: boolean) {
+    const becameUncertain = value && !this._providerPersistenceUncertainFlag;
+    this._providerPersistenceUncertainFlag = value;
+    if (becameUncertain) {
+      this._scheduleProviderPersistenceAutoHeal('persistence_uncertain_marked');
+    }
+  }
   private _providerScopeRevision = 0;
+  private _lkgBackupCooldownMs = 2_500;
+  private _lastLkgBackupSavedAt = 0;
+  private _lkgBackupInFlight: Promise<boolean> | null = null;
+  private _lkgBackupPendingTrigger: LkgBackupTrigger | null = null;
+  private _lkgBackupTrailingTimer: ReturnType<typeof setTimeout> | null = null;
   private _subscribedReadyRequests = new Map<string, {
     assertCurrent: () => void;
     afterOwnedSwap: (previous: any, next: any) => void;
@@ -1036,6 +1064,173 @@ export class EncryptionManager<ErmisChatGenerics extends ExtendableGenerics = De
   private _scopeSyncFlights = new Map<string, {assertCurrent(): void; group: any; marker: any; work: Promise<E2eeSyncState>}>();
   private _activeScopeSyncCounts = new Map<string, number>();
   private _scopeSyncRetry: {assertCurrent(): void; attempts: number; observations: number; timer?: ReturnType<typeof setTimeout>} | null = null;
+  private _realtimeGapGate: RealtimeMsgSeqGapGate<Record<string, unknown>> | null = null;
+  private _gapSyncInFlight = new Map<string, Promise<void>>();
+  private _gapSyncRetryTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  private _gapSyncPendingReasons = new Map<string, string>();
+  private _lkgSelfRescueAttemptedEpoch = new Map<string, number>();
+
+  /** Lazy accessor for Layer 1 Contiguous `msg_seq` Gap Gate + 250ms Reorder Hold. */
+  public _getRealtimeGapGate(): RealtimeMsgSeqGapGate<Record<string, unknown>> {
+    if (!this._realtimeGapGate) {
+      this._realtimeGapGate = new RealtimeMsgSeqGapGate<Record<string, unknown>>({
+        onGapEscalated: (scopeCid, routeCid, reason) => {
+          sdkLog('info', '[MLS] realtime_gap_escalated', { scope: scopeCid, cid: routeCid, reason });
+          void this._triggerGapScopeSync(scopeCid, reason);
+        },
+      });
+    }
+    return this._realtimeGapGate;
+  }
+
+  private _isSameEpochTooDistantInThePast(
+    errMsg: string,
+    groupEpoch: number | undefined,
+    msgEpoch: number | undefined,
+  ): boolean {
+    if (groupEpoch === undefined || msgEpoch === undefined || groupEpoch !== msgEpoch) return false;
+    return errMsg.includes('TooDistantInThePast') || errMsg.includes('Generation is too old');
+  }
+
+  private async _trySameEpochLkgSelfRescue(
+    groupCid: string,
+    routeCid: string,
+    message: Record<string, unknown>,
+    groupEpoch: number | undefined,
+    errMsg: string,
+  ): Promise<boolean> {
+    const incomingEpoch = typeof message.mls_epoch === 'number' ? message.mls_epoch : undefined;
+    if (!this._isSameEpochTooDistantInThePast(errMsg, groupEpoch, incomingEpoch)) return false;
+    if (groupEpoch === undefined || this._lkgSelfRescueAttemptedEpoch.get(groupCid) === groupEpoch) {
+      return false;
+    }
+    if (this._pendingMlsMutations.has(groupCid)) {
+      return false;
+    }
+    this._lkgSelfRescueAttemptedEpoch.set(groupCid, groupEpoch);
+    await this._rememberPendingE2eeSnapshot(routeCid, message as any).catch(() => undefined);
+    const rescued = await this.recoverFromLkgProviderBackup('same_epoch_too_distant_in_the_past').catch(
+      () => false,
+    );
+    if (!rescued) return false;
+    this._getRealtimeGapGate().lockScope(groupCid);
+    void this._triggerGapScopeSync(groupCid, 'lkg_self_rescue');
+    return true;
+  }
+
+  private _triggerGapScopeSync(groupCid: string, reason: string, attempt = 0): Promise<void> {
+    const existing = this._gapSyncInFlight.get(groupCid);
+    if (existing) {
+      // Preserve re-escalation while an earlier sync/flush is still finishing so a
+      // scope can NEVER remain stranded in `_gapLockedScopes` with no active owner.
+      this._gapSyncPendingReasons.set(groupCid, reason);
+      return existing;
+    }
+    if (!this.e2eeClient || !this.initialized) {
+      this._gapSyncPendingReasons.delete(groupCid);
+      this._realtimeGapGate?.unlockScope(groupCid);
+      return Promise.resolve();
+    }
+    this._gapSyncPendingReasons.delete(groupCid);
+    const existingTimer = this._gapSyncRetryTimers.get(groupCid);
+    if (existingTimer) {
+      clearTimeout(existingTimer);
+      this._gapSyncRetryTimers.delete(groupCid);
+    }
+    let work: Promise<void> | null = null;
+    work = (async () => {
+      let convergedReady = false;
+      try {
+        const saved = await this.storage.loadScopeSyncCursor?.(groupCid);
+        let since: EventCursor = saved || {
+          created_at: '1970-01-01T00:00:00.000000000Z',
+          event_id: '',
+        };
+        let state: E2eeSyncState | null = null;
+        for (let page = 0; page < 10; page++) {
+          state = await this._syncChannelFromCursor(groupCid, since);
+          if (state.status === 'ready') {
+            convergedReady = true;
+            break;
+          }
+          if (state.has_more && !state.needs_retry && state.processed_event_cursor &&
+              compareEventCursor(state.processed_event_cursor, since) > 0) {
+            since = state.processed_event_cursor;
+            continue;
+          }
+          break;
+        }
+        if (convergedReady) {
+          this._getRealtimeGapGate().unlockScope(groupCid);
+          await this._flushPendingSnapshotsForScope(groupCid, `gap_sync_${reason}`).catch(() => undefined);
+        }
+      } catch (err) {
+        sdkLog('warn', '[MLS] realtime_gap_sync_failed', {
+          scope: groupCid,
+          reason,
+          attempt,
+          error: (err as Error)?.message || String(err),
+        });
+      } finally {
+        if (work && this._gapSyncInFlight.get(groupCid) === work) {
+          this._gapSyncInFlight.delete(groupCid);
+        }
+        const pendingReason = this._gapSyncPendingReasons.get(groupCid);
+        this._gapSyncPendingReasons.delete(groupCid);
+        // Invariant: NEVER leave a scope stranded in `_gapLockedScopes` without an active
+        // flight or retry timer — even if a re-lock happened while `convergedReady` flushed.
+        if (this.initialized && this._realtimeGapGate?.isScopeGapLocked(groupCid)) {
+          if (pendingReason) {
+            void this._triggerGapScopeSync(groupCid, pendingReason, 0);
+          } else if (convergedReady) {
+            void this._triggerGapScopeSync(groupCid, 'relock_detected', 0);
+          } else if (attempt < 3) {
+            const delayMs = 500 * (attempt + 1);
+            const timer = setTimeout(() => {
+              this._gapSyncRetryTimers.delete(groupCid);
+              if (this.initialized && this._realtimeGapGate?.isScopeGapLocked(groupCid)) {
+                void this._triggerGapScopeSync(groupCid, reason, attempt + 1);
+              }
+            }, delayMs);
+            this._gapSyncRetryTimers.set(groupCid, timer);
+          } else {
+            sdkLog('warn', '[MLS] realtime_gap_sync_unlock_after_retries', { scope: groupCid, reason });
+            this._realtimeGapGate.unlockScope(groupCid);
+            void this._flushPendingSnapshotsForScope(groupCid, `gap_sync_fallback_${reason}`).catch(() => undefined);
+          }
+        }
+      }
+    })();
+    this._gapSyncInFlight.set(groupCid, work);
+    return work;
+  }
+
+  private _scheduleReorderHoldDrain(
+    routeCid: string,
+    groupCid: string,
+    buffered: Record<string, unknown>[],
+  ): void {
+    if (buffered.length === 0) return;
+    const assertScope = this._captureSyncScopeGuard();
+    void this._enqueueRealtimeReceive(groupCid, assertScope, async () => {
+      for (const item of buffered) {
+        assertScope();
+        const decrypted = await this._processE2eeMessageInternal(routeCid, item as any, {
+          bypassGapGate: true,
+        });
+        if (decrypted) {
+          const stored = await this.storage.loadMessage(String(item.id)).catch(() => null);
+          if (stored) this._publishDecryptedMessages([stored]);
+        }
+      }
+    }).catch((err) => {
+      sdkLog('warn', '[MLS] realtime_reorder_drain_failed', {
+        scope: groupCid,
+        cid: routeCid,
+        error: (err as Error)?.message || String(err),
+      });
+    });
+  }
 
   private _rememberScopeSyncBlocked(cid: string, cursor: EventCursor, error: unknown): void {
     const failure = error as {code?: string; reason?: string; diagnostic?: unknown};
@@ -1087,6 +1282,7 @@ export class EncryptionManager<ErmisChatGenerics extends ExtendableGenerics = De
     arm();
   }
   private static readonly _AUTO_HEAL_BACKOFF_MS = [3_000, 10_000, 30_000] as const;
+  private static readonly _AUTO_HEAL_FOREGROUND_BACKOFF_MS = [1_500, 5_000, 15_000] as const;
   private _autoHealState: {
     assertCurrent: () => void;
     attempts: number;
@@ -1099,9 +1295,29 @@ export class EncryptionManager<ErmisChatGenerics extends ExtendableGenerics = De
     this._autoHealState = null;
   }
 
+  private _isForegroundPriorityScope(cid: string): boolean {
+    if (!cid) return false;
+    return cid === this._activeHistoryScope || this._foregroundReadiness?.has(cid) === true;
+  }
+
+  private _scheduleProviderPersistenceAutoHeal(reason: string): void {
+    if (!this.initialized || typeof this.storage.rollbackToLkgProviderBackup !== 'function') {
+      return;
+    }
+    sdkLog('warn', '[MLS] provider_persistence_uncertain_auto_heal_scheduled', { reason });
+    const targets = Array.from(new Set([...this.groups.keys(), ...this._groupGenerations.keys()]));
+    this._scheduleAutoHeal(targets.length > 0 ? targets : ['__provider_lkg__']);
+  }
+
   private _isAutoHealableScope(cid: string): boolean {
-    if (!cid || this._providerPersistenceUncertain) return false;
-    if (this._groupGenerations.get(cid)?.status === 'historical') return false;
+    if (!cid) return false;
+    if (cid === '__provider_lkg__') {
+      return this._providerPersistenceUncertain && typeof this.storage.rollbackToLkgProviderBackup === 'function';
+    }
+    if (this._providerPersistenceUncertain && typeof this.storage.rollbackToLkgProviderBackup !== 'function') {
+      return false;
+    }
+    if (!this._providerPersistenceUncertain && this._groupGenerations.get(cid)?.status === 'historical') return false;
     const recoveryAction = this._recoveryControls.get(cid)?.recovery_action;
     if (recoveryAction === 'manual_intervention_required') {
       return false;
@@ -1110,7 +1326,6 @@ export class EncryptionManager<ErmisChatGenerics extends ExtendableGenerics = De
     if (syncState?.error && [
       'manual_intervention_required',
       'client_upgrade_required',
-      'provider_persistence_uncertain',
       'mls_group_removed',
       'rate_limited',
       'scope_sync_throttled',
@@ -1118,10 +1333,16 @@ export class EncryptionManager<ErmisChatGenerics extends ExtendableGenerics = De
     ].includes(syncState.error)) {
       return false;
     }
+    if (
+      syncState?.error === 'provider_persistence_uncertain' &&
+      typeof this.storage.rollbackToLkgProviderBackup !== 'function'
+    ) {
+      return false;
+    }
     return true;
   }
 
-  /** Bounded in-session self-healing for stuck scopes (3s -> 10s -> 30s, max 3 probes/session). */
+  /** Bounded in-session self-healing for stuck scopes (foreground 1.5s -> 5s -> 15s; background 3s -> 10s -> 30s, max 3 probes/session). */
   private _scheduleAutoHeal(cids: string[]): void {
     if (!this.initialized || !cids.length) return;
     const healable = cids.filter((cid) => this._isAutoHealableScope(cid));
@@ -1133,32 +1354,92 @@ export class EncryptionManager<ErmisChatGenerics extends ExtendableGenerics = De
       this._autoHealState = state;
     }
     for (const cid of healable) state.pendingCids.add(cid);
-    if (state.timer || state.attempts >= EncryptionManager._AUTO_HEAL_BACKOFF_MS.length) return;
+    const hasForegroundTarget = Array.from(state.pendingCids).some((cid) => this._isForegroundPriorityScope(cid));
+    const scheduleTable = hasForegroundTarget
+      ? EncryptionManager._AUTO_HEAL_FOREGROUND_BACKOFF_MS
+      : EncryptionManager._AUTO_HEAL_BACKOFF_MS;
+    if (state.timer || state.attempts >= scheduleTable.length) {
+      if (!state.timer && state.attempts >= scheduleTable.length) {
+        this._surfaceRetryPresentationIfStuck(Array.from(state.pendingCids));
+      }
+      return;
+    }
     const owned = state;
-    const delayMs = EncryptionManager._AUTO_HEAL_BACKOFF_MS[owned.attempts];
+    const delayMs = scheduleTable[owned.attempts];
     owned.timer = setTimeout(() => {
       owned.timer = undefined;
       try { owned.assertCurrent(); if (!this.initialized || this._autoHealState !== owned) return; }
       catch { return; }
       const targets = Array.from(owned.pendingCids).filter((cid) => this._isAutoHealableScope(cid) &&
-        (this.getSyncState(cid)?.status === 'needs_retry' || this.getE2eeState(cid)?.state !== 'ready'));
+        (this._providerPersistenceUncertain || this.getSyncState(cid)?.status === 'needs_retry' || this.getE2eeState(cid)?.state !== 'ready'));
       owned.pendingCids.clear();
       if (!targets.length) {
         this._resetAutoHealState();
         return;
       }
       const attempt = ++owned.attempts;
-      sdkLog('info', `[MLS] auto_heal_probe attempt=${attempt} scopes=${targets.length}`);
+      const foreground = targets.some((cid) => this._isForegroundPriorityScope(cid));
+      sdkLog('info', `[MLS] auto_heal_probe attempt=${attempt} scopes=${targets.length} foreground=${foreground}`);
       void (async () => {
+        if (this._providerPersistenceUncertain) {
+          const recovered = await this.recoverFromLkgProviderBackup('auto_heal_persistence_uncertain').catch(() => false);
+          try { owned.assertCurrent(); if (!this.initialized || this._autoHealState !== owned) return; }
+          catch { return; }
+          if (!recovered && this._providerPersistenceUncertain) {
+            if (owned.attempts < scheduleTable.length) {
+              this._scheduleAutoHeal(targets);
+            } else {
+              this._surfaceRetryPresentationIfStuck(targets);
+            }
+            return;
+          }
+          if (recovered && typeof (this.client as any)?.recoverState === 'function' && (this.client as any)?.recoverStateOnReconnect !== false) {
+            await (this.client as any).recoverState().catch(() => undefined);
+            return;
+          }
+        }
         if (attempt >= 2) {
           await this.reconcileMlsRecovery().catch(() => undefined);
           try { owned.assertCurrent(); if (!this.initialized || this._autoHealState !== owned) return; }
           catch { return; }
         }
         await this.sync().catch(() => undefined);
+        try { owned.assertCurrent(); if (!this.initialized || this._autoHealState !== owned) return; }
+        catch { return; }
+        if (owned.attempts >= scheduleTable.length) {
+          this._surfaceRetryPresentationIfStuck(targets);
+        }
       })();
     }, delayMs);
     (owned.timer as any).unref?.();
+  }
+
+  /**
+   * When bounded autonomous self-healing cannot restore a scope, ensure the UI
+   * exposes the manual `Try again` fallback instead of spinning silently or
+   * hiding recovery controls. Never overrides terminal policy states.
+   */
+  private _surfaceRetryPresentationIfStuck(cids: string[]): void {
+    if (!this._recoveryPresentation || typeof this._setMlsRecoveryPresentation !== 'function') return;
+    const expanded = new Set<string>();
+    for (const cid of cids) {
+      if (cid === '__provider_lkg__') {
+        if (this.groups) for (const key of this.groups.keys()) expanded.add(key);
+        if (this._commonStates) for (const key of this._commonStates.keys()) expanded.add(key);
+      } else if (cid) {
+        expanded.add(cid);
+      }
+    }
+    for (const cid of expanded) {
+      const e2eeState = this.getE2eeState?.(cid);
+      if (e2eeState?.state === 'ready' && !this._providerPersistenceUncertain) continue;
+      if (e2eeState?.state === 'upgrade_required') continue;
+      if (this._recoveryControls?.get(cid)?.recovery_action === 'manual_intervention_required') continue;
+      const existingPhase = this._recoveryPresentation.get(cid)?.phase;
+      if (!existingPhase || existingPhase === 'syncing' || existingPhase === 'checking') {
+        this._setMlsRecoveryPresentation(cid, {phase: 'retry'});
+      }
+    }
   }
 
   private _mlsRecoveryDiscoverySupported: boolean | null = null;
@@ -1168,6 +1449,7 @@ export class EncryptionManager<ErmisChatGenerics extends ExtendableGenerics = De
   noteRecoveryTransportState(online:boolean):void {
     if(!online){this._channelEvidenceWasOffline=true;this._channelEvidenceObservations.clear();return;}
     if(this._channelEvidenceWasOffline){this._channelEvidenceWasOffline=false;this._channelEvidenceTransportId=null;this._resetAutoHealState();}
+    if(this._providerPersistenceUncertain){this._scheduleProviderPersistenceAutoHeal('transport_recovered');}
   }
   private _channelEvidenceObservations=new Map<string,string>();
   private _recoveryDiscoveryHeads=new Map<string,{group_generation:number;recovery_revision:string}>();
@@ -1830,6 +2112,57 @@ export class EncryptionManager<ErmisChatGenerics extends ExtendableGenerics = De
         sdkLog('info', '[Encryption] Provider restored from storage');
         return;
       } catch (err) {
+        // Attempt atomic self-heal from verified rolling LKG provider backup before failing closed.
+        if (typeof storage.rollbackToLkgProviderBackup === 'function') {
+          let startupSignerSha: string | null = null;
+          if (checkpoint.identity_bytes && typeof wasmModule?.Identity?.from_bytes === 'function') {
+            try {
+              const probeId = wasmModule.Identity.from_bytes(new Uint8Array(checkpoint.identity_bytes));
+              try {
+                const pub = typeof probeId.signature_public_key === 'function' ? probeId.signature_public_key() : null;
+                if (pub instanceof Uint8Array && pub.byteLength > 0) startupSignerSha = sha256Hex(pub);
+              } finally {
+                probeId.free?.();
+              }
+            } catch {
+              startupSignerSha = null;
+            }
+          }
+          const ownerFence = this._buildLkgOwnerFence(startupSignerSha);
+          const lkgRollback = await storage.rollbackToLkgProviderBackup(ownerFence).catch(() => null);
+          assertBase();
+          if (lkgRollback?.rolledBack && lkgRollback.provider_bytes) {
+            try {
+              this.provider = wasmModule.Provider.from_bytes(new Uint8Array(lkgRollback.provider_bytes));
+              this._providerDurableBase = {
+                storage,
+                userId,
+                deviceId,
+                revision: lkgRollback.provider_revision ?? null,
+              };
+              if (typeof storage.saveProviderState === 'function') {
+                const canonicalBytes = new Uint8Array(this._activeProvider.to_bytes());
+                const guard = this._providerWriteGuard();
+                await storage.saveProviderState(userId, deviceId, canonicalBytes, guard);
+                if (guard) this._advanceProviderRevision(guard);
+              }
+              this._initialIdentityBase = {
+                provider: this._activeProvider,
+                bytes: checkpoint.identity_bytes ? new Uint8Array(checkpoint.identity_bytes) : null,
+              };
+              this._providerRestored = true;
+              sdkLog('warn', '[MLS] lkg_rollback_restored', {
+                reason: 'startup_provider_corrupt',
+                trigger: lkgRollback.trigger,
+                restored_cursors: Object.keys(lkgRollback.sync_cursors || {}).length,
+                bytes: lkgRollback.provider_bytes.byteLength,
+              });
+              return;
+            } catch {
+              // Fall through to fail-closed error below.
+            }
+          }
+        }
         // The persisted provider owns uploaded private KeyPackages and ratchets.
         // Replacing it here would turn a read/format failure into permanent key loss.
         sdkLog('error', '[Encryption] Provider restore failed; retained storage requires repair');
@@ -1928,6 +2261,7 @@ export class EncryptionManager<ErmisChatGenerics extends ExtendableGenerics = De
         throw error;
       }
     });
+    await this._captureVerifiedLkgBackup('session_hydration');
   }
 
   /**
@@ -2640,6 +2974,243 @@ export class EncryptionManager<ErmisChatGenerics extends ExtendableGenerics = De
     return this.rollbackReceiveCheckpointIfSafe();
   }
 
+  private _buildLkgOwnerFence(signerOverride?: string | null): LkgProviderOwnerFence {
+    let signerSha: string | null = signerOverride !== undefined ? signerOverride : null;
+    if (signerOverride === undefined && this.identity) {
+      try {
+        const pub = typeof this.identity.signature_public_key === 'function'
+          ? this.identity.signature_public_key()
+          : typeof this.identity.to_bytes === 'function'
+            ? this.identity.to_bytes()
+            : null;
+        if (pub instanceof Uint8Array && pub.byteLength > 0) {
+          signerSha = sha256Hex(pub);
+        }
+      } catch {
+        signerSha = null;
+      }
+    }
+    const rawOrigin =
+      (this.client as any)?.baseURL ||
+      (this.storage as any)?.dbName ||
+      'local';
+    return {
+      user_id: this.userId || '',
+      device_id: this.deviceId || '',
+      signer_pub_key_sha256: signerSha,
+      backend_origin: normalizeBackendOrigin(String(rawOrigin)),
+    };
+  }
+
+  /**
+   * Captures a verified rolling LKG provider backup + matching scope sync cursors.
+   * Never throws or mutates primary MLS state; only runs after verified primary persistence.
+   */
+  async _captureVerifiedLkgBackup(
+    trigger: LkgBackupTrigger,
+    providerBytesOverride?: Uint8Array,
+  ): Promise<boolean> {
+    if (
+      !this.userId ||
+      !this.deviceId ||
+      this._providerPersistenceUncertain ||
+      typeof this.storage.saveLkgProviderBackup !== 'function'
+    ) {
+      return false;
+    }
+    const active = this._activeProvider;
+    if (!providerBytesOverride && (!active || typeof active.to_bytes !== 'function')) {
+      return false;
+    }
+    try {
+      const bytes = providerBytesOverride
+        ? new Uint8Array(providerBytesOverride)
+        : new Uint8Array(active.to_bytes());
+      if (bytes.byteLength === 0) return false;
+      const outboundFence =
+        typeof this.storage.currentReceiveOutboundFence === 'function'
+          ? await this.storage.currentReceiveOutboundFence(this.userId, this.deviceId)
+          : 0;
+      const syncCursors =
+        typeof (this.storage as any).loadAllScopeSyncCursors === 'function'
+          ? await (this.storage as any).loadAllScopeSyncCursors()
+          : {};
+      const providerSha = await sha256HexAsync(bytes);
+      const record: LkgProviderBackupRecord = {
+        version: 1,
+        owner: this._buildLkgOwnerFence(),
+        provider_bytes: bytes,
+        provider_sha256: providerSha,
+        provider_revision: this._providerDurableBase?.revision ?? null,
+        outbound_fence: outboundFence,
+        sync_cursors: syncCursors || {},
+        trigger,
+        saved_at: Date.now(),
+      };
+      const saved = await this.storage.saveLkgProviderBackup(record);
+      if (saved) {
+        this._lastLkgBackupSavedAt = Date.now();
+        sdkLog('info', '[MLS] lkg_backup_saved', {
+          trigger,
+          bytes: bytes.byteLength,
+          cursors: Object.keys(record.sync_cursors).length,
+          outbound_fence: outboundFence,
+        });
+      }
+      return saved;
+    } catch (err) {
+      sdkLog('warn', '[MLS] lkg_backup_save_skipped', { trigger, code: (err as any)?.code });
+      return false;
+    }
+  }
+
+  /**
+   * Schedules a coalesced, non-blocking verified LKG provider backup for high-frequency
+   * runtime triggers (burst syncs, multi-scope external joins, rapid outbound sends).
+   * Ensures at most one save runs at a time and a trailing snapshot always captures the
+   * final post-burst state (including latest outbound_fence & cursors) without stalling
+   * the hot sync/send path on large multi-megabyte providers.
+   */
+  _scheduleLkgBackup(trigger: LkgBackupTrigger): void {
+    if (
+      !this.userId ||
+      !this.deviceId ||
+      this._providerPersistenceUncertain ||
+      !this._activeProvider ||
+      typeof this.storage.saveLkgProviderBackup !== 'function'
+    ) {
+      return;
+    }
+    const elapsed = Date.now() - this._lastLkgBackupSavedAt;
+    if (!this._lkgBackupInFlight && (this._lastLkgBackupSavedAt === 0 || elapsed >= this._lkgBackupCooldownMs)) {
+      if (this._lkgBackupTrailingTimer) {
+        clearTimeout(this._lkgBackupTrailingTimer);
+        this._lkgBackupTrailingTimer = null;
+      }
+      this._lkgBackupPendingTrigger = null;
+      const run = this._captureVerifiedLkgBackup(trigger).finally(() => {
+        if (this._lkgBackupInFlight === run) {
+          this._lkgBackupInFlight = null;
+        }
+        const pending = this._lkgBackupPendingTrigger;
+        if (pending && !this._lkgBackupTrailingTimer && this._activeProvider && !this._providerPersistenceUncertain) {
+          const waitMs = Math.max(0, this._lkgBackupCooldownMs - (Date.now() - this._lastLkgBackupSavedAt));
+          this._lkgBackupTrailingTimer = setTimeout(() => {
+            this._lkgBackupTrailingTimer = null;
+            const nextTrigger = this._lkgBackupPendingTrigger;
+            this._lkgBackupPendingTrigger = null;
+            if (nextTrigger) this._scheduleLkgBackup(nextTrigger);
+          }, waitMs);
+          (this._lkgBackupTrailingTimer as { unref?: () => void }).unref?.();
+        }
+      });
+      this._lkgBackupInFlight = run;
+      return;
+    }
+    this._lkgBackupPendingTrigger = trigger;
+    if (!this._lkgBackupInFlight && !this._lkgBackupTrailingTimer) {
+      const waitMs = Math.max(0, this._lkgBackupCooldownMs - elapsed);
+      this._lkgBackupTrailingTimer = setTimeout(() => {
+        this._lkgBackupTrailingTimer = null;
+        const nextTrigger = this._lkgBackupPendingTrigger;
+        this._lkgBackupPendingTrigger = null;
+        if (nextTrigger) this._scheduleLkgBackup(nextTrigger);
+      }, waitMs);
+      (this._lkgBackupTrailingTimer as { unref?: () => void }).unref?.();
+    }
+  }
+
+  /**
+   * Deterministically flushes any in-flight or coalesced trailing LKG backup capture.
+   */
+  async flushPendingLkgBackup(): Promise<boolean> {
+    if (this._lkgBackupTrailingTimer) {
+      clearTimeout(this._lkgBackupTrailingTimer);
+      this._lkgBackupTrailingTimer = null;
+    }
+    if (this._lkgBackupInFlight) {
+      await this._lkgBackupInFlight.catch(() => false);
+    }
+    const pending = this._lkgBackupPendingTrigger;
+    this._lkgBackupPendingTrigger = null;
+    if (pending) {
+      return this._captureVerifiedLkgBackup(pending);
+    }
+    return this._lastLkgBackupSavedAt > 0;
+  }
+
+  /**
+   * Rolls primary provider + sync cursors back to the verified LKG backup in-place,
+   * reloads WASM provider & active groups, clears `provider_persistence_uncertain`,
+   * and immediately replays buffered ciphertexts for restored scopes.
+   */
+  async recoverFromLkgProviderBackup(reason = 'manual_or_auto_heal'): Promise<boolean> {
+    if (
+      !this.userId ||
+      !this.deviceId ||
+      typeof this.storage.rollbackToLkgProviderBackup !== 'function'
+    ) {
+      return false;
+    }
+    const ownerFence = this._buildLkgOwnerFence();
+    const result = await this.storage.rollbackToLkgProviderBackup(ownerFence);
+    if (!result.rolledBack || !result.provider_bytes) {
+      sdkLog('warn', '[MLS] lkg_rollback_skipped', { reason, outcome: result.reason });
+      return false;
+    }
+    if (wasmModule?.Provider?.from_bytes) {
+      const restoredProvider = wasmModule.Provider.from_bytes(new Uint8Array(result.provider_bytes));
+      const oldProvider = this._activeProvider;
+      this.provider = restoredProvider;
+      this._providerDurableBase = {
+        storage: this.storage,
+        userId: this.userId,
+        deviceId: this.deviceId,
+        revision: result.provider_revision ?? null,
+      };
+      this._providerPersistenceUncertain = false;
+      for (const [cid, marker] of this._groupGenerations) {
+        const previous = this.groups.get(cid);
+        try {
+          const reloaded =
+            marker?.group_generation && marker.group_id
+              ? wasmModule.Group.load_with_group_id(restoredProvider, marker.group_id)
+              : wasmModule.Group.load(restoredProvider, cid);
+          this.groups.set(cid, reloaded);
+          previous?.free?.();
+        } catch {
+          // Group may not exist in LKG snapshot; normal sync/join will restore it.
+        }
+      }
+      oldProvider?.free?.();
+      // Canonicalize persisted provider bytes to match live WASM `to_bytes()` output
+      // (Rust MemoryStorage HashMap order changes across `Provider.from_bytes()` calls).
+      if (typeof this.storage.saveProviderState === 'function') {
+        const canonicalBytes = new Uint8Array(restoredProvider.to_bytes());
+        const guard = this._providerWriteGuard();
+        await this.storage.saveProviderState(this.userId, this.deviceId, canonicalBytes, guard);
+        if (guard) this._advanceProviderRevision(guard);
+      }
+    } else {
+      this._providerPersistenceUncertain = false;
+    }
+    const restoredScopes = Object.keys(result.sync_cursors || {});
+    for (const scopeCid of restoredScopes) {
+      this._scopeSyncBlocked.delete(scopeCid);
+    }
+    sdkLog('warn', '[MLS] lkg_rollback_restored', {
+      reason,
+      trigger: result.trigger,
+      restored_cursors: restoredScopes.length,
+      bytes: result.provider_bytes.byteLength,
+    });
+    const scopesToFlush = new Set<string>([...restoredScopes, ...this.groups.keys()]);
+    for (const scopeCid of scopesToFlush) {
+      await this._flushPendingSnapshotsForScope(scopeCid, 'lkg_rollback').catch(() => undefined);
+    }
+    return true;
+  }
+
   private async _persistProviderStrict(): Promise<void> {
     await this._withProviderMutation(async (provider, assertCurrent) => {
       const storage=this.storage,userId=this.userId!,deviceId=this.deviceId!,identity=this.identity,revision=this._providerScopeRevision;
@@ -2710,6 +3281,7 @@ export class EncryptionManager<ErmisChatGenerics extends ExtendableGenerics = De
         throw error;
       }
     });
+    this._scheduleLkgBackup('batch_decrypt_commit');
   }
 
   // ============================================================
@@ -8215,12 +8787,53 @@ export class EncryptionManager<ErmisChatGenerics extends ExtendableGenerics = De
     receivedCursor?: string,
     eventTime?: string,
   ): PendingE2eeSnapshot {
-    const typedMessage = message as { id?: string; created_at?: string; updated_at?: string; mls_epoch?: number };
+    const typedMessage = message as {
+      id?: string;
+      created_at?: string;
+      updated_at?: string;
+      mls_epoch?: number;
+      msg_seq?: number | string;
+      e2ee_group_id?: string;
+      group_generation?: number;
+      mls_ciphertext?: string | Uint8Array;
+      forward_cid?: string;
+      forward_message_id?: string;
+      forward_parent_cid?: string;
+      e2ee_attachment_ids?: string[];
+    };
+    const e2eeGroupId =
+      typeof typedMessage.e2ee_group_id === 'string' && typedMessage.e2ee_group_id
+        ? typedMessage.e2ee_group_id
+        : this._resolveMessageE2eeGroupId(typedMessage as any, cid);
+    const parsedSeq = Number(typedMessage.msg_seq);
+    let ciphertextHash: string | undefined;
+    try {
+      if (typedMessage.mls_ciphertext instanceof Uint8Array && typedMessage.mls_ciphertext.byteLength > 0) {
+        ciphertextHash = sha256Hex(typedMessage.mls_ciphertext);
+      } else if (typeof typedMessage.mls_ciphertext === 'string' && typedMessage.mls_ciphertext.length > 0) {
+        ciphertextHash = sha256Hex(decodeBase64ToBytes(typedMessage.mls_ciphertext));
+      }
+    } catch {
+      ciphertextHash = undefined;
+    }
     return {
       cid,
+      e2ee_group_id: e2eeGroupId,
       event_type: eventType,
       message_id: String(typedMessage.id || ''),
+      msg_seq: Number.isFinite(parsedSeq) && parsedSeq > 0 ? parsedSeq : undefined,
       mls_epoch: typeof typedMessage.mls_epoch === 'number' ? typedMessage.mls_epoch : undefined,
+      ciphertext_hash: ciphertextHash,
+      aad: {
+        cid,
+        e2ee_group_id: e2eeGroupId,
+        group_generation: typeof typedMessage.group_generation === 'number' ? typedMessage.group_generation : 0,
+        message_id: String(typedMessage.id || ''),
+        forward_cid: typedMessage.forward_cid,
+        forward_message_id: typedMessage.forward_message_id,
+        forward_parent_cid: typedMessage.forward_parent_cid,
+        e2ee_attachment_ids: Array.isArray(typedMessage.e2ee_attachment_ids) ? typedMessage.e2ee_attachment_ids : undefined,
+      },
       message,
       version: this._pendingSnapshotVersion(typedMessage),
       received_cursor: receivedCursor,
@@ -8291,6 +8904,9 @@ export class EncryptionManager<ErmisChatGenerics extends ExtendableGenerics = De
       for (const topic of topics) {
         addIfInScope(topic?.cid || topic?.data?.cid || topic?.channel?.cid, topic);
       }
+    }
+    for (const observedCid of this._realtimeGapGate?.getObservedCidsForScope(scopeCid) || []) {
+      routeCids.add(observedCid);
     }
 
     return Array.from(routeCids);
@@ -8378,6 +8994,7 @@ export class EncryptionManager<ErmisChatGenerics extends ExtendableGenerics = De
 
   private async _flushPendingSnapshotsForScope(
     scopeCid: string,
+    trigger = 'unlock',
   ): Promise<{ decrypted: StoredMessage[]; pending: PendingE2eeSnapshot[] }> {
     if (
       typeof (this.storage as any)?.loadPendingE2eeSnapshots !== 'function' ||
@@ -8400,8 +9017,13 @@ export class EncryptionManager<ErmisChatGenerics extends ExtendableGenerics = De
       cid: snapshot.cid || (snapshot.message as any)?.cid || scopeCid,
     }));
     const { decrypted, buffered } = await this.decryptApplicationMessages(scopeCid, retryMessages);
+    const bufferedSet = new Set<unknown>(buffered);
     const bufferedVersions = new Set(buffered.map((message: any) => this._pendingSnapshotVersion(message)));
-    const stillPending = retryBatch.filter((snapshot) => bufferedVersions.has(snapshot.version));
+    const stillPending = retryBatch.filter((snapshot, idx) =>
+      bufferedSet.has(retryMessages[idx]) ||
+      bufferedVersions.has(snapshot.version) ||
+      bufferedVersions.has(this._pendingSnapshotVersion(snapshot.message as any)),
+    );
     const cidsToSave = new Set<string>([
       ...pendingCids,
       ...retryBatch.map((snapshot) => snapshot.cid || scopeCid),
@@ -8420,6 +9042,14 @@ export class EncryptionManager<ErmisChatGenerics extends ExtendableGenerics = De
       await this._savePendingSnapshots(pendingCid, pendingByRouteCid.get(pendingCid) || []);
     }
 
+    if (decrypted.length > 0) {
+      sdkLog('info', '[MLS] instant_redecrypt_count', {
+        scope: scopeCid,
+        count: decrypted.length,
+        remaining: stillPending.length,
+        trigger,
+      });
+    }
     this._publishDecryptedMessages(decrypted);
     return { decrypted, pending: stillPending };
   }
@@ -8568,6 +9198,11 @@ export class EncryptionManager<ErmisChatGenerics extends ExtendableGenerics = De
     if (this._syncing) return cid ? this.isSyncingScope(cid) : true;
     if (!cid) return false;
     return (this._activeScopeSyncCounts.get(cid) || 0) > 0 || this.getSyncState(cid)?.status === 'syncing';
+  }
+
+  /** Whether an atomic provider checkpoint write is currently in flight. */
+  isCheckpointInFlight(): boolean {
+    return this._providerCheckpointInFlight;
   }
 
   /** Returns a promise that resolves when the current sync completes (or immediately if not syncing). */
@@ -9936,8 +10571,51 @@ export class EncryptionManager<ErmisChatGenerics extends ExtendableGenerics = De
     };
   }
 
-  private async _syncChannelFromCursor(cid: string, since: EventCursor, limit = 100): Promise<E2eeSyncState> {
-    const assertCurrent = this._captureCleanupRevisionGuard(cid), key = JSON.stringify([cid, since.created_at, since.event_id, limit]);
+  /**
+   * Called by host Standard sync when a `removed_channels` tombstone arrives for a
+   * re-invited E2EE channel (`isObsoleteMlsRemoval === true`) BEFORE Standard sync
+   * advances the shared `sync:removed_channels` cursor. Retires ONLY a proven-older
+   * installed local MLS group while keeping the newer membership in `activeChannels`.
+   */
+  async retireStaleLocalGroupFromTombstone(tombstone: {
+    event_id?: string;
+    cid: string;
+    channel_id?: string;
+    channel_type?: string;
+    parent_cid?: string;
+    group_generation?: number;
+    removed_at?: string;
+    removed_by?: string;
+    removal_type?: string;
+    reason?: string | null;
+    self_remove?: boolean;
+  }): Promise<boolean> {
+    const cid = tombstone?.cid;
+    if (!cid || !this.initialized || !this.userId || !this.groups.has(cid)) return false;
+    if (tombstone.removal_type === 'channel_deleted' || !tombstone.removed_at) return false;
+    if (!this.isObsoleteMlsRemoval(cid, this.userId, tombstone.removed_at)) return false;
+    const marker = this._groupGenerations.get(cid);
+    if (marker?.status !== 'active' || !marker.welcome_created_at) return false;
+    if (compareRfc3339Cursor(marker.welcome_created_at, tombstone.removed_at) >= 0) return false;
+    await this._processRemovedChannelTombstone(tombstone);
+    return !this.groups.has(cid);
+  }
+
+  private async _syncChannelFromCursor(
+    cid: string,
+    since: EventCursor,
+    limit = 100,
+    removedCursorOverride?: RemovedSyncCursor | null,
+  ): Promise<E2eeSyncState> {
+    const assertCurrent = this._captureCleanupRevisionGuard(cid),
+      key = JSON.stringify([
+        cid,
+        since.created_at,
+        since.event_id,
+        limit,
+        removedCursorOverride === undefined ? 'saved' : removedCursorOverride?.removed_at ?? 'null',
+        removedCursorOverride === undefined ? 'saved' : removedCursorOverride?.event_id ?? 'null',
+      ]);
     const existing = this._scopeSyncFlights.get(key);
     if (existing) {
       try { existing.assertCurrent();
@@ -9952,7 +10630,7 @@ export class EncryptionManager<ErmisChatGenerics extends ExtendableGenerics = De
     const work = (async () => {
       const blocked = await this._scopeSyncBlockedResult(cid, since); assertCurrent();
       if (blocked) throw Object.assign(new Error(blocked.error), {code: blocked.error});
-      return this._syncChannelFromCursorCore(cid, since, limit);
+      return this._syncChannelFromCursorCore(cid, since, limit, removedCursorOverride);
     })().catch(error => { assertCurrent(); this._scheduleScopeSyncRetry(error); throw error; })
       .finally(() => {
         if (this._scopeSyncFlights.get(key)?.work === work) this._scopeSyncFlights.delete(key);
@@ -9968,11 +10646,19 @@ export class EncryptionManager<ErmisChatGenerics extends ExtendableGenerics = De
     return work;
   }
 
-  private async _syncChannelFromCursorCore(cid: string, since: EventCursor, limit = 100): Promise<E2eeSyncState> {
+  private async _syncChannelFromCursorCore(
+    cid: string,
+    since: EventCursor,
+    limit = 100,
+    removedCursorOverride?: RemovedSyncCursor | null,
+  ): Promise<E2eeSyncState> {
     const assertSyncScope = this._captureCleanupRevisionGuard(cid);
     let cursor = since;
     let finalState = this._makeSyncState(cid, 'ready', since, since);
-    let removedCursor = await this.storage.loadRemovedSyncCursor?.();
+    let removedCursor =
+      removedCursorOverride !== undefined
+        ? removedCursorOverride
+        : await this.storage.loadRemovedSyncCursor?.();
     assertSyncScope();
 
     while (true) {
@@ -10022,6 +10708,9 @@ export class EncryptionManager<ErmisChatGenerics extends ExtendableGenerics = De
           },
         );
         await this._saveEncryptionSyncCheckpoint({ scopeCursors: { [cid]: nextDurable } }); assertSyncScope();
+        if (finalState.status === 'ready') {
+          this._realtimeGapGate?.unlockScope(cid);
+        }
         this._emitSyncState(finalState); assertSyncScope();
         if (advancedEmptyCursor) {
           cursor = advancedEmptyCursor;
@@ -10078,6 +10767,9 @@ export class EncryptionManager<ErmisChatGenerics extends ExtendableGenerics = De
       await this._saveEncryptionSyncCheckpoint({ scopeCursors: { [cid]: durableCursor } });
 
       assertSyncScope();
+      if (finalState.status === 'ready') {
+        this._realtimeGapGate?.unlockScope(cid);
+      }
       this._emitSyncState(finalState); assertSyncScope();
 
       if (blocked || !result.has_more) {
@@ -10752,7 +11444,13 @@ export class EncryptionManager<ErmisChatGenerics extends ExtendableGenerics = De
         return { cid, status: 'ready', epoch: this.getEpoch(cid), sync_state: this.getSyncState(cid) || undefined };
       }
 
-      const completedInitialSyncState = (_options.initialScopeSyncCompleted || source === 'open') ? this._getCompletedSyncProgress(cid) : undefined;
+      const membershipAheadOfCursor = Boolean(
+        membershipCursor && (!savedCursor || compareRfc3339Cursor(membershipCursor, savedCursor) > 0),
+      );
+      const completedInitialSyncState =
+        !membershipAheadOfCursor && (_options.initialScopeSyncCompleted || source === 'open')
+          ? this._getCompletedSyncProgress(cid)
+          : undefined;
       if (completedInitialSyncState && !completedInitialSyncState.has_more && !completedInitialSyncState.needs_retry) {
         await this._flushPendingSnapshotsForScope(cid);
         assertCleanupCurrent();
@@ -10789,6 +11487,53 @@ export class EncryptionManager<ErmisChatGenerics extends ExtendableGenerics = De
 
     this._channelReadyLocks.set(cid, work); this._channelReadyLockOwners.set(cid, assertReadyOwner);
     return work;
+  }
+
+  /**
+   * Reconcile a sibling device that was offline during a removal/kick + re-add
+   * and still holds a stale active local group when `notification.invite_accepted`
+   * arrives (`mls_readd_reconciliation_required`).
+   *
+   * Fetches canonical `removed_channels` tombstones via `_syncChannelFromCursor`
+   * so `_processRemovedChannelTombstone` durably retires only the proven stale
+   * local group while preserving the new membership, then retries
+   * `ensureChannelReady(..., { source: 'invite_accepted' })` to join via Welcome.
+   */
+  async reconcileReaddOnInviteAccepted(
+    channelType: string,
+    channelId: string,
+    cid: string,
+  ): Promise<EnsureE2eeChannelResult> {
+    const assertScope = this._captureSyncScopeGuard();
+    const channel = this._getActiveChannel(cid);
+    const savedCursorRecord = await this._loadScopeSyncCursor(cid);
+    assertScope();
+    const since = this._membershipBoundedEventCursor(channel, savedCursorRecord);
+    const hadGroupBefore = this.groups.has(cid);
+    const markerBefore = this._groupGenerations.get(cid);
+    // Anchor removed_cursor at the stale local group's join timestamp so a prior Standard
+    // sync advancing shared `sync:removed_channels` can never hide the canonical kick tombstone.
+    const removedCursorOverride: RemovedSyncCursor | null | undefined = hadGroupBefore
+      ? (markerBefore?.welcome_created_at
+          ? { removed_at: this._initialSyncCursor(markerBefore.welcome_created_at), event_id: ZERO_EVENT_ID }
+          : null)
+      : undefined;
+    try {
+      await this._syncChannelFromCursor(cid, since, 100, removedCursorOverride);
+    } catch (err) {
+      const code = (err as { code?: string } | null)?.code;
+      // _processRemovedChannelTombstone durably retires the stale group and bumps
+      // _mlsCleanupRevisions, causing the in-flight scopeSync guard to abort with
+      // recovery_scope_changed immediately after retiring the old group.
+      if (!(code === 'recovery_scope_changed' && hadGroupBefore && !this.groups.has(cid))) {
+        throw err;
+      }
+    }
+    assertScope();
+    this._completedSyncProgress.delete(cid);
+    return await this.ensureChannelReady(channelType, channelId, cid, {
+      source: 'invite_accepted',
+    });
   }
 
   // ============================================================
@@ -10956,8 +11701,37 @@ export class EncryptionManager<ErmisChatGenerics extends ExtendableGenerics = De
       await this.joinGroup(protocol.welcome, protocol.ratchet_tree, protocol.user?.id,
         {cid, group_generation: context.group_generation, group_id: groupId}, processing);
       traceWelcome('applied');
+      this._scheduleLkgBackup('commit_merged');
+      if (options.flushPending !== false) {
+        await this._flushPendingSnapshotsForScope(cid, 'welcome_accepted').catch(() => undefined);
+      }
       return 'applied';
     } catch (error) {
+      if ((error as { code?: string })?.code === 'welcome_disposition_required') {
+        welcomeOwner.assertCurrent();
+        if (await this._reconcileWelcomeAfterAcceptedExternalJoin(record, welcomeOwner)) return 'superseded_by_recovery';
+        const marker = this._groupGenerations.get(record.cid);
+        const readiness = await this.storage.loadExternalJoinReadiness?.(record.cid).catch(() => null);
+        welcomeOwner.assertCurrent();
+        if (
+          this.groups.has(record.cid) &&
+          marker?.status === 'active' &&
+          marker.group_generation === record.group_generation &&
+          readiness?.status === 'joined_external' &&
+          typeof readiness.first_decryptable_epoch === 'number' &&
+          readiness.first_decryptable_epoch > record.epoch &&
+          marker.current_epoch >= readiness.first_decryptable_epoch
+        ) {
+          sdkLog('info', '[MLS] welcome_superseded_by_retained_rejoin', {
+            cid: record.cid,
+            welcome_epoch: record.epoch,
+            local_epoch: marker.current_epoch,
+            first_decryptable_epoch: readiness.first_decryptable_epoch,
+          });
+          return 'superseded_by_recovery';
+        }
+        throw error;
+      }
       if (!isNoMatchingKeyPackageFailure(error)) throw error;
       welcomeOwner.assertCurrent();
       if (await this._reconcileWelcomeAfterAcceptedExternalJoin(record, welcomeOwner)) return 'superseded_by_recovery';
@@ -12164,13 +12938,18 @@ export class EncryptionManager<ErmisChatGenerics extends ExtendableGenerics = De
       return coordinator.start(type, id, cid);
     });
     this._retainedRejoinWork = work;
-    try { const epoch = await work; assertCurrent(); return epoch; }
-    finally {
+    let epoch: number;
+    try {
+      epoch = await work; assertCurrent();
+    } finally {
       if (this._retainedRejoinWork === work) {
         this._retainedRejoinWork = null;
         if (this._syncGateResolve === gateResolve) this._finishSyncGate();
       }
     }
+    this._scheduleLkgBackup('retained_rejoin');
+    await this._flushPendingSnapshotsForScope(cid, 'retained_rejoin').catch(() => undefined);
+    return epoch;
   }
 
   private async _publishRetainedRejoin(type: string, id: string, cid: string): Promise<void> {
@@ -13377,44 +14156,118 @@ export class EncryptionManager<ErmisChatGenerics extends ExtendableGenerics = De
     return work;
   }
 
-  /** User action for one conversation. Use the same generation attempt as bootstrap/reconnect. */
+  /** User action for one conversation. Use the same generation attempt as bootstrap/reconnect, escalating safely when stuck. */
   retryMlsChannelRecovery(cid: string): Promise<void> {
-    const pending = this._manualRecoveryWork.get(cid);
+    const scopeCid = this._commonStateScope(cid) || cid;
+    const pending = this._manualRecoveryWork.get(scopeCid);
     if (pending) return pending;
-    const parts = channelPartsFromCid(cid);
-    if (!parts || this._commonStateScope(cid) !== cid || !this.initialized) {
+    const parts = channelPartsFromCid(scopeCid);
+    if (!parts || this._commonStateScope(scopeCid) !== scopeCid || !this.initialized) {
       return Promise.reject(recoveryControlError('recovery_scope_changed'));
     }
-    const assertOwner = this._captureCleanupRevisionGuard(cid);
+    const assertOwner = this._captureCleanupRevisionGuard(scopeCid);
     const work = Promise.resolve().then(async () => {
       assertOwner();
-      if (this.getE2eeState(cid)?.state === 'ready') return;
-      const phase = this._recoveryPresentation.get(cid)?.phase;
-      if (phase !== 'confirming' && phase !== 'restoring') {
-        this._setMlsRecoveryPresentation(cid, {phase: 'checking', actionable: false});
+      if (this.getE2eeState(scopeCid)?.state === 'ready' && !this._providerPersistenceUncertain) {
+        this._setMlsRecoveryPresentation(scopeCid);
+        return;
       }
+      const phase = this._recoveryPresentation.get(scopeCid)?.phase;
+      if (phase !== 'confirming' && phase !== 'restoring') {
+        this._setMlsRecoveryPresentation(scopeCid, {phase: 'checking', actionable: false});
+      }
+      this._resetAutoHealState();
+      this._scopeSyncBlocked.delete(scopeCid);
+      this._realtimeGapGate?.unlockScope(scopeCid);
       try {
-        const automatic = this._generationRecoveryWork.get(cid);
-        if (!automatic && phase !== 'confirming') await this.reconcileGroupInfoRefresh(cid);
+        if (this._providerPersistenceUncertain) {
+          const lkgRestored = await this.recoverFromLkgProviderBackup('manual_retry').catch(() => false);
+          assertOwner();
+          if (!lkgRestored && this._providerPersistenceUncertain) {
+            this._setMlsRecoveryPresentation(scopeCid, {phase: 'retry'});
+            return;
+          }
+          if (lkgRestored) {
+            this._completedSyncProgress.delete(scopeCid);
+          }
+        }
+        const automatic = this._generationRecoveryWork.get(scopeCid);
+        if (!automatic && phase !== 'confirming') await this.reconcileGroupInfoRefresh(scopeCid);
         assertOwner();
-        const recovery = await (automatic ?? this.recoverMlsGeneration(parts.channelType, parts.channelId, cid));
+        const recovery = await (automatic ?? this.recoverMlsGeneration(parts.channelType, parts.channelId, scopeCid));
         assertOwner();
         if (recovery.status !== 'recovered' && recovery.status !== 'history_incomplete') return;
-        const ready = await this.ensureChannelReady(parts.channelType, parts.channelId, cid, {source: 'manual_retry'});
+        let ready = await this.ensureChannelReady(parts.channelType, parts.channelId, scopeCid, {source: 'manual_retry'});
         assertOwner();
-        if (ready.status !== 'ready' && this._recoveryPresentation.get(cid)?.phase === 'syncing') {
-          this._setMlsRecoveryPresentation(cid, {phase: 'retry'});
+        if (ready.status === 'ready' && this.getE2eeState(scopeCid)?.state !== 'ready') {
+          await this.refreshE2eeState(scopeCid).catch(() => undefined);
+          assertOwner();
+        }
+        const controlAction = this._recoveryControls.get(scopeCid)?.recovery_action;
+        const blockedByPolicy =
+          this._providerPersistenceUncertain ||
+          controlAction === 'manual_intervention_required' ||
+          ready.sync_state?.error === 'manual_intervention_required' ||
+          ready.sync_state?.error === 'client_upgrade_required' ||
+          this.getE2eeState(scopeCid)?.state === 'upgrade_required';
+        if (!blockedByPolicy && ready.status !== 'ready') {
+          const activeScopeChannel = this._getActiveChannel(scopeCid);
+          const staleMarker = this._groupGenerations.get(scopeCid);
+          const activeMembershipCreatedAt = activeScopeChannel?.state?.membership?.created_at;
+          const isReaddSupersedingStaleGroup =
+            this.groups.has(scopeCid) &&
+            staleMarker?.status === 'active' &&
+            typeof staleMarker.welcome_created_at === 'string' &&
+            typeof activeMembershipCreatedAt === 'string' &&
+            compareRfc3339Cursor(activeMembershipCreatedAt, staleMarker.welcome_created_at) > 0;
+          if (isReaddSupersedingStaleGroup) {
+            ready = await this.reconcileReaddOnInviteAccepted(parts.channelType, parts.channelId, scopeCid);
+            assertOwner();
+          }
+          const stuckReason = ready.sync_state?.error || this.getE2eeState(scopeCid)?.reason || '';
+          const isStuckLocalGroup = [
+            'welcome_disposition_required',
+            'mls_readd_reconciliation_required',
+            'canonical_receipt_pending',
+            'epoch_stale',
+            'local_checkpoint_pending',
+            'group_epoch_behind',
+            'epoch_mismatch',
+          ].includes(stuckReason);
+          if (
+            isStuckLocalGroup &&
+            ready.status !== 'ready' &&
+            this.groups.has(scopeCid) &&
+            this._automaticRecoveryAllowed(scopeCid) &&
+            !this._providerPersistenceUncertain
+          ) {
+            await this._rejoinEpochStaleGroup(parts.channelType, parts.channelId, scopeCid);
+            assertOwner();
+            const refreshed = await this.refreshE2eeState(scopeCid);
+            assertOwner();
+            if (refreshed?.state === 'ready' || this.getE2eeState(scopeCid)?.state === 'ready') {
+              ready = {status: 'ready', epoch: this.getEpoch(scopeCid)} as EnsureE2eeChannelResult;
+            }
+          }
+        }
+        if ((ready.status === 'ready' || this.getE2eeState(scopeCid)?.state === 'ready') && !this._providerPersistenceUncertain) {
+          this._setMlsRecoveryPresentation(scopeCid);
+        } else {
+          const finalPhase = this._recoveryPresentation.get(scopeCid)?.phase;
+          if (!finalPhase || finalPhase === 'syncing' || finalPhase === 'checking') {
+            this._setMlsRecoveryPresentation(scopeCid, {phase: 'retry'});
+          }
         }
       } catch (error) {
         assertOwner();
-        const previous = this._recoveryPresentation.get(cid);
-        this._setMlsRecoveryPresentation(cid, {phase: previous?.phase === 'confirming' ? 'confirming' : 'retry'});
+        const previous = this._recoveryPresentation.get(scopeCid);
+        this._setMlsRecoveryPresentation(scopeCid, {phase: previous?.phase === 'confirming' ? 'confirming' : 'retry'});
         throw error;
       }
     }).finally(() => {
-      if (this._manualRecoveryWork.get(cid) === work) this._manualRecoveryWork.delete(cid);
+      if (this._manualRecoveryWork.get(scopeCid) === work) this._manualRecoveryWork.delete(scopeCid);
     });
-    this._manualRecoveryWork.set(cid, work);
+    this._manualRecoveryWork.set(scopeCid, work);
     return work;
   }
 
@@ -14379,6 +15232,8 @@ export class EncryptionManager<ErmisChatGenerics extends ExtendableGenerics = De
       if(typeof client.acknowledgeGroupInfoValidation==='function') {
         this._queueGroupInfoValidationAck(cid);
       }
+      this._scheduleLkgBackup('external_join');
+      await this._flushPendingSnapshotsForScope(cid, 'external_join_ready').catch(() => undefined);
       return {epoch:job.body.epoch,status:'joined_external'};
     } finally {if (this._externalJoinSendingOwners.get(cid) === sending) {this._externalJoinSendingOwners.delete(cid);this._sendingMlsMutations.delete(cid);}}
   }
@@ -15262,7 +16117,8 @@ export class EncryptionManager<ErmisChatGenerics extends ExtendableGenerics = De
           this._persistPendingEvictions().catch(error => sdkLog('warn', error));
         }
       }
-      if (options.flushPending !== false) await this._flushPendingSnapshotsForScope(cid);
+      if (options.flushPending !== false) await this._flushPendingSnapshotsForScope(cid, 'commit_merged');
+      this._scheduleLkgBackup('commit_merged');
     }
     if (processed && this._commonStates.get(cid)?.snapshot.reason === 'protocol_delivery_pending') {
       await this.refreshE2eeState(cid);
@@ -15671,6 +16527,7 @@ export class EncryptionManager<ErmisChatGenerics extends ExtendableGenerics = De
       e2ee_group_id?: string;
       [key: string]: unknown;
     },
+    options?: { bypassGapGate?: boolean },
   ): Promise<Record<string, unknown> | null> {
     const assertScope = this._captureSyncScopeGuard(), storage = this.storage;
     if (!message.mls_ciphertext) return null;
@@ -15776,8 +16633,29 @@ export class EncryptionManager<ErmisChatGenerics extends ExtendableGenerics = De
     if (existing && this._cachedMessageMatchesEnvelope(existing, message, routeCid, ciphertext)) {
       sdkLog('info', '[Encryption] processE2eeMessage: already decrypted (IndexedDB), skipping:', versionKey);
       this._decryptedMsgIds.add(versionKey);
+      const readyHeld = this._getRealtimeGapGate().observeKnownSeq(routeCid, groupCid, extractCanonicalMsgSeq(message));
+      if (readyHeld.length > 0) {
+        this._scheduleReorderHoldDrain(routeCid, groupCid, readyHeld);
+      }
       await this._clearRepairIssue(routeCid, message); assertScope();
       const full = await this._buildFullMessageWithQuoted(existing, message); assertScope(); return full;
+    }
+
+    // Layer 1 Defense: Contiguous `msg_seq` Gap Gate + 250ms Reorder Hold + `scope_sync` escalation.
+    // Never invoke OpenMLS `process_message()` ahead of a missing `msg_seq`.
+    const incomingSeq = extractCanonicalMsgSeq(message);
+    if (!options?.bypassGapGate) {
+      const gapDecision = this._getRealtimeGapGate().evaluateIncoming(routeCid, groupCid, incomingSeq, message);
+      if (gapDecision.action !== 'process_now') {
+        await this._rememberPendingE2eeSnapshot(routeCid, message); assertScope();
+        sdkLog('info', '[MLS] realtime_gap_gate', {
+          action: gapDecision.action,
+          scope: groupCid,
+          cid: routeCid,
+          msg_seq: incomingSeq,
+        });
+        return null;
+      }
     }
 
     await this._restoreInstalledGroupOnDemand(groupCid); assertScope();
@@ -15821,8 +16699,12 @@ export class EncryptionManager<ErmisChatGenerics extends ExtendableGenerics = De
       }
       assertScope();
       this._decryptedMsgIds.add(versionKey);
+      const readyHeld = this._getRealtimeGapGate().recordContiguousSeq(routeCid, groupCid, incomingSeq);
       await this._clearRepairIssue(routeCid, message); assertScope();
       const full = await this._buildFullMessageWithQuoted(storedMsg, message); assertScope();
+      if (readyHeld.length > 0) {
+        this._scheduleReorderHoldDrain(routeCid, groupCid, readyHeld);
+      }
       return full;
     } catch (err) {
       assertScope();
@@ -15831,13 +16713,25 @@ export class EncryptionManager<ErmisChatGenerics extends ExtendableGenerics = De
       this._decryptedMsgIds.delete(versionKey);
       sdkLog('warn', '[MLS] receive_checkpoint category=decrypt_error');
       const errMsg = (err as Error).message || '';
+      const groupEpochForRescue = this._safeGroupEpoch(group);
+      // Layer 4 Defense: Same-epoch TooDistantInThePast -> attempt verified LKG rollback + sequential scope_sync
+      // before falling back to terminal quarantine.
+      if (await this._trySameEpochLkgSelfRescue(groupCid, routeCid, message, groupEpochForRescue, errMsg)) {
+        assertScope();
+        return null;
+      }
       // Forward secrecy error: the ratchet secret for this message's generation
       // was already consumed (e.g. decrypted in a previous session but IndexedDB
       // save didn't complete before tab suspension). This message is lost, but
       // future messages at higher generations will still work — the ratchet has
       // already advanced past this point.
-      if (this._isForwardSecrecyConsumedError(errMsg)) {
+      if (this._isForwardSecrecyConsumedError(errMsg) || this._isPastEpochTerminalDecryptError(groupEpochForRescue, message, errMsg)) {
         sdkLog('warn', '[MLS] receive_checkpoint category=consumed_no_proof');
+        sdkLog('warn', '[MLS] terminal_quarantined', {
+          scope: groupCid,
+          count: 1,
+          reason: 'past_epoch_or_consumed',
+        });
         sdkLog('warn', '[Encryption] Forward secrecy: message already consumed, cannot re-decrypt:', message.id, {
           groupEpoch: this._safeGroupEpoch(group),
           msgEpoch: message.mls_epoch,
@@ -15902,6 +16796,29 @@ export class EncryptionManager<ErmisChatGenerics extends ExtendableGenerics = De
       errMsg.includes('Generation is too old') ||
       errMsg.includes('CannotDecryptOwnMessage') ||
       errMsg.includes('Cannot decrypt own')
+    );
+  }
+
+  /**
+   * Within a single MLS generation, local epoch moves strictly forward. A past-epoch
+   * (`incomingEpoch < localEpoch`) ciphertext that fails AEAD/framing decryption can
+   * never succeed on retry; quarantining it immediately prevents permanent snapshot
+   * accumulation and head-of-line sync storms.
+   */
+  private _isPastEpochTerminalDecryptError(
+    localEpoch: number | undefined,
+    message: { mls_epoch?: number },
+    errMsg: string,
+  ): boolean {
+    const incomingEpoch = typeof message?.mls_epoch === 'number' ? message.mls_epoch : undefined;
+    if (localEpoch === undefined || incomingEpoch === undefined || incomingEpoch < 0 || localEpoch <= incomingEpoch) {
+      return false;
+    }
+    return (
+      errMsg.includes('AeadDecryptionError') ||
+      errMsg.includes('AeadError') ||
+      errMsg.includes('WrongEpoch') ||
+      errMsg.includes('InvalidMessage')
     );
   }
 
@@ -17044,6 +17961,15 @@ export class EncryptionManager<ErmisChatGenerics extends ExtendableGenerics = De
       catch (error) {
         assertRecordBinding();
         if (reconciling || (error as any)?.response?.status !== 400 || !isEpochStaleError(error)) throw error;
+        // Bellboy authoritatively rejected the stale-epoch POST before persistence; clear
+        // application_http_started so an interrupted recovery never strands the record in 503 reconcile mode.
+        if (record.application_http_started) {
+          const cleared: PendingE2eeSendRecord = { ...record, application_http_started: false, updated_at: Date.now() };
+          if (await storage.savePendingE2eeSendOutcome!(record, cleared)) {
+            assertRecordBinding();
+            record = cleared;
+          }
+        }
         await this._recoverEpochStaleGroup(record.channel_type!, record.channel_id!, record.e2ee_group_id, error); assertRecord();
         if (record.payload === undefined && record.text === undefined) throw error;
         const payload: E2eePayload = record.payload || {text: record.text!, attachments: record.manifest};
@@ -17122,6 +18048,19 @@ export class EncryptionManager<ErmisChatGenerics extends ExtendableGenerics = De
         updated_at: Date.now(),
       }, storedMessage)) throw recoveryControlError('pending_send_conflict');
       this._clearPendingSendReconcileTimer(record.message_id);
+      if (Number.isFinite(serverMsgSeq) && serverMsgSeq > 0) {
+        const readyHeld = this._getRealtimeGapGate().observeKnownSeq(record.cid, record.e2ee_group_id, serverMsgSeq);
+        if (readyHeld.length > 0) {
+          this._scheduleReorderHoldDrain(record.cid, record.e2ee_group_id, readyHeld);
+        }
+      }
+      if (fallbackSubmit) {
+        sdkLog('info', '[MLS] reconcile_fallback_healed', {
+          scope: record.e2ee_group_id,
+          message_id: record.message_id,
+        });
+      }
+      this._scheduleLkgBackup('outbound_commit');
       assertScope();
       const persistedMessage = await storage.loadMessage(storedMessage.id); assertScope();
       if (!persistedMessage) throw recoveryControlError('application_checkpoint_missing');
@@ -17499,6 +18438,8 @@ export class EncryptionManager<ErmisChatGenerics extends ExtendableGenerics = De
     const epoch = await this._rejoinRetainingState(channelType, channelId, e2eeGroupId);
     assertCurrent();
     await this._publishRetainedRejoin(channelType, channelId, e2eeGroupId); assertCurrent();
+    this._scopeSyncBlocked.delete(e2eeGroupId);
+    this._realtimeGapGate?.unlockScope(e2eeGroupId);
     const sync = await this.syncAfterExternalJoin(channelType, channelId, e2eeGroupId); assertCurrent();
     if (sync.status !== 'ready' || sync.sync_state?.needs_retry) {
       throw new Error(sync.sync_state?.error || 'Epoch-stale retained rejoin protocol sync remains incomplete');
@@ -17527,10 +18468,38 @@ export class EncryptionManager<ErmisChatGenerics extends ExtendableGenerics = De
     const syncChannelType = groupParts?.channelType || channelType;
     const syncChannelId = groupParts?.channelId || channelId;
 
-    await this.ensureChannelReady(syncChannelType, syncChannelId, e2eeGroupId, {
-      source: 'epoch_stale',
-    });
-    assertCurrent();
+    const isFatalRecoveryError = (err: unknown): boolean => {
+      const errCode = (err as { code?: string })?.code || '';
+      return (
+        this._providerPersistenceUncertain ||
+        [
+          'provider_persistence_uncertain',
+          'provider_checkpoint_conflict',
+          'provider_checkpoint_invalid',
+          'recovery_scope_changed',
+          'client_upgrade_required',
+          'manual_intervention_required',
+        ].includes(errCode)
+      );
+    };
+
+    let ensureError: unknown;
+    try {
+      await this.ensureChannelReady(syncChannelType, syncChannelId, e2eeGroupId, {
+        source: 'epoch_stale',
+      });
+      assertCurrent();
+    } catch (err) {
+      assertCurrent();
+      if (isFatalRecoveryError(err)) throw err;
+      ensureError = err;
+      sdkLog('warn', '[Encryption] epoch_stale recovery: ensureChannelReady threw recoverable error, continuing to replay/rejoin', {
+        cid: e2eeGroupId,
+        code: (err as { code?: string })?.code || (err as Error)?.message || String(err),
+        local_epoch: this.getEpoch(e2eeGroupId),
+        server_epoch: serverEpoch,
+      });
+    }
 
     let localEpoch = this.getEpoch(e2eeGroupId);
     if (hasCaughtUp(localEpoch)) return localEpoch;
@@ -17554,13 +18523,51 @@ export class EncryptionManager<ErmisChatGenerics extends ExtendableGenerics = De
       replay_cursor: replayCursor,
     });
     assertCurrent();
-    await this._syncChannelFromCursor(e2eeGroupId, replayCursor, 100); assertCurrent();
+    let replayError: unknown;
+    try {
+      await this._syncChannelFromCursor(e2eeGroupId, replayCursor, 100); assertCurrent();
+    } catch (err) {
+      assertCurrent();
+      if (isFatalRecoveryError(err)) throw err;
+      replayError = err;
+      sdkLog('warn', '[Encryption] epoch_stale recovery: replay threw recoverable error, falling through to retained rejoin', {
+        cid: e2eeGroupId,
+        code: (err as { code?: string })?.code || (err as Error)?.message || String(err),
+        local_epoch: this.getEpoch(e2eeGroupId),
+        server_epoch: serverEpoch,
+      });
+    }
 
     localEpoch = this.getEpoch(e2eeGroupId);
     if (hasCaughtUp(localEpoch)) return localEpoch;
 
+    // Before falling back to external/retained rejoin, check if a stale pre-kick local group
+    // was superseded by a newer re-invite membership; reconciling the canonical tombstone lets
+    // us join cleanly via textbook Welcome (0 external joins).
+    const staleMarker = this._groupGenerations.get(e2eeGroupId);
+    const activeMembershipCreatedAt = activeScopeChannel?.state?.membership?.created_at;
+    const isReaddSupersedingStaleGroup =
+      this.groups.has(e2eeGroupId) &&
+      staleMarker?.status === 'active' &&
+      typeof staleMarker.welcome_created_at === 'string' &&
+      typeof activeMembershipCreatedAt === 'string' &&
+      compareRfc3339Cursor(activeMembershipCreatedAt, staleMarker.welcome_created_at) > 0;
+    if (isReaddSupersedingStaleGroup) {
+      try {
+        await this.reconcileReaddOnInviteAccepted(syncChannelType, syncChannelId, e2eeGroupId); assertCurrent();
+      } catch (err) {
+        assertCurrent();
+        if (isFatalRecoveryError(err)) throw err;
+      }
+      localEpoch = this.getEpoch(e2eeGroupId);
+      if (hasCaughtUp(localEpoch)) return localEpoch;
+    }
+
     let rejoinError: unknown;
-    if (serverEpoch !== undefined && localEpoch < serverEpoch) {
+    const shouldRejoin =
+      (serverEpoch !== undefined && localEpoch < serverEpoch) ||
+      ((replayError !== undefined || ensureError !== undefined) && localEpoch <= startingEpoch);
+    if (shouldRejoin) {
       sdkLog('warn', '[Encryption] epoch_stale recovery: replay stayed behind, rejoining latest group', {
         cid: e2eeGroupId,
         local_epoch: localEpoch,
@@ -17579,7 +18586,7 @@ export class EncryptionManager<ErmisChatGenerics extends ExtendableGenerics = De
       `[Encryption] Could not recover stale group for ${e2eeGroupId}: local epoch ${localEpoch}` +
         (serverEpoch !== undefined ? `, server epoch ${serverEpoch}` : ''),
     ) as Error & { cause?: unknown };
-    recoveryError.cause = rejoinError || staleError;
+    recoveryError.cause = rejoinError || replayError || ensureError || staleError;
     throw recoveryError;
   }
 
@@ -17905,7 +18912,16 @@ export class EncryptionManager<ErmisChatGenerics extends ExtendableGenerics = De
     assertScope();
     const decrypted: StoredMessage[] = [], buffered: unknown[] = [];
     let expectedRecoveryFailures = 0, decryptFailures = 0, missingGroupCount = 0, consumedCount = 0;
-    const sorted = structuredClone(encryptedMessages).sort((a, b) => new Date(a.created_at).getTime() - new Date(b.created_at).getTime());
+    const sorted = structuredClone(encryptedMessages).sort((a, b) => {
+      const cidA = (typeof a.cid === 'string' && a.cid) || cid;
+      const cidB = (typeof b.cid === 'string' && b.cid) || cid;
+      if (cidA === cidB) {
+        const seqA = extractCanonicalMsgSeq(a);
+        const seqB = extractCanonicalMsgSeq(b);
+        if (seqA !== null && seqB !== null && seqA !== seqB) return seqA - seqB;
+      }
+      return new Date(a.created_at).getTime() - new Date(b.created_at).getTime();
+    });
 
     // Tier-1 batch fast path: when receiving multiple messages for the same active MLS group,
     // process them in a single WASM provider clone + single atomic IndexedDB transaction.
@@ -17958,6 +18974,11 @@ export class EncryptionManager<ErmisChatGenerics extends ExtendableGenerics = De
             if (batchStored && batchStored.length === prepared.length) {
               for (let i = 0; i < prepared.length; i++) {
                 this._decryptedMsgIds.add(this._messageVersionKey(prepared[i].msg));
+                this._realtimeGapGate?.recordContiguousSeq(
+                  prepared[i].routeCid,
+                  prepared[i].groupCid,
+                  extractCanonicalMsgSeq(prepared[i].msg),
+                );
                 await this._clearRepairIssue(prepared[i].routeCid, prepared[i].msg); assertScope();
                 decrypted.push(batchStored[i]);
               }
@@ -17992,6 +19013,7 @@ export class EncryptionManager<ErmisChatGenerics extends ExtendableGenerics = De
       const existing = await storage.loadMessage(msg.id); assertScope();
       if (this._isSupersededApplicationProjection(existing, routeCid, msg)) {
         this._decryptedMsgIds.add(this._messageVersionKey(msg));
+        this._realtimeGapGate?.recordContiguousSeq(routeCid, groupCid, extractCanonicalMsgSeq(msg));
         await this._clearRepairIssue(routeCid, msg); assertScope();
         decrypted.push(existing!);
         continue;
@@ -18003,11 +19025,13 @@ export class EncryptionManager<ErmisChatGenerics extends ExtendableGenerics = De
       }
       if (cacheMatches && !existing!.mls_ciphertext_hash) {
         // Display compatibility for old rows; never treat this as an atomic provider proof.
+        this._realtimeGapGate?.recordContiguousSeq(routeCid, groupCid, extractCanonicalMsgSeq(msg));
         decrypted.push(existing!); await this._clearRepairIssue(routeCid, msg); assertScope(); continue;
       }
       try {
         const stored = await this._receiveApplicationCheckpoint(routeCid, groupCid, msg, retainedZero ? 0 : undefined); assertScope();
         this._decryptedMsgIds.add(this._messageVersionKey(msg));
+        this._realtimeGapGate?.recordContiguousSeq(routeCid, groupCid, extractCanonicalMsgSeq(msg));
         await this._clearRepairIssue(routeCid, msg); assertScope();
         decrypted.push(stored);
       } catch (error) {
@@ -18016,10 +19040,20 @@ export class EncryptionManager<ErmisChatGenerics extends ExtendableGenerics = De
         assertScope();
         this._decryptedMsgIds.delete(this._messageVersionKey(msg));
         const errorText = (error as Error).message || '';
-        if (this._isForwardSecrecyConsumedError(errorText)) {
+        const localEpoch = this._safeGroupEpoch(group);
+        if (await this._trySameEpochLkgSelfRescue(groupCid, routeCid, msg, localEpoch, errorText)) {
+          assertScope();
+          buffered.push(msg);
+          expectedRecoveryFailures += 1;
+        } else if (this._isForwardSecrecyConsumedError(errorText) || this._isPastEpochTerminalDecryptError(localEpoch, msg, errorText)) {
           // Terminal past-key / consumed ciphertext: record repair issue for archive recovery
           // but do NOT re-buffer forever in pending snapshots so sync/cursor stays unblocked.
           consumedCount += 1; await this._recordRepairIssue(routeCid, msg, 'forward_secrecy_consumed', false);
+          sdkLog('warn', '[MLS] terminal_quarantined', {
+            scope: groupCid,
+            count: 1,
+            reason: 'past_epoch_or_consumed',
+          });
         } else if (this._isExpectedRecoverableDecryptFailure(group, msg, errorText)) {
           buffered.push(msg);
           expectedRecoveryFailures += 1; await this._recordRepairIssue(routeCid, msg, 'decrypt_error', false);
@@ -18093,6 +19127,16 @@ export class EncryptionManager<ErmisChatGenerics extends ExtendableGenerics = De
     this._pendingMutationReconcileTimers.clear();
     for (const timer of this._pendingSendReconcileTimers.values()) clearTimeout(timer);
     this._pendingSendReconcileTimers.clear();
+    if (this._lkgBackupTrailingTimer) clearTimeout(this._lkgBackupTrailingTimer);
+    this._lkgBackupTrailingTimer = null;
+    this._lkgBackupPendingTrigger = null;
+    for (const timer of this._gapSyncRetryTimers.values()) clearTimeout(timer);
+    this._gapSyncRetryTimers.clear();
+    this._gapSyncPendingReasons.clear();
+    this._realtimeGapGate?.destroy();
+    this._realtimeGapGate = null;
+    this._gapSyncInFlight.clear();
+    this._lkgSelfRescueAttemptedEpoch.clear();
     this._welcomeHistorySubscription?.unsubscribe(); this._welcomeHistorySubscription = null; this._welcomeHistoryCadenceScope = []; this._welcomeHistoryNextAt = 0;
     this._initialIdentityBase = undefined;
     const groups = Array.from(this.groups.values());

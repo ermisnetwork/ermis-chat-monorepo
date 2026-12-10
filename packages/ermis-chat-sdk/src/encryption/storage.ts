@@ -55,6 +55,20 @@ import type {
   WebReceiveCheckpointRecord,
   WebReceiveRollbackResult,
 } from './receive_checkpoint';
+import {
+  isValidLkgProviderBackupRecord,
+  lkgProviderBackupKey,
+  lkgProviderBackupStagingKey,
+  matchesLkgOwnerFence,
+  normalizeBackendOrigin,
+  verifyLkgProviderChecksum,
+  verifyLkgProviderChecksumAsync,
+} from './lkg_provider_backup';
+import type {
+  LkgProviderBackupRecord,
+  LkgProviderOwnerFence,
+  LkgProviderRollbackResult,
+} from './lkg_provider_backup';
 import {validateExternalJoinRejection} from './external_join_receipt';
 import type {ExternalJoinWorkBase, ExternalJoinWorkChange} from './external_join_work';
 import {externalWelcomePrefix, externalWelcomeKey, nextExternalJoinWorkBase, validateExternalJoinReadyBase} from './external_join_work';
@@ -244,6 +258,7 @@ export class IndexedDBEncryptionStorage implements EncryptionStorageAdapter {
   readonly mlsMutationCheckpointVersion = 1 as const;
   readonly mlsMutationSettlementVersion = 1 as const;
   private dbPromise: Promise<IDBDatabase> | null = null;
+  private _lkgSaveChains = new Map<string, Promise<unknown>>();
   private _storageScopeRevision: object = {};
   get storageScopeRevision(): unknown { return this._storageScopeRevision; }
   private _welcomeHistoryListeners = new Map<string, {listeners: Set<() => void>; channel: BroadcastChannel | null}>();
@@ -1868,6 +1883,212 @@ export class IndexedDBEncryptionStorage implements EncryptionStorageAdapter {
       tx.oncomplete = () => resolve(outcome);
       tx.onerror = () => reject(tx.error || new Error('Failed to rollback receive checkpoint'));
       tx.onabort = () => reject(tx.error || new Error('Receive checkpoint rollback aborted'));
+    });
+  }
+
+  // ---- Rolling Last-Known-Good (LKG) Provider Backup (SHA-256 + Owner-Fence) ----
+
+  /**
+   * Atomically stages, readback-verifies (SHA-256 + byte length), and promotes a rolling
+   * LKG provider backup. Existing valid LKG is never overwritten unless staging readback
+   * verification passes.
+   */
+  async saveLkgProviderBackup(record: LkgProviderBackupRecord): Promise<boolean> {
+    if (!isValidLkgProviderBackupRecord(record) || !(await verifyLkgProviderChecksumAsync(record))) {
+      return false;
+    }
+    const userId = record.owner.user_id;
+    const deviceId = record.owner.device_id;
+    const activeKey = lkgProviderBackupKey(userId, deviceId);
+    const stagingKey = lkgProviderBackupStagingKey(userId, deviceId);
+    const prevChain = this._lkgSaveChains.get(activeKey) ?? Promise.resolve();
+    const run = prevChain
+      .catch(() => undefined)
+      .then(async (): Promise<boolean> => {
+        const normalizedRecord: LkgProviderBackupRecord = {
+          ...record,
+          owner: {
+            ...record.owner,
+            backend_origin: normalizeBackendOrigin(record.owner.backend_origin),
+          },
+          provider_bytes: new Uint8Array(record.provider_bytes),
+          sync_cursors: { ...record.sync_cursors },
+        };
+        const db = await this.openDB();
+
+        // Step 1: write candidate to staging slot without touching active LKG.
+        await new Promise<void>((resolve, reject) => {
+          const tx = db.transaction(STORE_META, 'readwrite');
+          tx.objectStore(STORE_META).put(normalizedRecord, stagingKey);
+          tx.oncomplete = () => resolve();
+          tx.onerror = () => reject(tx.error || new Error('Failed to stage LKG provider backup'));
+          tx.onabort = () => reject(tx.error || new Error('LKG provider backup staging aborted'));
+        });
+
+        // Step 2: read back staging slot & verify SHA-256 checksum + owner-fence off main thread before promoting.
+        const staged = await new Promise<unknown>((resolve, reject) => {
+          const tx = db.transaction(STORE_META, 'readonly');
+          const req = tx.objectStore(STORE_META).get(stagingKey);
+          tx.oncomplete = () => resolve(req.result ?? null);
+          tx.onerror = () => reject(tx.error || new Error('Failed to verify staged LKG provider backup'));
+          tx.onabort = () => reject(tx.error || new Error('Staged LKG provider backup verification aborted'));
+        });
+        if (
+          !isValidLkgProviderBackupRecord(staged) ||
+          staged.provider_sha256 !== normalizedRecord.provider_sha256 ||
+          staged.provider_bytes.byteLength !== normalizedRecord.provider_bytes.byteLength ||
+          !matchesLkgOwnerFence(staged.owner, normalizedRecord.owner) ||
+          !(await verifyLkgProviderChecksumAsync(staged))
+        ) {
+          return false;
+        }
+
+        // Step 3: promote verified staging record atomically to active LKG slot & clear staging.
+        await new Promise<void>((resolve, reject) => {
+          const tx = db.transaction(STORE_META, 'readwrite'), meta = tx.objectStore(STORE_META);
+          meta.put(staged, activeKey);
+          meta.delete(stagingKey);
+          tx.oncomplete = () => resolve();
+          tx.onerror = () => reject(tx.error || new Error('Failed to promote LKG provider backup'));
+          tx.onabort = () => reject(tx.error || new Error('LKG provider backup promotion aborted'));
+        });
+
+        // Step 4: read back promoted active slot & verify checksum.
+        const promoted = await this.loadLkgProviderBackup(userId, deviceId);
+        return (
+          promoted !== null &&
+          promoted.provider_sha256 === normalizedRecord.provider_sha256 &&
+          promoted.provider_bytes.byteLength === normalizedRecord.provider_bytes.byteLength &&
+          (await verifyLkgProviderChecksumAsync(promoted))
+        );
+      });
+    this._lkgSaveChains.set(activeKey, run);
+    try {
+      return await run;
+    } finally {
+      if (this._lkgSaveChains.get(activeKey) === run) {
+        this._lkgSaveChains.delete(activeKey);
+      }
+    }
+  }
+
+  async loadLkgProviderBackup(userId: string, deviceId: string): Promise<LkgProviderBackupRecord | null> {
+    if (!userId || !deviceId) return null;
+    const db = await this.openDB();
+    return new Promise<LkgProviderBackupRecord | null>((resolve, reject) => {
+      const tx = db.transaction(STORE_META, 'readonly');
+      const req = tx.objectStore(STORE_META).get(lkgProviderBackupKey(userId, deviceId));
+      tx.oncomplete = () => {
+        const value = req.result;
+        if (!isValidLkgProviderBackupRecord(value)) {
+          resolve(null);
+          return;
+        }
+        resolve(value);
+      };
+      tx.onerror = () => reject(tx.error || new Error('Failed to read LKG provider backup'));
+      tx.onabort = () => reject(tx.error || new Error('LKG provider backup read aborted'));
+    });
+  }
+
+  /**
+   * Atomically rolls primary provider state + scope sync cursors back to the verified LKG backup
+   * ONLY IF owner-fence, SHA-256 checksum, AND global `outbound_fence` all verify cleanly.
+   */
+  async rollbackToLkgProviderBackup(
+    expectedOwner: LkgProviderOwnerFence,
+  ): Promise<LkgProviderRollbackResult> {
+    const userId = expectedOwner.user_id;
+    const deviceId = expectedOwner.device_id;
+    if (!userId || !deviceId) {
+      return { rolledBack: false, reason: 'owner_fence_mismatch' };
+    }
+    // Wait for any in-flight serialized LKG save on this key to settle, then pre-verify
+    // the SHA-256 checksum off the main thread via WebCrypto before opening the write tx.
+    const activeKey = lkgProviderBackupKey(userId, deviceId);
+    const pendingSave = this._lkgSaveChains.get(activeKey);
+    if (pendingSave) {
+      await pendingSave.catch(() => undefined);
+    }
+    const db = await this.openDB();
+    const preRead = await new Promise<unknown>((resolve, reject) => {
+      const tx = db.transaction(STORE_META, 'readonly');
+      const req = tx.objectStore(STORE_META).get(activeKey);
+      tx.oncomplete = () => resolve(req.result ?? null);
+      tx.onerror = () => reject(tx.error || new Error('Failed to read LKG provider backup for rollback'));
+      tx.onabort = () => reject(tx.error || new Error('LKG provider backup read aborted'));
+    });
+    if (!preRead) {
+      return { rolledBack: false, reason: 'no_backup' };
+    }
+    if (!isValidLkgProviderBackupRecord(preRead)) {
+      return { rolledBack: false, reason: 'invalid_backup' };
+    }
+    if (!matchesLkgOwnerFence(preRead.owner, expectedOwner)) {
+      return { rolledBack: false, reason: 'owner_fence_mismatch' };
+    }
+    if (!(await verifyLkgProviderChecksumAsync(preRead))) {
+      return { rolledBack: false, reason: 'checksum_mismatch' };
+    }
+    const verifiedSha = preRead.provider_sha256;
+    const verifiedLen = preRead.provider_bytes.byteLength;
+    const verifiedSavedAt = preRead.saved_at;
+    return new Promise<LkgProviderRollbackResult>((resolve, reject) => {
+      const tx = db.transaction(STORE_META, 'readwrite'), meta = tx.objectStore(STORE_META);
+      const lkgReq = meta.get(activeKey);
+      const fenceReq = meta.get(receiveGlobalOutboundFenceKey(userId, deviceId));
+      let pending = 2;
+      let outcome: LkgProviderRollbackResult = { rolledBack: false, reason: 'no_backup' };
+      const onReady = () => {
+        if (--pending > 0) return;
+        const record = lkgReq.result;
+        if (!record) {
+          outcome = { rolledBack: false, reason: 'no_backup' };
+          return;
+        }
+        if (!isValidLkgProviderBackupRecord(record)) {
+          outcome = { rolledBack: false, reason: 'invalid_backup' };
+          return;
+        }
+        if (!matchesLkgOwnerFence(record.owner, expectedOwner)) {
+          outcome = { rolledBack: false, reason: 'owner_fence_mismatch' };
+          return;
+        }
+        // If record mutated between pre-read and write tx, fall back to sync checksum check.
+        const unchangedSinceAsyncVerify =
+          record.provider_sha256 === verifiedSha &&
+          record.provider_bytes.byteLength === verifiedLen &&
+          record.saved_at === verifiedSavedAt;
+        if (!unchangedSinceAsyncVerify && !verifyLkgProviderChecksum(record)) {
+          outcome = { rolledBack: false, reason: 'checksum_mismatch' };
+          return;
+        }
+        const currentGlobalFence = readNumericFence(fenceReq.result);
+        if (currentGlobalFence !== record.outbound_fence) {
+          outcome = { rolledBack: false, reason: 'outbound_fence_advanced' };
+          return;
+        }
+        const restoredBytes = new Uint8Array(record.provider_bytes);
+        const nextRevision = randomId();
+        meta.put(restoredBytes, `provider:${userId}:${deviceId}`);
+        meta.put(nextRevision, `provider_revision:${userId}:${deviceId}`);
+        for (const [scopeCid, cursor] of Object.entries(record.sync_cursors)) {
+          meta.put({ ...cursor }, `${SCOPE_SYNC_PREFIX}${scopeCid}`);
+        }
+        outcome = {
+          rolledBack: true,
+          provider_bytes: restoredBytes,
+          provider_revision: nextRevision,
+          sync_cursors: { ...record.sync_cursors },
+          trigger: record.trigger,
+          saved_at: record.saved_at,
+        };
+      };
+      lkgReq.onsuccess = onReady;
+      fenceReq.onsuccess = onReady;
+      tx.oncomplete = () => resolve(outcome);
+      tx.onerror = () => reject(tx.error || new Error('Failed to rollback LKG provider backup'));
+      tx.onabort = () => reject(tx.error || new Error('LKG provider backup rollback aborted'));
     });
   }
 
@@ -4417,6 +4638,11 @@ export class IndexedDBEncryptionStorage implements EncryptionStorageAdapter {
           if (checkpoint.readiness) meta.put(checkpoint.readiness, readinessKey);
           else meta.delete(readinessKey);
         }
+        if (checkpoint.external_join_receipt !== undefined) {
+          const receiptKey = `${EXTERNAL_RECEIPT_PREFIX}${checkpoint.cid}`;
+          if (checkpoint.external_join_receipt) meta.put(checkpoint.external_join_receipt, receiptKey);
+          else meta.delete(receiptKey);
+        }
         }, error => { failure = error; });
         if (checkpoint.expected_mutation) {
           const priorMarker = tx.objectStore(STORE_GROUPS).get(checkpoint.cid);
@@ -4448,11 +4674,13 @@ export class IndexedDBEncryptionStorage implements EncryptionStorageAdapter {
       const marker = tx.objectStore(STORE_GROUPS).get(submitted.cid);
       const pending = meta.get(`${MLS_MUTATION_PREFIX}${submitted.cid}`);
       const readiness = submitted.readiness === undefined ? null : meta.get(`${EXTERNAL_JOIN_READINESS_PREFIX}${submitted.cid}`);
+      const receipt = submitted.external_join_receipt === undefined ? null : meta.get(`${EXTERNAL_RECEIPT_PREFIX}${submitted.cid}`);
       tx.oncomplete = () => resolve(sameSyncCheckpointValue(bytes.result, submitted.provider_bytes) &&
         revision.result === submitted.provider_write_guard!.next_revision &&
         sameSyncCheckpointValue(marker.result || null, submitted.marker) &&
         sameSyncCheckpointValue(pending.result || null, submitted.pending) &&
-        (!readiness || sameSyncCheckpointValue(readiness.result || null, submitted.readiness)));
+        (!readiness || sameSyncCheckpointValue(readiness.result || null, submitted.readiness)) &&
+        (!receipt || sameSyncCheckpointValue(receipt.result || null, submitted.external_join_receipt)));
       tx.onerror = () => reject(tx.error || new Error('MLS mutation readback failed'));
       tx.onabort = () => reject(tx.error || new Error('MLS mutation readback aborted'));
     });

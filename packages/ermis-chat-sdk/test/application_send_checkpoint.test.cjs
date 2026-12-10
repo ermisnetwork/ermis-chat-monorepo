@@ -703,7 +703,7 @@ test('late sealed ciphertext beyond the real WASM skipped-key window fails witho
  try{
   const g=f.m.getGroup(f.cid),bundle=g.add_members(f.m.provider,f.m.identity,[bi.key_package_typed(bp)]);g.merge_pending_commit(f.m.provider);g.save_state(f.m.provider);f.m._groupGenerations.set(f.cid,{...f.m._groupGenerations.get(f.cid),current_epoch:Number(g.epoch())});await f.m._writeMlsMutation(f.cid,null);peer=f.w.Group.join(bp,bundle.welcome,g.export_ratchet_tree());
   const sender=f.m.getGroup(f.cid),old=sender.create_message(f.m.provider,f.m.identity,new TextEncoder().encode('old fixture'));
-  for(let n=0;n<16;n++){const next=sender.create_message(f.m.provider,f.m.identity,new TextEncoder().encode('new fixture'));peer.process_application_message(bp,next,undefined);}
+  for(let n=0;n<135;n++){const next=sender.create_message(f.m.provider,f.m.identity,new TextEncoder().encode('new fixture'));peer.process_application_message(bp,next,undefined);}
   assert.equal(Number(peer.epoch()),Number(sender.epoch()));
   assert.throws(()=>peer.process_application_message(bp,old,undefined),e=>/TooDistantInThePast|NoPastEpochData|Generation is too old/.test(String(e)));
  }finally{peer?.free();bi.free();bp.free();await f.close();}

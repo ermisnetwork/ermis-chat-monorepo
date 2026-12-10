@@ -36,5 +36,8 @@ export * from './external_candidate_scan';
 export * from './welcome_work';
 
 export * from './welcome_history';
+export * from './lkg_provider_backup';
+export * from './realtime_gap_gate';
+export * from './mls_errors';
 
 export type {ChannelE2ee,RecoveryContinuationRequest,RecoveryContinuationResponse} from "./channel_recovery";

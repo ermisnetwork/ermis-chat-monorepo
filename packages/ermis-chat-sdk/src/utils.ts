@@ -289,11 +289,57 @@ export function addToMessageList<ErmisChatGenerics extends ExtendableGenerics = 
     return 0;
   };
 
-  const messageSort = getSortValue(message);
-  const messageIsNewest = getSortValue(messageArr[messageArrayLength - 1]) < messageSort;
+  const getCanonicalSeq = (msg: any): number => {
+    const raw = msg?.msg_seq;
+    const seq = typeof raw === 'number' ? raw : typeof raw === 'string' && /^\d+$/.test(raw) ? Number(raw) : 0;
+    return Number.isSafeInteger(seq) && seq > 0 ? seq : 0;
+  };
+
+  // Canonical server `msg_seq` is the authoritative timeline total order when both messages carry it.
+  // Falling back to timestamp handles optimistic (`sending`) and legacy messages without `msg_seq`.
+  const compareMessages = (a: any, b: any): number => {
+    if (sortBy === 'created_at') {
+      const seqA = getCanonicalSeq(a);
+      const seqB = getCanonicalSeq(b);
+      if (seqA > 0 && seqB > 0 && seqA !== seqB) {
+        return seqA - seqB;
+      }
+    }
+    return getSortValue(a) - getSortValue(b);
+  };
+
+  // Check if message already exists when not pre-filtered by timestampChanged.
+  // If merging gives the message a canonical `msg_seq` or changes its relative order against neighbors,
+  // re-insert it in sorted position so optimistic-then-confirmed sends never invert against concurrent peers.
+  let reinsertExisting = false;
+  if (!timestampChanged && message.id) {
+    const existingIdx = messageArr.findIndex((m) => m.id === message.id);
+    if (existingIdx >= 0) {
+      const merged = mergeMessage(messageArr[existingIdx], message);
+      const outOfOrderWithPrev = existingIdx > 0 && compareMessages(messageArr[existingIdx - 1], merged) > 0;
+      const outOfOrderWithNext =
+        existingIdx < messageArr.length - 1 && compareMessages(merged, messageArr[existingIdx + 1]) > 0;
+      if (!outOfOrderWithPrev && !outOfOrderWithNext) {
+        const copy = [...messageArr];
+        copy[existingIdx] = merged;
+        return copy;
+      }
+      // Remove and re-insert in canonical order below.
+      messageArr = messageArr.filter((_, idx) => idx !== existingIdx);
+      message = merged;
+      reinsertExisting = true;
+      if (messageArr.length === 0) {
+        return [message];
+      }
+    }
+  }
+
+  const currentLength = messageArr.length;
+  const shouldInsert = addMessageToList || reinsertExisting;
+  const messageIsNewest = compareMessages(messageArr[currentLength - 1], message) < 0;
 
   // if message is newer than last item in the list concat and return unless it's an update or deletion
-  if (messageIsNewest && addMessageToList) {
+  if (messageIsNewest && shouldInsert) {
     return messageArr.concat(message);
   } else if (messageIsNewest) {
     return [...messageArr];
@@ -302,37 +348,17 @@ export function addToMessageList<ErmisChatGenerics extends ExtendableGenerics = 
   // find the closest index to push the new message
   let left = 0;
   let middle = 0;
-  let right = messageArrayLength - 1;
+  let right = currentLength - 1;
   while (left <= right) {
     middle = Math.floor((right + left) / 2);
-    if (getSortValue(messageArr[middle]) <= messageSort) left = middle + 1;
+    if (compareMessages(messageArr[middle], message) <= 0) left = middle + 1;
     else right = middle - 1;
-  }
-
-  // message already exists and not filtered due to timestampChanged, update and return
-  if (!timestampChanged && message.id) {
-    if (messageArr[left] && message.id === messageArr[left].id) {
-      messageArr[left] = mergeMessage(messageArr[left], message);
-      return [...messageArr];
-    }
-
-    if (messageArr[left - 1] && message.id === messageArr[left - 1].id) {
-      messageArr[left - 1] = mergeMessage(messageArr[left - 1], message);
-      return [...messageArr];
-    }
-
-    // Fallback: linear scan when binary search position doesn't match
-    // (handles timestamp collisions or precision differences)
-    const existingIdx = messageArr.findIndex((m) => m.id === message.id);
-    if (existingIdx >= 0) {
-      messageArr[existingIdx] = mergeMessage(messageArr[existingIdx], message);
-      return [...messageArr];
-    }
   }
 
   // Do not add updated or deleted messages to the list if they do not already exist
   // or have a timestamp change.
-  if (addMessageToList) {
+  if (shouldInsert) {
+    messageArr = [...messageArr];
     messageArr.splice(left, 0, message);
   }
 

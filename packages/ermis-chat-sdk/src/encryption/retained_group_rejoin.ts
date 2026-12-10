@@ -1,7 +1,7 @@
 import {sha256Hex} from './sha256';
 import {validateMlsAcceptanceContext} from './acceptance_context';
 /** Owner-triggered rejoin with a durable candidate and retained local state. */
-import type { EncryptionStorageAdapter, ExternalJoinReadinessState, GetGroupInfoResponse,
+import type { EncryptionStorageAdapter, ExternalJoinReadinessState, ExternalJoinReceipt, GetGroupInfoResponse,
   MlsGroupGenerationMarker, MlsMutationCheckpoint, PendingMlsMutation } from './types';
 import type { OwnCommitProtocol } from './own_commit_replay';
 type Wasm = typeof import('./wasm/openmls_wasm');
@@ -9,6 +9,7 @@ type Provider = import('./wasm/openmls_wasm').Provider;
 type Group = import('./wasm/openmls_wasm').Group;
 
 export interface RetainedRejoinMutation extends PendingMlsMutation {
+  accepted_receipt?: ExternalJoinReceipt;
   retained_rejoin: { version: 1; provider_before: Uint8Array; marker_before: MlsGroupGenerationMarker;
     readiness_before: ExternalJoinReadinessState | null };
 }
@@ -66,10 +67,13 @@ export class RetainedGroupRejoin {
   }
   private async write(base: RetainedProviderBase, cid: string, provider: Provider, group: Group,
     marker: MlsGroupGenerationMarker, pending: RetainedRejoinMutation | null,
-    readiness?: ExternalJoinReadinessState | null): Promise<RetainedProviderBase> {
+    readiness?: ExternalJoinReadinessState | null,
+    externalJoinReceipt?: ExternalJoinReceipt | null): Promise<RetainedProviderBase> {
     this.c.assertCurrent();
-    const installed = await this.c.persistCheckpoint({ user_id: this.c.userId, device_id: this.c.deviceId,
-      cid, provider_bytes: provider.to_bytes(), marker, pending, readiness }, base,
+    const checkpoint: MlsMutationCheckpoint = { user_id: this.c.userId, device_id: this.c.deviceId,
+      cid, provider_bytes: provider.to_bytes(), marker, pending, readiness,
+      ...(externalJoinReceipt !== undefined ? { external_join_receipt: externalJoinReceipt } : {}) };
+    const installed = await this.c.persistCheckpoint(checkpoint, base,
       {cid, provider, group, marker, pending});
     this.c.assertCurrent();
     return installed;
@@ -145,6 +149,7 @@ export class RetainedGroupRejoin {
     this.c.assertBase(submittedBase);
     const pending = this.c.pending(cid);
     if (!isRetainedRejoinMutation(pending)) throw new Error('Retained rejoin journal unavailable');
+    let validatedReceipt: ExternalJoinReceipt | undefined = pending.accepted_receipt;
     if (!pending.accepted) {
       const body = pending.request.body;
       if (typeof body.operation_id !== 'string' || !(body.group_info instanceof Uint8Array)) {
@@ -173,10 +178,11 @@ export class RetainedGroupRejoin {
       }
       validateMlsAcceptanceContext(receipt.acceptance_context, {event_id: receipt.event_id, cid,
         group_generation: pending.group_generation, epoch: pending.expected_epoch + 1}, pending.commit);
+      validatedReceipt = structuredClone(receipt);
     }
-    return this.finish(pending);
+    return this.finish(pending, validatedReceipt);
   }
-  private async finish(pending: RetainedRejoinMutation): Promise<number> {
+  private async finish(pending: RetainedRejoinMutation, validatedReceipt?: ExternalJoinReceipt): Promise<number> {
     this.c.assertCurrent();
     const cid = pending.cid, marker = structuredClone(this.c.marker(cid));
     if (this.c.pending(cid) !== pending || !marker || marker.group_generation !== pending.group_generation ||
@@ -184,12 +190,14 @@ export class RetainedGroupRejoin {
     // Acceptance is immutable until its exact checkpoint has been verified.
     let accepted = pending;
     let acceptedSnapshot = JSON.stringify(pending);
+    const durableReceipt = validatedReceipt ?? pending.accepted_receipt;
     if (!pending.accepted) {
       const base = this.c.captureBase(), provider = this.c.wasm.Provider.from_bytes(base.bytes);
       let group: Group | undefined;
       try {
         group = this.load(provider, cid, marker);
         accepted = structuredClone(pending); accepted.accepted = true;
+        if (durableReceipt) accepted.accepted_receipt = structuredClone(durableReceipt);
         acceptedSnapshot = JSON.stringify(accepted);
         await this.write(base, cid, provider, group, marker, accepted);
       } catch (error) { this.dispose(provider, group); throw error; }
@@ -209,7 +217,7 @@ export class RetainedGroupRejoin {
       const finalMarker = { ...marker, current_epoch: epoch, updated_at: Date.now() };
       const readiness: ExternalJoinReadinessState = { cid, status: 'joined_external', reason: 'manual_external_join',
         first_decryptable_epoch: epoch, updated_at: Date.now() };
-      await this.write(base, cid, provider, group, finalMarker, null, readiness);
+      await this.write(base, cid, provider, group, finalMarker, null, readiness, durableReceipt);
       return epoch;
     } catch (error) {
       // Active accepted candidate and durable journal remain the restart boundary.

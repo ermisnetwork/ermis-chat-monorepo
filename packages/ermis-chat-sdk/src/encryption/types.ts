@@ -88,9 +88,13 @@ export interface StoredMessage {
 
 export interface PendingE2eeSnapshot {
   cid: string;
+  e2ee_group_id?: string;
   event_type: 'application' | 'message_updated';
   message_id: string;
+  msg_seq?: number;
   mls_epoch?: number;
+  ciphertext_hash?: string;
+  aad?: Record<string, unknown>;
   message: Record<string, unknown>;
   version: string;
   received_cursor?: string;
@@ -493,6 +497,8 @@ export interface MlsMutationCheckpoint {
   pending: PendingMlsMutation | null;
   /** When supplied, update join readiness in this same atomic checkpoint. */
   readiness?: ExternalJoinReadinessState | null;
+  /** When supplied, persist the validated external-join receipt atomically alongside readiness. */
+  external_join_receipt?: ExternalJoinReceipt | null;
 }
 
 /** Application-only ratchet and exact plaintext committed under one provider CAS. */
@@ -604,6 +610,10 @@ export interface EncryptionStorageAdapter {
   commitReceiveCheckpoint?(userId: string, deviceId: string): Promise<void>;
   pendingReceiveCheckpoint?(userId: string, deviceId: string): Promise<import('./receive_checkpoint').WebReceiveCheckpointMetadata | null>;
   rollbackReceiveCheckpointIfSafe?(userId: string, deviceId: string, expectedScopeCid?: string): Promise<import('./receive_checkpoint').WebReceiveRollbackResult>;
+  // ---- Rolling Last-Known-Good (LKG) Provider Backup (SHA-256 + Owner-Fence) ----
+  saveLkgProviderBackup?(record: import('./lkg_provider_backup').LkgProviderBackupRecord): Promise<boolean>;
+  loadLkgProviderBackup?(userId: string, deviceId: string): Promise<import('./lkg_provider_backup').LkgProviderBackupRecord | null>;
+  rollbackToLkgProviderBackup?(expectedOwner: import('./lkg_provider_backup').LkgProviderOwnerFence): Promise<import('./lkg_provider_backup').LkgProviderRollbackResult>;
   /** Optional on legacy adapters; ownership retirement is deferred without durable continuation. */
   readonly keyPackageOwnershipWorkVersion?: 1;
   loadKeyPackageOwnershipWorkBase?(userId: string, deviceId: string): Promise<import('./ownership_checkpoint').KeyPackageOwnershipWorkBase>;
