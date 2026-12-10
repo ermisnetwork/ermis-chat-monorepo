@@ -521,11 +521,13 @@ export class Channel<ErmisChatGenerics extends ExtendableGenerics = DefaultGener
   }
 
   restorePendingE2eeAttachmentUpload(record: PendingE2eeSendRecord): void {
-    if (
-      record.cid !== this.cid ||
-      !record.message_id ||
-      (!record.files?.length && !(record.unsealed_intent_version === 1 && record.payload && record.operation_kind !== 'update'))
-    ) {
+    const hasRestorablePresentation =
+      Boolean(record.files?.length) ||
+      Boolean(record.manifest?.length) ||
+      (record.operation_kind !== 'update' &&
+        ((record.unsealed_intent_version === 1 && Boolean(record.payload)) ||
+          (Boolean(record.mls_ciphertext) && (record.text !== undefined || Boolean(record.payload)))));
+    if (record.cid !== this.cid || !record.message_id || !hasRestorablePresentation) {
       return;
     }
 
@@ -552,8 +554,8 @@ export class Channel<ErmisChatGenerics extends ExtendableGenerics = DefaultGener
 
     const existing = this._findLocalMessageById(record.message_id);
     const restoredStatus =
-      record.status === 'failed_retryable'
-        ? existing?.status === 'failed_offline'
+      record.status === 'failed_retryable' || record.status === 'failed_terminal'
+        ? existing?.status === 'failed_offline' && record.status === 'failed_retryable'
           ? 'failed_offline'
           : 'error'
         : 'sending';
@@ -583,7 +585,7 @@ export class Channel<ErmisChatGenerics extends ExtendableGenerics = DefaultGener
     const optimisticMessage = {
       id: record.message_id,
       cid: record.cid,
-      text: record.text || '',
+      text: record.text ?? record.payload?.text ?? '',
       attachments: localAttachments.map((attachment, index) => ({
         ...attachment,
         upload_status: phase,
@@ -2404,9 +2406,31 @@ export class Channel<ErmisChatGenerics extends ExtendableGenerics = DefaultGener
             for (let i = 0; i < set.messages.length; i++) {
               const dec = hydratedById.get(set.messages[i]?.id) as any;
               if (dec && dec.content_type === 'standard') {
+                const existingMsg = set.messages[i];
+                const normalizedCreatedAt =
+                  dec.created_at instanceof Date
+                    ? dec.created_at
+                    : dec.created_at
+                      ? new Date(dec.created_at)
+                      : existingMsg.created_at;
+                const normalizedUpdatedAt =
+                  dec.updated_at instanceof Date
+                    ? dec.updated_at
+                    : dec.updated_at
+                      ? new Date(dec.updated_at)
+                      : existingMsg.updated_at;
+                const normalizedPinnedAt =
+                  dec.pinned_at instanceof Date
+                    ? dec.pinned_at
+                    : dec.pinned_at
+                      ? new Date(dec.pinned_at)
+                      : existingMsg.pinned_at;
                 set.messages[i] = {
-                  ...set.messages[i],
+                  ...existingMsg,
                   ...dec,
+                  created_at: normalizedCreatedAt,
+                  updated_at: normalizedUpdatedAt,
+                  pinned_at: normalizedPinnedAt,
                   content_type: 'standard',
                   e2ee_status: undefined,
                 };
@@ -2476,7 +2500,15 @@ export class Channel<ErmisChatGenerics extends ExtendableGenerics = DefaultGener
     const messageSlice = this.state.latestMessages.slice(min, max);
 
     // sort by pk desc
-    messageSlice.sort((a, b) => b.created_at.getTime() - a.created_at.getTime());
+    const toTimeMs = (value: unknown): number => {
+      if (value instanceof Date) return Number.isFinite(value.getTime()) ? value.getTime() : 0;
+      if (typeof value === 'string' || typeof value === 'number') {
+        const ms = new Date(value).getTime();
+        return Number.isFinite(ms) ? ms : 0;
+      }
+      return 0;
+    };
+    messageSlice.sort((a, b) => toTimeMs(b.created_at) - toTimeMs(a.created_at));
 
     return messageSlice[0];
   }
@@ -4604,8 +4636,8 @@ export class Channel<ErmisChatGenerics extends ExtendableGenerics = DefaultGener
         const protocolUser = encryptionMgrProto.userId;
         const protocolDevice = encryptionMgrProto.deviceId;
         const protocolOwner = encryptionMgrProto.captureHostSyncScope?.();
-        while (encryptionMgrProto.initialized && encryptionMgrProto.isSyncing()) {
-          await encryptionMgrProto.waitForSync();
+        while (encryptionMgrProto.initialized && (encryptionMgrProto.isSyncingScope?.(this.cid) ?? encryptionMgrProto.isSyncing())) {
+          await (encryptionMgrProto.waitForScopeSync?.(this.cid) ?? encryptionMgrProto.waitForSync());
         }
         if (!encryptionMgrProto.initialized || this.getClient().encryptionManager !== encryptionMgrProto ||
             encryptionMgrProto.userId !== protocolUser || encryptionMgrProto.deviceId !== protocolDevice) break;

@@ -108,8 +108,9 @@ export class SessionReadinessProgress {
     if (!this.fetching || ticket !== this.ticket) return;
     channels = new Map([...channels].filter(([cid]) => !this.excludedDuringInventory.has(cid)));
     this.excludedDuringInventory.clear();
-    if (this.channels && (this.channels.size !== channels.size ||
-      [...channels].some(([cid, scope]) => this.channels!.get(cid) !== scope))) this.cycle = `session-readiness-${++serial}`;
+    const wasDone = !this.inventoryFailed && this.channels !== undefined && this.ready === this.channels.size;
+    const channelsChanged = Boolean(this.channels && (this.channels.size !== channels.size ||
+      [...channels].some(([cid, scope]) => this.channels!.get(cid) !== scope)));
     this.fetching = false; this.inventoryFailed = false; this.channels = new Map(channels); this.retryAction = retry;
     this.reverse.clear(); this.ready = 0; this.blocked = 0; this.failed = 0; this.encryptedBlocked = 0; this.settled = 0; this.standardSettled = 0;
     for (const [cid, scope] of channels) {
@@ -117,6 +118,8 @@ export class SessionReadinessProgress {
     }
     this.standardCount = [...this.reverse.keys()].filter(scope => scope.startsWith(STANDARD_CHANNEL_SCOPE)).length;
     for (const [scope, ids] of this.reverse) this.add(this.results.get(scope) || 'pending', ids.size, 1, scope.startsWith(STANDARD_CHANNEL_SCOPE));
+    const isStillDone = this.ready === this.channels.size;
+    if (channelsChanged && !(wasDone && isStillDone)) this.cycle = `session-readiness-${++serial}`;
     this.changed();
   }
   fail(ticket: number, retry: () => void): void {
@@ -140,6 +143,7 @@ export class SessionReadinessProgress {
   }
   include(cid: string, scope: string, initialResult?: SessionScopeResult): void {
     if (!this.channels || this.channels.has(cid)) return;
+    const wasDone = !this.fetching && !this.inventoryFailed && this.ready === this.channels.size;
     this.channels.set(cid, scope);
     const members = this.reverse.get(scope);
     const standard = scope.startsWith(STANDARD_CHANNEL_SCOPE);
@@ -157,7 +161,8 @@ export class SessionReadinessProgress {
       if (res !== 'pending') this.results.set(scope, res);
       this.add(res, 1, 1, standard);
     }
-    this.cycle = `session-readiness-${++serial}`;
+    const isStillDone = !this.fetching && !this.inventoryFailed && this.ready === this.channels.size;
+    if (!(wasDone && isStillDone)) this.cycle = `session-readiness-${++serial}`;
     this.changed(scope);
   }
   exclude(cid: string): void { this.remove([cid]); }

@@ -2343,11 +2343,18 @@ export class ErmisChat<ErmisChatGenerics extends ExtendableGenerics = DefaultGen
   /** Explicit navigation demand. UI render/cell/preview code never calls this. */
   prioritizeChannelReadiness(cid: string): void {
     const scope = this._captureAuthScope();
+    const initialIndex = sessionChannelIndex(this.activeChannels);
+    const immediateTarget = sessionApplicationInventory([cid], initialIndex, this.userID || '', false).get(cid)
+      || (this.activeChannels?.[cid]?.data?.e2ee_group_id as string | undefined)
+      || (this.activeChannels?.[cid]?.data?.parent_cid as string | undefined)
+      || cid;
+    this.encryptionManager?.setActivePriorityScope?.(immediateTarget);
     void this.waitForSessionEncryptionInitialization().then(async () => {
       scope.assertCurrent();
       const index = sessionChannelIndex(this.activeChannels);
       const target = sessionApplicationInventory([cid], index, this.userID || '', false).get(cid);
       if (!target) return;
+      this.encryptionManager?.setActivePriorityScope?.(target);
       const split = target.indexOf(':');
       await this.encryptionManager?.ensureChannelReady(target.slice(0, split), target.slice(split + 1), target, {source: 'open'});
     }).catch(() => { /* The session popup retains the real blocked/failed state. */ });

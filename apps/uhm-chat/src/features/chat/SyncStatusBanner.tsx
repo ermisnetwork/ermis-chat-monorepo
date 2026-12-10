@@ -15,8 +15,10 @@ export function SyncStatusBanner({ client, container, activeCid, activeEncrypted
   const [progress, setProgress] = useState<Progress | null>(null)
   const [dismissed, setDismissed] = useState<string | null>(null)
   const current = useRef<Progress | null>(null)
+  const presentedDoneCycle = useRef<string | null>(null)
+  const prevActiveCid = useRef<string | undefined>(activeCid)
   useEffect(() => {
-    setProgress(null); setDismissed(null); current.current = null
+    setProgress(null); setDismissed(null); current.current = null; presentedDoneCycle.current = null
     if (!client) return
     const receive = (event: any) => {
       if (event.status === 'idle') {
@@ -25,6 +27,14 @@ export function SyncStatusBanner({ client, container, activeCid, activeEncrypted
         return
       }
       if (typeof event.cycle_id !== 'string' || client.isSessionSyncProgressDismissed?.(event.cycle_id)) return
+      if (event.history_cid && presentedDoneCycle.current) {
+        const doneId = presentedDoneCycle.current
+        client.dismissSessionSyncProgress?.(doneId)
+        setDismissed(doneId)
+      }
+      if (event.status === 'done' && !event.history_cid) {
+        presentedDoneCycle.current = event.cycle_id
+      }
       current.current = event; setProgress(event)
     }
     const bootstrap = (event: any) => {
@@ -38,6 +48,15 @@ export function SyncStatusBanner({ client, container, activeCid, activeEncrypted
     const existing = client.getSessionSyncProgress?.(); if (existing) receive(existing)
     return () => { sub.unsubscribe(); warm.unsubscribe() }
   }, [client, client?.userID])
+  useEffect(() => {
+    if (prevActiveCid.current === activeCid) return
+    prevActiveCid.current = activeCid
+    const cur = current.current
+    if (cur?.status === 'done' && !cur.history_cid && presentedDoneCycle.current === cur.cycle_id) {
+      client?.dismissSessionSyncProgress?.(cur.cycle_id)
+      setDismissed(cur.cycle_id)
+    }
+  }, [activeCid, client])
   useEffect(() => {
     if (progress?.status !== 'done') return
     const id = progress.cycle_id

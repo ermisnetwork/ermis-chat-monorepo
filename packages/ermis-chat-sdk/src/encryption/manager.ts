@@ -898,6 +898,9 @@ export class EncryptionManager<ErmisChatGenerics extends ExtendableGenerics = De
   /** Sync state tracking — used to gate WS decryption during reconnect sync */
   private _syncing = false;
   private _syncPromise: Promise<void> | null = null;
+  private _cycleSyncedScopes = new Set<string>();
+  private _scopeSyncReadyWaiters = new Map<string, Set<() => void>>();
+  private _preSyncedForegroundCids: Set<string> | null = null;
   private _syncWorkPromise: Promise<void> | null = null;
   private _syncWorkScope: (() => void) | null = null;
   private _syncWorkGateResolve: (() => void) | null = null;
@@ -1190,7 +1193,7 @@ export class EncryptionManager<ErmisChatGenerics extends ExtendableGenerics = De
   }
   /** Hydration only reads public metadata. Crypto is evaluated on channel use. */
   observeChannelE2ee(value:unknown,authenticatedResponse=false):void {
-    const row=parseChannelE2ee(value);if(row){const previous=this._channelE2ee.get(row.cid);if(previous && previous.group_generation!==null && row.group_generation!==null && (row.group_generation<previous.group_generation || row.group_generation===previous.group_generation && previous.recovery && row.recovery && BigInt(row.recovery.revision)<BigInt(previous.recovery.revision)))return;this._channelE2ee.set(row.cid,row);if(authenticatedResponse){
+    const row=parseChannelE2ee(value);if(row){const previous=this._channelE2ee.get(row.cid);if(previous && previous.group_generation!==null && row.group_generation!==null && (row.group_generation<previous.group_generation || row.group_generation===previous.group_generation && previous.recovery && row.recovery && BigInt(row.recovery.revision)<BigInt(previous.recovery.revision)))return;const unchanged=previous!==undefined&&JSON.stringify(previous)===JSON.stringify(row);if(!unchanged)this._channelE2ee.set(row.cid,row);if(authenticatedResponse){
       if (previous && ((row.group_generation !== null && previous.group_generation !== null && row.group_generation > previous.group_generation) ||
           row.group_generation === previous.group_generation && ((row.epoch !== null && previous.epoch !== null && row.epoch > previous.epoch) ||
             row.recovery && previous.recovery && BigInt(row.recovery.revision) > BigInt(previous.recovery.revision)))) {
@@ -5054,8 +5057,24 @@ export class EncryptionManager<ErmisChatGenerics extends ExtendableGenerics = De
     }
 
     const states: Record<string, MlsRecoveryDiscoveryAppliedItem> = {};
-    for (let offset = 0; offset < uniqueCids.length; offset += MLS_RECOVERY_DISCOVERY_CHUNK_SIZE) {
-      const chunk = uniqueCids.slice(offset, offset + MLS_RECOVERY_DISCOVERY_CHUNK_SIZE);
+    const remainingCids = new Set(uniqueCids);
+    while (remainingCids.size > 0) {
+      const chunk: string[] = [];
+      const activeScope = this._activeHistoryScope;
+      if (activeScope && remainingCids.has(activeScope)) {
+        remainingCids.delete(activeScope);
+        chunk.push(activeScope);
+      }
+      const foregroundKeys = Array.from(this._foregroundReadiness.keys());
+      for (let i = foregroundKeys.length - 1; i >= 0 && chunk.length < MLS_RECOVERY_DISCOVERY_CHUNK_SIZE; i--) {
+        const fgCid = foregroundKeys[i];
+        if (remainingCids.delete(fgCid)) chunk.push(fgCid);
+      }
+      for (const cid of remainingCids) {
+        if (chunk.length >= MLS_RECOVERY_DISCOVERY_CHUNK_SIZE) break;
+        remainingCids.delete(cid);
+        chunk.push(cid);
+      }
       const requestedCids = new Set(chunk);
       try {
         const provider = this._activeProvider, revision = this._providerScopeRevision, durableRevision = this._providerDurableBase?.revision;
@@ -5228,10 +5247,17 @@ export class EncryptionManager<ErmisChatGenerics extends ExtendableGenerics = De
         }
       }
       let completed = 0;
+      const transientRetries = new Map<string, number>();
       while (continuation.pending.size) {
         assertScope();
-        const urgent = this._foregroundReadiness.keys().next().value as string | undefined;
-        const preferred = urgent && continuation.pending.has(urgent) && continuation.urgent < 2 ? urgent : undefined;
+        let requeued = false;
+        const activeWaiting = this._activeHistoryScope &&
+          this._foregroundReadiness.has(this._activeHistoryScope) &&
+          continuation.pending.has(this._activeHistoryScope)
+            ? this._activeHistoryScope
+            : undefined;
+        const urgent = activeWaiting || this._nextForegroundReadinessScope((cid) => continuation.pending.has(cid));
+        const preferred = urgent && (Boolean(activeWaiting) || continuation.urgent < 2) ? urgent : undefined;
         const next = preferred || continuation.pending.keys().next().value!;
         continuation.urgent = preferred ? continuation.urgent + 1 : 0;
         const channel = continuation.pending.get(next)!;
@@ -5341,6 +5367,15 @@ export class EncryptionManager<ErmisChatGenerics extends ExtendableGenerics = De
               assertScope();
             }
           }
+          if (options.prepareOnly && this._foregroundReadiness.has(channel.cid)) {
+            const singleScope = new Set([channel.cid]);
+            if (this._externalJoinCandidates.has(channel.cid)) {
+              await this._resumeExternalJoinCandidates(singleScope); assertScope();
+            }
+            if (this._pendingMlsMutations.has(channel.cid)) {
+              await this._resumePendingMlsMutations(singleScope); assertScope();
+            }
+          }
           let result = options.prepareOnly
             ? await this._prepareSessionChannelJoin(channel.channelType, channel.channelId, channel.cid)
             : await this.ensureChannelReady(channel.channelType, channel.channelId, channel.cid, {
@@ -5348,10 +5383,15 @@ export class EncryptionManager<ErmisChatGenerics extends ExtendableGenerics = De
             initialScopeSyncCompleted: options.scopeSyncedCids?.includes(channel.cid) === true ||
               options.source === 'foreground_continuation' && !!this._getCompletedSyncProgress(channel.cid),
           });
-          if (options.prepareOnly && result.error === 'session_batch_sync_pending' && this._foregroundReadiness.has(channel.cid)) {
+          if (options.prepareOnly && this._foregroundReadiness.has(channel.cid) &&
+              result.status !== 'ready' && (result.error === 'session_batch_sync_pending' || this.groups.has(channel.cid))) {
             // Only an explicit open may take a point catch-up ahead of the
             // remaining background joins, under the same admission owner.
             result = await this.ensureChannelReady(channel.channelType, channel.channelId, channel.cid, {source:'bootstrap'});
+          }
+          if (options.prepareOnly && result.status === 'ready') {
+            this._preSyncedForegroundCids?.add(channel.cid);
+            this._markCycleScopeSynced(channel.cid);
           }
           append(result);
           if (result.status === 'failed' || result.status === 'stale_group_info') {
@@ -5365,6 +5405,29 @@ export class EncryptionManager<ErmisChatGenerics extends ExtendableGenerics = De
           }
         } catch (err) {
           assertScope();
+          const errCode = (err as {code?: string} | null)?.code || '';
+          const errMsg = err instanceof Error ? err.message : String(err);
+          const isTransientProviderRace =
+            !this._providerPersistenceUncertain &&
+            (errCode === 'provider_checkpoint_conflict' ||
+              errCode === 'provider_mutation_busy' ||
+              errCode === 'recovery_scope_changed' ||
+              errMsg.includes('Provider checkpoint is unavailable'));
+          const retryCount = transientRetries.get(channel.cid) || 0;
+          if (isTransientProviderRace && retryCount < 3) {
+            transientRetries.set(channel.cid, retryCount + 1);
+            await this._providerMutationTail.catch(() => {});
+            assertScope();
+            if (!this._providerPersistenceUncertain) {
+              continuation.pending.set(channel.cid, channel);
+              requeued = true;
+              sdkLog('info', '[Encryption] Retrying channel bootstrap after concurrent provider mutation:', channel.cid, {
+                attempt: retryCount + 1,
+                code: errCode || 'provider_checkpoint_busy',
+              });
+              continue;
+            }
+          }
           this._scheduleScopeSyncRetry(err);
           failedCids.push(channel.cid);
           append({
@@ -5384,17 +5447,19 @@ export class EncryptionManager<ErmisChatGenerics extends ExtendableGenerics = De
           }
         } finally {
           assertScope();
-          const result = results[results.length - 1];
-          if (result?.cid === channel.cid) this._finishForegroundReadiness(channel.cid, result);
-          else this._finishForegroundReadiness(channel.cid, {cid: channel.cid, status: 'needs_retry', error: 'scope_sync_pending'});
           continuation.active = undefined;
-          completed += 1;
-          this._emitBootstrapProgress({
-            total: channels.length,
-            completed,
-            failed_cids: failedCids,
-            status: failedCids.length > 0 && completed === channels.length ? 'failed' : 'running',
-          });
+          if (!requeued) {
+            const result = results[results.length - 1];
+            if (result?.cid === channel.cid) this._finishForegroundReadiness(channel.cid, result);
+            else this._finishForegroundReadiness(channel.cid, {cid: channel.cid, status: 'needs_retry', error: 'scope_sync_pending'});
+            completed += 1;
+            this._emitBootstrapProgress({
+              total: channels.length,
+              completed,
+              failed_cids: failedCids,
+              status: failedCids.length > 0 && completed === channels.length ? 'failed' : 'running',
+            });
+          }
         }
       }
 
@@ -7901,6 +7966,7 @@ export class EncryptionManager<ErmisChatGenerics extends ExtendableGenerics = De
     }
 
     const retiredResolve = this._syncGateResolve;
+    this._clearCycleScopeSyncState();
     this._syncing = true;
     this._syncGateScope = this._captureMlsCleanupScope();
     this._syncPromise = new Promise<void>((resolve) => {
@@ -7917,11 +7983,31 @@ export class EncryptionManager<ErmisChatGenerics extends ExtendableGenerics = De
     this._syncing = false;
     this._syncPromise = null;
     this._syncGateScope = null;
+    this._clearCycleScopeSyncState();
 
     // Always resolve the gate so WS decrypt callers can leave the waiting
     // state even when the sync work itself rejects. sync() still throws via
     // _syncWorkPromise for callers that need error handling.
     resolve?.();
+  }
+
+  private _clearCycleScopeSyncState(): void {
+    this._cycleSyncedScopes.clear();
+    for (const waiters of this._scopeSyncReadyWaiters.values()) {
+      for (const resolve of waiters) resolve();
+    }
+    this._scopeSyncReadyWaiters.clear();
+  }
+
+  private _markCycleScopeSynced(cid: string): void {
+    if (!this._syncing) return;
+    const scope = this._resolveChannelE2eeGroupId(cid, this._getActiveChannel(cid));
+    this._cycleSyncedScopes.add(scope);
+    const waiters = this._scopeSyncReadyWaiters.get(scope);
+    if (waiters) {
+      this._scopeSyncReadyWaiters.delete(scope);
+      for (const resolve of waiters) resolve();
+    }
   }
 
   private _makeSyncState(
@@ -8469,9 +8555,17 @@ export class EncryptionManager<ErmisChatGenerics extends ExtendableGenerics = De
     return this._syncing;
   }
 
+  /** Whether catch-up for a specific scope is still pending in the current sync cycle. */
+  isSyncingScope(cid?: string): boolean {
+    if (!this._syncing) return false;
+    if (!cid) return true;
+    const scope = this._resolveChannelE2eeGroupId(cid, this._getActiveChannel(cid));
+    return !this._cycleSyncedScopes.has(scope);
+  }
+
   /** Whether global catch-up or an on-demand per-scope sync is currently running for `cid`. */
   isScopeSyncing(cid?: string): boolean {
-    if (this._syncing) return true;
+    if (this._syncing) return cid ? this.isSyncingScope(cid) : true;
     if (!cid) return false;
     return (this._activeScopeSyncCounts.get(cid) || 0) > 0 || this.getSyncState(cid)?.status === 'syncing';
   }
@@ -8479,6 +8573,43 @@ export class EncryptionManager<ErmisChatGenerics extends ExtendableGenerics = De
   /** Returns a promise that resolves when the current sync completes (or immediately if not syncing). */
   waitForSync(): Promise<void> {
     return this._syncPromise || Promise.resolve();
+  }
+
+  /** Wait only until `cid`'s own MLS scope completes catch-up in the current sync cycle. */
+  waitForScopeSync(cid?: string): Promise<void> {
+    if (!this._syncing) return Promise.resolve();
+    if (!cid) return this.waitForSync();
+    const scope = this._resolveChannelE2eeGroupId(cid, this._getActiveChannel(cid));
+    if (this._cycleSyncedScopes.has(scope)) return Promise.resolve();
+    const globalWait = this._syncPromise;
+    if (!globalWait) return Promise.resolve();
+    return new Promise<void>((resolve) => {
+      let done = false;
+      const finish = () => {
+        if (done) return;
+        done = true;
+        const waiters = this._scopeSyncReadyWaiters.get(scope);
+        if (waiters) {
+          waiters.delete(finish);
+          if (!waiters.size) this._scopeSyncReadyWaiters.delete(scope);
+        }
+        resolve();
+      };
+      let waiters = this._scopeSyncReadyWaiters.get(scope);
+      if (!waiters) {
+        waiters = new Set();
+        this._scopeSyncReadyWaiters.set(scope, waiters);
+      }
+      waiters.add(finish);
+      void globalWait.then(finish, finish);
+    });
+  }
+
+  /** Record the currently visible channel as highest-priority sync target (resolving topics). */
+  setActivePriorityScope(cid: string | null | undefined): void {
+    if (!cid) return;
+    const resolved = this._resolveChannelE2eeGroupId(cid, this._getActiveChannel(cid));
+    this._activeHistoryScope = resolved;
   }
 
   /**
@@ -8625,6 +8756,8 @@ export class EncryptionManager<ErmisChatGenerics extends ExtendableGenerics = De
     const assertSyncScope = this._captureMlsCleanupScope();
     await this._finishStartupPublication(); assertSyncScope();
     const observation = {}; this._scopeSyncBatchObservation = observation;
+    const preSyncedForegroundCids = new Set<string>();
+    this._preSyncedForegroundCids = preSyncedForegroundCids;
     // A fresh sync is a new server observation (including repaired metadata).
     this._scopeSyncBlocked.clear();
     const checkpointStates = new Map<string, E2eeSyncState>();
@@ -8673,8 +8806,8 @@ export class EncryptionManager<ErmisChatGenerics extends ExtendableGenerics = De
       // A request with neither scope cursors nor a removed-channel cursor cannot
       // return useful work. Known channels without a local group are handled by
       // the shared bootstrap below.
-      let hasMore = Object.keys(syncCursors).length > 0 || removedCursor != null;
-      const scopeSyncCompletedCids = new Set<string>();
+      const scopeSyncCompletedCids = new Set<string>(preSyncedForegroundCids);
+      let hasMore = Object.keys(syncCursors).some((cid) => !scopeSyncCompletedCids.has(cid)) || removedCursor != null;
       const blockedScopes = new Set<string>();
       const unpublishedCompletedScopes = new Set<string>();
       const checkpoint = async (completed?: Iterable<string>) => {
@@ -8706,7 +8839,9 @@ export class EncryptionManager<ErmisChatGenerics extends ExtendableGenerics = De
           const parts = channelPartsFromCid(cid); if (!parts) continue;
           const result = await this.ensureChannelReady(parts.channelType, parts.channelId, cid,
             {source:'batch_finalization', initialScopeSyncCompleted:true, batchSyncOnly:true});
-          assertSyncScope(); this._finishForegroundReadiness(cid, result);
+          assertSyncScope();
+          if (result.status === 'ready') this._markCycleScopeSynced(cid);
+          this._finishForegroundReadiness(cid, result);
         }
       };
       let waitingForRemovalTail = false;
@@ -8718,14 +8853,66 @@ export class EncryptionManager<ErmisChatGenerics extends ExtendableGenerics = De
           assertSyncScope(); checkpointStates.delete(cid);
           if (result.status === 'ready') {
             scopeSyncCompletedCids.add(cid);
+            this._markCycleScopeSynced(cid);
             const latest = await this.storage.loadScopeSyncCursor?.(cid); assertSyncScope();
             if (latest) syncCursors[cid] = latest; else delete syncCursors[cid];
           } else blockedScopes.add(cid);
         }
+        let priorityForeground = waitingForRemovalTail
+          ? undefined
+          : this._nextForegroundReadinessScope(
+              (cid) => !blockedScopes.has(cid) && !scopeSyncCompletedCids.has(cid),
+            );
+        if (priorityForeground && (!(priorityForeground in syncCursors) || !this.groups.has(priorityForeground))) {
+          const parts = channelPartsFromCid(priorityForeground);
+          if (parts) {
+            try {
+              const fgResult = await this.ensureChannelReady(
+                parts.channelType,
+                parts.channelId,
+                priorityForeground,
+                { source: 'sync' },
+              );
+              assertSyncScope();
+              checkpointStates.delete(priorityForeground);
+              if (fgResult.status === 'ready') {
+                scopeSyncCompletedCids.add(priorityForeground);
+                this._markCycleScopeSynced(priorityForeground);
+                const latest = await this.storage.loadScopeSyncCursor?.(priorityForeground); assertSyncScope();
+                if (latest) syncCursors[priorityForeground] = latest;
+              } else {
+                blockedScopes.add(priorityForeground);
+              }
+              this._finishForegroundReadiness(priorityForeground, fgResult);
+              pageProgressed = true;
+            } catch (error) {
+              assertSyncScope();
+              const code = (error as { code?: string } | null)?.code;
+              if (code === 'provider_persistence_uncertain') throw error;
+              blockedScopes.add(priorityForeground);
+              const entry = this._foregroundReadiness.get(priorityForeground);
+              if (entry) {
+                this._foregroundReadiness.delete(priorityForeground);
+                entry.reject(error);
+              }
+            }
+          }
+          priorityForeground = this._nextForegroundReadinessScope(
+            (cid) => !blockedScopes.has(cid) && !scopeSyncCompletedCids.has(cid) && cid in syncCursors,
+          );
+        }
         const pendingEntries = Object.entries(syncCursors)
           .filter(([cid]) => !blockedScopes.has(cid) && !scopeSyncCompletedCids.has(cid));
-        pendingEntries.sort(([a], [b]) => (isForeground(a) ? 0 : 1) - (isForeground(b) ? 0 : 1));
-        const requestedCursors = Object.fromEntries(pendingEntries.slice(0, 50));
+        if (pendingEntries.length === 0 && !waitingForRemovalTail && removedCursor == null) {
+          break;
+        }
+        let requestedCursors: Record<string, EventCursor>;
+        if (priorityForeground && priorityForeground in syncCursors) {
+          requestedCursors = { [priorityForeground]: syncCursors[priorityForeground] };
+        } else {
+          pendingEntries.sort(([a], [b]) => (isForeground(a) ? 0 : 1) - (isForeground(b) ? 0 : 1));
+          requestedCursors = Object.fromEntries(pendingEntries.slice(0, 50));
+        }
         const response = await this.e2eeClient!.scopeSync(requestedCursors, 100, removedCursor ?? null); assertSyncScope();
 
         const removedChannels = response.removed_channels;
@@ -8762,15 +8949,32 @@ export class EncryptionManager<ErmisChatGenerics extends ExtendableGenerics = De
         if (results.some(([cid]) => !Object.hasOwn(requestedCursors, cid))) {
           throw recoveryControlError('scope_sync_unrequested_scope');
         }
-        const activeIndex = results.findIndex(([cid]) => cid === this._activeHistoryScope);
-        const activeScope = activeIndex >= 0 ? results[activeIndex][0] : undefined;
-        if (activeIndex > 0) results.unshift(...results.splice(activeIndex, 1));
+        const remainingResults = new Map(results);
+        let preemptedForForeground = false;
         const finishScope = async (cid: string) => {
           scopeSyncCompletedCids.add(cid);
           unpublishedCompletedScopes.add(cid);
-          if (cid === activeScope && !removedChannels?.has_more) await publishCompletedScopes([cid]);
+          if (isForeground(cid) && !removedChannels?.has_more) await publishCompletedScopes([cid]);
         };
-        for (const [scopeCid, channelResult] of results) {
+        while (remainingResults.size > 0) {
+          const urgentScope = this._nextForegroundReadinessScope(
+            (cid) => !blockedScopes.has(cid) && !scopeSyncCompletedCids.has(cid),
+          );
+          if (urgentScope && !remainingResults.has(urgentScope)) {
+            // An actively opened channel needs the next HTTP turn (either page 2 of its own
+            // multi-page catch-up or a scope outside this background batch). Leave remaining
+            // background entries untouched at their pre-page cursors so they resume cleanly.
+            preemptedForForeground = true;
+            break;
+          }
+          const scopeCid =
+            urgentScope && remainingResults.has(urgentScope)
+              ? urgentScope
+              : this._activeHistoryScope && remainingResults.has(this._activeHistoryScope)
+                ? this._activeHistoryScope
+                : remainingResults.keys().next().value!;
+          const channelResult = remainingResults.get(scopeCid)!;
+          remainingResults.delete(scopeCid);
           if (!Array.isArray(channelResult?.events) || typeof channelResult.has_more !== 'boolean') {
             blockedScopes.add(scopeCid); continue;
           }
@@ -8792,6 +8996,7 @@ export class EncryptionManager<ErmisChatGenerics extends ExtendableGenerics = De
             const effectiveCursor = advancedEmptyCursor ?? currentCursor;
             if (advancedEmptyCursor) {
               syncCursors[scopeCid] = advancedEmptyCursor;
+              pageProgressed = true;
               hasMore = true;
             }
             queueState(
@@ -8897,9 +9102,12 @@ export class EncryptionManager<ErmisChatGenerics extends ExtendableGenerics = De
         // behind the account-wide loop. Removal pages still precede publication.
         if (!removedChannels?.has_more) await publishCompletedScopes();
         const outstanding = Object.keys(syncCursors).filter(cid => !blockedScopes.has(cid) && !scopeSyncCompletedCids.has(cid));
-        const nextBatch = outstanding.some(cid => !(cid in requestedCursors));
-        hasMore = outstanding.length > 0 || removedChannels?.has_more === true;
-        if (hasMore && !pageProgressed && !nextBatch) {
+        const nextBatch = outstanding.some(cid => !(cid in requestedCursors)) || preemptedForForeground;
+        const pendingForegroundOutsideCursors = this._nextForegroundReadinessScope(
+          (cid) => !blockedScopes.has(cid) && !scopeSyncCompletedCids.has(cid) && !(cid in syncCursors),
+        );
+        hasMore = outstanding.length > 0 || Boolean(pendingForegroundOutsideCursors) || removedChannels?.has_more === true;
+        if (hasMore && !pageProgressed && !nextBatch && !pendingForegroundOutsideCursors) {
           sdkLog('warn', '[MLS] scope_sync_checkpoint result=no_progress');
           break;
         }
@@ -8948,6 +9156,7 @@ export class EncryptionManager<ErmisChatGenerics extends ExtendableGenerics = De
       sdkLog('warn', '[Encryption] Failed to sync and restore groups:', err);
       throw err;
     } finally {
+      if (this._preSyncedForegroundCids === preSyncedForegroundCids) this._preSyncedForegroundCids = null;
       if (this._scopeSyncBatchObservation === observation) this._scopeSyncBatchObservation = null;
     }
   }
@@ -10122,10 +10331,29 @@ export class EncryptionManager<ErmisChatGenerics extends ExtendableGenerics = De
     return {created_at: member.created_at, epoch};
   }
 
+  private _nextForegroundReadinessScope(predicate?: (cid: string) => boolean): string | undefined {
+    const active = this._activeHistoryScope;
+    if (active && this._foregroundReadiness.has(active) && (!predicate || predicate(active))) {
+      return active;
+    }
+    for (const cid of this._foregroundReadiness.keys()) {
+      if (!predicate || predicate(cid)) return cid;
+    }
+    return undefined;
+  }
+
   private _queueForegroundReadiness(cid: string): Promise<EnsureE2eeChannelResult> {
     const existing = this._foregroundReadiness.get(cid);
     if (existing) {
-      try { existing.current(); return existing.promise; }
+      try {
+        existing.current();
+        const continuation = this._bootstrapContinuation, parts = channelPartsFromCid(cid);
+        if (continuation?.accepting && continuation.active !== cid && !continuation.pending.has(cid) && parts) {
+          const channel = {cid, channelType: parts.channelType, channelId: parts.channelId};
+          continuation.pending.set(cid, channel); continuation.channels.push(channel);
+        }
+        return existing.promise;
+      }
       catch (error) { existing.reject(error); this._foregroundReadiness.delete(cid); }
     }
     const current = this._captureMlsCleanupScope();
@@ -10203,6 +10431,10 @@ export class EncryptionManager<ErmisChatGenerics extends ExtendableGenerics = De
 
   private async _prepareSessionChannelJoin(channelType: string, channelId: string, cid: string): Promise<EnsureE2eeChannelResult> {
     const current = this._captureCleanupRevisionGuard(cid);
+    if (this._providerCheckpointInFlight) {
+      await this._providerMutationTail.catch(() => {});
+      current();
+    }
     await this._loadRecoveryControl(cid); current();
     if (!this._automaticRecoveryAllowed(cid) || this._providerPersistenceUncertain || this._pendingMlsMutations.has(cid)) {
       return {cid,status:'needs_retry',error:this._providerPersistenceUncertain?'provider_persistence_uncertain':'recovery_pending'};
@@ -10286,7 +10518,14 @@ export class EncryptionManager<ErmisChatGenerics extends ExtendableGenerics = De
       try { progressOwner?.assertCurrent(); this._recordSessionReadiness(cid, result); } catch { /* Retired presentation owner. */ }
       return result;
     } catch (error) {
-      try { assertScope(); progressOwner?.assertCurrent(); (this.client as any)?._recordSessionReadiness?.(cid, 'failed'); } catch { /* Retired owner. */ }
+      if ((error as {code?: string})?.code !== 'recovery_scope_changed') {
+        try {
+          assertScope();
+          progressOwner?.assertCurrent();
+          const scope = this._resolveChannelE2eeGroupId(cid, this._getActiveChannel(cid));
+          (this.client as any)?._recordSessionReadiness?.(scope, 'failed');
+        } catch { /* Retired owner. */ }
+      }
       throw error;
     }
     finally {
@@ -11951,8 +12190,15 @@ export class EncryptionManager<ErmisChatGenerics extends ExtendableGenerics = De
   private async _resumePendingMlsMutations(eligibleScopes?: ReadonlySet<string>): Promise<void> {
     const assertResumeScope = this._captureSyncScopeGuard(), transport = this.e2eeClient!, client = this.client;
     const baseURL = client?.baseURL;
-    for (const [cid, pending] of Array.from(this._pendingMlsMutations)) {
+    const pendingMutationQueue = new Map(this._pendingMlsMutations);
+    while (pendingMutationQueue.size > 0) {
       assertResumeScope();
+      const urgentCid = this._nextForegroundReadinessScope((candidateCid) => pendingMutationQueue.has(candidateCid));
+      const cid = urgentCid || (this._activeHistoryScope && pendingMutationQueue.has(this._activeHistoryScope)
+        ? this._activeHistoryScope
+        : pendingMutationQueue.keys().next().value!);
+      const pending = pendingMutationQueue.get(cid)!;
+      pendingMutationQueue.delete(cid);
       if (eligibleScopes && !eligibleScopes.has(cid)) continue;
       if (this._pendingMlsMutations.get(cid) !== pending) continue;
       const prior = this._resumingMlsMutations.get(cid);
@@ -13975,8 +14221,16 @@ export class EncryptionManager<ErmisChatGenerics extends ExtendableGenerics = De
       return;
     }
     assertSession();
-    for (const row of page.rows) {
-      assertSession(); const job = row.candidate;
+    const remainingRows = page.rows.slice();
+    while (remainingRows.length > 0) {
+      assertSession();
+      const urgentCid = this._nextForegroundReadinessScope((candidateCid) =>
+        remainingRows.some((r) => r.candidate?.cid === candidateCid),
+      );
+      const activeCid = urgentCid || this._activeHistoryScope;
+      const idx = activeCid ? remainingRows.findIndex((r) => r.candidate?.cid === activeCid) : -1;
+      const row = remainingRows.splice(idx >= 0 ? idx : 0, 1)[0];
+      const job = row.candidate;
       if (!job || row.reason || eligibleScopes && !eligibleScopes.has(job.cid)) continue;
       const owner = this._captureExternalJoinOwner(job.cid);
       try { await this._joinExternalCore(job.channel_type, job.channel_id, job.cid, undefined, owner); }
@@ -14075,16 +14329,43 @@ export class EncryptionManager<ErmisChatGenerics extends ExtendableGenerics = De
       }
       // Always query the stable UUID first. A restart does not generate a new
       // attempt just because the channel epoch advanced after the first send.
+      if (this._providerCheckpointInFlight) {
+        await this._providerMutationTail.catch(() => {});
+        assertSession();
+      }
       let receipt: ExternalJoinReceipt;
       try {receipt = await client.getExternalJoinReceipt(channelType,channelId,job.body.operation_id);assertSession();}
-      catch(error) {assertSession();this._markExternalJoinCandidatePending(job);throw error;}
+      catch(error) {
+        if (this.groups.has(cid) && !this._externalJoinCandidates.has(cid)) {
+          return {epoch: this.getEpoch(cid), status: 'ready'};
+        }
+        assertSession();this._markExternalJoinCandidatePending(job);throw error;
+      }
       if (receipt.state === 'outcome_unknown') {
         assertExternalJoinGeneration(job, this._recoveryControls.get(cid) || null);
         if (!job.body.group_info) throw this._externalJoinError('client_upgrade_required');
+        if (this._providerCheckpointInFlight) {
+          await this._providerMutationTail.catch(() => {});
+          assertSession();
+        }
         try {await client.externalJoin(channelType,channelId,structuredClone(job.body) as import('./types').ExternalJoinRequest);}
         catch { /* Any HTTP status may be a retry rejection after earlier acceptance. */ }
+        if (this.groups.has(cid) && !this._externalJoinCandidates.has(cid)) {
+          return {epoch: this.getEpoch(cid), status: 'ready'};
+        }
         assertSession();
-        receipt = await client.getExternalJoinReceipt(channelType,channelId,job.body.operation_id);assertSession();
+        if (this._providerCheckpointInFlight) {
+          await this._providerMutationTail.catch(() => {});
+          assertSession();
+        }
+        try {
+          receipt = await client.getExternalJoinReceipt(channelType,channelId,job.body.operation_id);assertSession();
+        } catch (error) {
+          if (this.groups.has(cid) && !this._externalJoinCandidates.has(cid)) {
+            return {epoch: this.getEpoch(cid), status: 'ready'};
+          }
+          throw error;
+        }
       }
       if (!await this._activateExternalJoinCandidate(job,receipt,owner)) {
         this._markExternalJoinCandidatePending(job);throw this._externalJoinError('transport_unknown');
@@ -14250,9 +14531,148 @@ export class EncryptionManager<ErmisChatGenerics extends ExtendableGenerics = De
     });
   }
 
-  private _freshApplicationSendRecords = new WeakSet<PendingE2eeSendRecord>();
+  private static readonly _RECONCILE_UNKNOWN_FALLBACK_MIN_ATTEMPTS = 3;
+  private static readonly _RECONCILE_UNKNOWN_FALLBACK_AGE_MS = 120_000;
+  private static readonly _RECONCILE_UNKNOWN_TERMINAL_ATTEMPTS = 5;
+  private static readonly _RECONCILE_UNKNOWN_TERMINAL_AGE_MS = 600_000;
+  private static readonly _PENDING_RECONCILE_BACKOFF_MS = [3_000, 8_000, 15_000] as const;
 
-  private _traceApplicationIntent(stage: 'prepared' | 'dispatch' | 'reconcile' | 'accepted' | 'predecessor' | 'deferred', record: PendingE2eeSendRecord): void {
+  private _freshApplicationSendRecords = new WeakSet<PendingE2eeSendRecord>();
+  private _pendingSendReconcileTimers = new Map<string, ReturnType<typeof setTimeout>>();
+
+  private _isReconcileDeliveryUnknownError(error: unknown): boolean {
+    if (!error || typeof error !== 'object') return false;
+    if (isEpochStaleError(error)) return false;
+    const typed = error as {
+      status?: unknown;
+      code?: unknown;
+      message?: unknown;
+      response?: { status?: unknown; data?: Record<string, unknown> };
+    };
+    const status = Number(typed.response?.status ?? typed.status);
+    if (status !== 503) return false;
+    const data = typed.response?.data;
+    const candidates = [
+      data?.reason,
+      data?.code,
+      data?.error,
+      data?.message,
+      typed.code,
+      typed.message,
+    ];
+    return candidates.some(
+      (value) => typeof value === 'string' && value.toLowerCase().includes('message_delivery_unknown'),
+    );
+  }
+
+  private _isDeterministicReconcileRejectionError(error: unknown, isFallbackSubmit: boolean): boolean {
+    if (!error || typeof error !== 'object') return false;
+    if (isEpochStaleError(error)) return false;
+    const typed = error as { status?: unknown; response?: { status?: unknown } };
+    const status = Number(typed.response?.status ?? typed.status);
+    if (!Number.isFinite(status)) return false;
+    if (isFallbackSubmit) {
+      return status === 400 || status === 403 || status === 404 || status === 410 || status === 422;
+    }
+    return status === 403 || status === 404 || status === 410;
+  }
+
+  private _shouldFallbackAfterReconcileUnknown(record: PendingE2eeSendRecord, now = Date.now()): boolean {
+    if (
+      record.operation_kind === 'update' ||
+      record.status === 'canceled' ||
+      record.status === 'failed_terminal' ||
+      record.reconcile_fallback_attempted === true
+    ) {
+      return false;
+    }
+    const count = record.reconcile_unknown_count || 0;
+    const firstAt = record.reconcile_unknown_first_at;
+    return (
+      count >= EncryptionManager._RECONCILE_UNKNOWN_FALLBACK_MIN_ATTEMPTS ||
+      (count >= 2 &&
+        typeof firstAt === 'number' &&
+        now - firstAt >= EncryptionManager._RECONCILE_UNKNOWN_FALLBACK_AGE_MS)
+    );
+  }
+
+  private _isReconcileUnknownExhaustedTerminal(
+    count: number,
+    firstAt: number | undefined,
+    fallbackAttempted: boolean,
+    now = Date.now(),
+  ): boolean {
+    if (!fallbackAttempted) return false;
+    return (
+      count >= EncryptionManager._RECONCILE_UNKNOWN_TERMINAL_ATTEMPTS ||
+      (typeof firstAt === 'number' && now - firstAt >= EncryptionManager._RECONCILE_UNKNOWN_TERMINAL_AGE_MS)
+    );
+  }
+
+  private _clearPendingSendReconcileTimer(messageId: string): void {
+    const existing = this._pendingSendReconcileTimers.get(messageId);
+    if (existing) {
+      clearTimeout(existing);
+      this._pendingSendReconcileTimers.delete(messageId);
+    }
+  }
+
+  private _schedulePendingSendReconcileSelfHeal(record: PendingE2eeSendRecord): void {
+    if (
+      !record.message_id ||
+      record.operation_kind === 'update' ||
+      !record.mls_ciphertext ||
+      record.application_http_started === false ||
+      record.status === 'sent' ||
+      record.status === 'canceled' ||
+      record.status === 'failed_terminal' ||
+      this._pendingSendReconcileTimers.has(record.message_id)
+    ) {
+      return;
+    }
+    const unknownCount = Math.max(0, record.reconcile_unknown_count || 0);
+    if (unknownCount <= 0 || unknownCount > EncryptionManager._PENDING_RECONCILE_BACKOFF_MS.length) {
+      return;
+    }
+    const delayMs = EncryptionManager._PENDING_RECONCILE_BACKOFF_MS[unknownCount - 1];
+    const scope = this._captureSyncScopeGuard();
+    const messageId = record.message_id;
+    const timer = setTimeout(() => {
+      this._pendingSendReconcileTimers.delete(messageId);
+      void (async () => {
+        try {
+          scope();
+          if (this._isNetworkOfflineForSend()) return;
+          const latest = await this.storage?.loadPendingE2eeSend(messageId);
+          scope();
+          if (
+            !latest ||
+            !latest.mls_ciphertext ||
+            latest.status === 'sent' ||
+            latest.status === 'canceled' ||
+            latest.status === 'failed_terminal'
+          ) {
+            return;
+          }
+          if (this._pendingE2eeSendJobs.has(messageId)) {
+            this._resumePendingE2eeSendRequests.add(messageId);
+            return;
+          }
+          const liveParams = this._liveParamsForPendingE2eeSend(latest);
+          scope();
+          void this._processQueuedE2eeAttachmentMessage(latest, liveParams);
+        } catch {
+          // Scope retired or unavailable; do not resurrect stale work.
+        }
+      })();
+    }, delayMs);
+    if (typeof (timer as { unref?: () => void }).unref === 'function') {
+      (timer as { unref: () => void }).unref();
+    }
+    this._pendingSendReconcileTimers.set(messageId, timer);
+  }
+
+  private _traceApplicationIntent(stage: 'prepared' | 'dispatch' | 'reconcile' | 'reconcile_fallback' | 'accepted' | 'predecessor' | 'predecessor_unblocked' | 'failed_terminal' | 'deferred', record: PendingE2eeSendRecord): void {
     if (!/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(record.message_id)) return;
     const cipher = /^[0-9a-f]{64}$/.test(record.mls_ciphertext_sha256 || '') ? record.mls_ciphertext_sha256 : 'none';
     const generation = record.group_generation ?? 0, epoch = record.mls_epoch ?? 0;
@@ -14276,7 +14696,18 @@ export class EncryptionManager<ErmisChatGenerics extends ExtendableGenerics = De
       // and reconciles an unknown HTTP outcome without another application POST.
       if (current.operation_kind === 'update') throw recoveryControlError('application_send_order_pending');
       this._traceApplicationIntent('predecessor', current);
-      const settledResponse = await this._dispatchPreparedApplicationSend(current); assertScope();
+      let settledResponse: any;
+      try {
+        settledResponse = await this._dispatchPreparedApplicationSend(current); assertScope();
+      } catch (predecessorError) {
+        assertScope();
+        const reloaded = await storage.loadPendingE2eeSend(current.message_id).catch(() => null); assertScope();
+        if (reloaded?.status === 'failed_terminal' || reloaded?.status === 'canceled') {
+          this._traceApplicationIntent('predecessor_unblocked', reloaded);
+          continue;
+        }
+        throw predecessorError;
+      }
       const activeChannel = this._getActiveChannel(current.cid);
       if (activeChannel && typeof (activeChannel as any).completePendingE2eeAttachmentUpload === 'function') {
         (activeChannel as any).completePendingE2eeAttachmentUpload(current.message_id, settledResponse);
@@ -14457,6 +14888,7 @@ export class EncryptionManager<ErmisChatGenerics extends ExtendableGenerics = De
           mls_ciphertext_sha256: ciphertextSha256(ciphertext, this._attachmentCryptoProvider),
           mls_epoch: Number(candidateGroup.epoch()), group_generation: marker?.group_generation || 0,
           checkpoint_user_id: userId, checkpoint_device_id: deviceId, signing_identity_sha256: sha256Hex(identity.signature_public_key()),
+          reconcile_unknown_count: undefined, reconcile_unknown_first_at: undefined, reconcile_fallback_attempted: undefined,
           status: 'sending', last_error: undefined, updated_at: Date.now()};
         await this._flushPendingApplicationWrites(); assertScope(); assertCurrent();
         const guard = this._providerWriteGuard();
@@ -15288,11 +15720,11 @@ export class EncryptionManager<ErmisChatGenerics extends ExtendableGenerics = De
     // finish, then check dedup: if sync already decrypted this message, return
     // the cached result; otherwise decrypt normally (message arrived after the
     // sync window).
-    if (this._syncing) {
+    if (this.isSyncingScope(groupCid)) {
       sdkLog('info', '[MLS] receive_checkpoint category=sync_wait');
-      sdkLog('info', '[Encryption] processE2eeMessage: sync in progress, waiting for completion:', message.id);
+      sdkLog('info', '[Encryption] processE2eeMessage: sync in progress, waiting for scope completion:', groupCid, message.id);
       try {
-        await this.waitForSync(); assertScope();
+        await this.waitForScopeSync(groupCid); assertScope();
       } catch {
         // Sync failed — fall through to normal decrypt
       }
@@ -16310,6 +16742,7 @@ export class EncryptionManager<ErmisChatGenerics extends ExtendableGenerics = De
 
   async cancelPendingE2eeSend(messageId: string): Promise<void> {
     const assertScope = this._captureSyncScopeGuard(), storage = this.storage;
+    this._clearPendingSendReconcileTimer(messageId);
     this._canceledPendingE2eeSends.add(messageId);
     this._pendingE2eeSendAbortControllers.get(messageId)?.abort();
     const existing = await storage.loadPendingE2eeSend(messageId); assertScope();
@@ -16346,12 +16779,21 @@ export class EncryptionManager<ErmisChatGenerics extends ExtendableGenerics = De
         // send completed after listPendingE2eeSends(), its deleted record cannot
         // recreate a stale optimistic message.
         const record = await storage.loadPendingE2eeSend(listedRecord.message_id).catch(() => null); assertScope();
+        const hasRestorablePendingPresentation =
+          Boolean(record?.files?.length) ||
+          Boolean(record && this._hasCompletedAttachmentManifest(record)) ||
+          Boolean(
+            record &&
+              record.operation_kind !== 'update' &&
+              ((record.unsealed_intent_version === 1 && record.payload) ||
+                (record.mls_ciphertext && (record.text !== undefined || record.payload))),
+          );
         if (
           !record ||
           !resumableStatuses.includes(record.status) ||
           !record.channel_type ||
           !record.channel_id ||
-          (!record.files?.length && !this._hasCompletedAttachmentManifest(record) && !(record.unsealed_intent_version === 1 && record.payload && record.operation_kind !== 'update'))
+          !hasRestorablePendingPresentation
         ) {
           continue;
         }
@@ -16511,6 +16953,7 @@ export class EncryptionManager<ErmisChatGenerics extends ExtendableGenerics = De
     assertRecord();
     if (!storage?.savePendingE2eeSendOutcome) throw recoveryControlError('client_upgrade_required');
     let reconciling = false;
+    let fallbackSubmit = false;
     const sendPersisted = async () => {
       assertRecord();
       const durable = await storage.loadPendingE2eeSend(record.message_id); assertRecord();
@@ -16529,6 +16972,7 @@ export class EncryptionManager<ErmisChatGenerics extends ExtendableGenerics = De
         return {message};
       }
       reconciling = record.operation_kind !== 'update' && durable.application_http_started !== false;
+      fallbackSubmit = false;
       if (record.operation_kind !== 'update' && !reconciling && this._isNetworkOfflineForSend()) {
         // Never mark application_http_started=true while offline: keep the sealed
         // ciphertext queued with application_http_started=false so reconnect submits
@@ -16559,9 +17003,33 @@ export class EncryptionManager<ErmisChatGenerics extends ExtendableGenerics = De
         assertRecordBinding();
         if (this._providerPersistenceUncertain) throw recoveryControlError('provider_persistence_uncertain');
         record = {...record, application_http_started: true};
+      } else if (reconciling) {
+        record = {...durable};
+        if (this._shouldFallbackAfterReconcileUnknown(durable)) {
+          if (this._isNetworkOfflineForSend()) {
+            throw Object.assign(new Error('Network Error'), { code: 'ERR_NETWORK', isOffline: true });
+          }
+          // After confirmed repeated HTTP 503 message_delivery_unknown responses,
+          // attempt one bounded UUID-idempotent POST /message with the exact same
+          // ciphertext. Bellboy checks application_event(&cid, id) first, so an
+          // already-persisted message returns canonical 200 without duplication,
+          // while an undelivered message heals (200 or 400 epoch_stale -> re-seal).
+          const markedFallback: PendingE2eeSendRecord = {
+            ...durable,
+            reconcile_fallback_attempted: true,
+            updated_at: Date.now(),
+          };
+          if (await storage.savePendingE2eeSendOutcome!(durable, markedFallback)) {
+            assertRecordBinding();
+            if (this._providerPersistenceUncertain) throw recoveryControlError('provider_persistence_uncertain');
+            record = markedFallback;
+            reconciling = false;
+            fallbackSubmit = true;
+          }
+        }
       }
       const {id: _messageId, ...updateMessage} = body.message;
-      this._traceApplicationIntent(reconciling ? 'reconcile' : 'dispatch', record);
+      this._traceApplicationIntent(fallbackSubmit ? 'reconcile_fallback' : reconciling ? 'reconcile' : 'dispatch', record);
       const result = record.operation_kind === 'update'
         ? await client.updateMessage(record.channel_type!, record.channel_id!, record.message_id, {message: updateMessage})
         : await client.sendMessage(record.channel_type!, record.channel_id!, body, {reconcileOnly: reconciling});
@@ -16644,7 +17112,16 @@ export class EncryptionManager<ErmisChatGenerics extends ExtendableGenerics = De
           attachments: storedMessage.attachments || existing.attachments, sticker_url: storedMessage.sticker_url || existing.sticker_url,
           poll_type: storedMessage.poll_type || existing.poll_type, poll_choice_counts: storedMessage.poll_choice_counts || existing.poll_choice_counts});
       }
-      if (!await storage.savePendingE2eeSendOutcome!(record, {...record, status: 'sent', last_error: undefined, updated_at: Date.now()}, storedMessage)) throw recoveryControlError('pending_send_conflict');
+      if (!await storage.savePendingE2eeSendOutcome!(record, {
+        ...record,
+        status: 'sent',
+        reconcile_unknown_count: undefined,
+        reconcile_unknown_first_at: undefined,
+        reconcile_fallback_attempted: undefined,
+        last_error: undefined,
+        updated_at: Date.now(),
+      }, storedMessage)) throw recoveryControlError('pending_send_conflict');
+      this._clearPendingSendReconcileTimer(record.message_id);
       assertScope();
       const persistedMessage = await storage.loadMessage(storedMessage.id); assertScope();
       if (!persistedMessage) throw recoveryControlError('application_checkpoint_missing');
@@ -16656,9 +17133,49 @@ export class EncryptionManager<ErmisChatGenerics extends ExtendableGenerics = De
       assertScope();
       this._traceApplicationIntent('deferred', record);
       if (!['recovery_scope_changed','provider_checkpoint_conflict','provider_checkpoint_invalid','provider_persistence_uncertain','pending_send_conflict'].includes((error as {code?: string})?.code || '')) {
-        await storage.savePendingE2eeSendOutcome!(record, {...record, status: (error as {code?: string})?.code === 'old_group_generation' ? 'failed_terminal' : 'failed_retryable',
-          last_error: getApiErrorMessage(error), updated_at: Date.now()});
+        const now = Date.now();
+        const isDeliveryUnknown = (reconciling || fallbackSubmit) && this._isReconcileDeliveryUnknownError(error);
+        const nextUnknownCount = isDeliveryUnknown
+          ? (record.reconcile_unknown_count || 0) + 1
+          : record.reconcile_unknown_count;
+        const nextUnknownFirstAt = isDeliveryUnknown
+          ? (record.reconcile_unknown_first_at ?? now)
+          : record.reconcile_unknown_first_at;
+        const nextFallbackAttempted = fallbackSubmit || record.reconcile_fallback_attempted === true;
+        const shouldTerminate =
+          (error as { code?: string })?.code === 'old_group_generation' ||
+          ((reconciling || fallbackSubmit) && this._isDeterministicReconcileRejectionError(error, fallbackSubmit)) ||
+          (isDeliveryUnknown &&
+            this._isReconcileUnknownExhaustedTerminal(
+              nextUnknownCount || 0,
+              nextUnknownFirstAt,
+              nextFallbackAttempted,
+              now,
+            ));
+        const nextStatus: PendingE2eeSendStatus = shouldTerminate ? 'failed_terminal' : 'failed_retryable';
+        const nextError =
+          shouldTerminate && isDeliveryUnknown
+            ? 'reconcile_delivery_unknown_exhausted'
+            : getApiErrorMessage(error);
+        const nextRecord: PendingE2eeSendRecord = {
+          ...record,
+          status: nextStatus,
+          reconcile_unknown_count: nextUnknownCount,
+          reconcile_unknown_first_at: nextUnknownFirstAt,
+          reconcile_fallback_attempted: nextFallbackAttempted ? true : undefined,
+          last_error: nextError,
+          updated_at: now,
+        };
+        await storage.savePendingE2eeSendOutcome!(record, nextRecord);
         assertScope();
+        if (shouldTerminate) {
+          this._clearPendingSendReconcileTimer(record.message_id);
+          this._traceApplicationIntent('failed_terminal', nextRecord);
+          const activeChannel = this._getActiveChannel(record.cid);
+          if (activeChannel && typeof (activeChannel as any).failPendingE2eeAttachmentUpload === 'function') {
+            (activeChannel as any).failPendingE2eeAttachmentUpload(record.message_id, error);
+          }
+        }
       }
       throw error;
     }
@@ -16760,7 +17277,8 @@ export class EncryptionManager<ErmisChatGenerics extends ExtendableGenerics = De
           this._sendPersistedPendingE2eeRecord(record, prepared => { record = prepared; }),
         );
         assertScope();
-        if (!await storage.savePendingE2eeSendOutcome!(record, null)) throw recoveryControlError('pending_send_conflict');
+        const sent = await storage.loadPendingE2eeSend(record.message_id); assertScope();
+        if (!sent || sent.status !== 'sent' || !await storage.savePendingE2eeSendOutcome!(sent, null)) throw recoveryControlError('pending_send_conflict');
         assertScope();
         liveParams?.onSuccess?.(response);
         sdkLog('info', 'pending_send_checkpoint result=sent');
@@ -16921,20 +17439,28 @@ export class EncryptionManager<ErmisChatGenerics extends ExtendableGenerics = De
         assertScope();
         return;
       }
-      const isTerminal =
-        isE2eeAttachmentInvalidError(err) ||
-        (typeof err === 'object' && err !== null && (err as { code?: string }).code === 'old_group_generation');
       const latestRecord = await storage.loadPendingE2eeSend(record.message_id).catch(() => null);
       if (latestRecord) {
         record = latestRecord;
       }
+      const isTerminal =
+        record.status === 'failed_terminal' ||
+        isE2eeAttachmentInvalidError(err) ||
+        (typeof err === 'object' && err !== null && (err as { code?: string }).code === 'old_group_generation');
       await savePatch({
         status: isTerminal ? 'failed_terminal' : 'failed_retryable',
         retry_count: (record.retry_count || 0) + 1,
-        last_error: getApiErrorMessage(err),
+        last_error: record.status === 'failed_terminal' && record.last_error ? record.last_error : getApiErrorMessage(err),
       });
       if ((err as {code?: string})?.code === 'provider_mutation_busy') {
         this._wakePendingSendAfterProviderCheckpoint(record.message_id);
+      } else if (
+        !isTerminal &&
+        record.mls_ciphertext &&
+        record.application_http_started !== false &&
+        this._isReconcileDeliveryUnknownError(err)
+      ) {
+        this._schedulePendingSendReconcileSelfHeal(record);
       }
       sdkLog('info', `pending_send_checkpoint result=${isTerminal ? 'terminal' : 'retryable'}`);
       const status = Number((err as any)?.response?.status ?? (err as any)?.status);
@@ -17565,6 +18091,8 @@ export class EncryptionManager<ErmisChatGenerics extends ExtendableGenerics = De
     this._welcomeHistoryTimer = null; this._welcomeHistoryWork = null; this._observedWelcomePending.clear();
     for (const timer of this._pendingMutationReconcileTimers.values()) clearTimeout(timer);
     this._pendingMutationReconcileTimers.clear();
+    for (const timer of this._pendingSendReconcileTimers.values()) clearTimeout(timer);
+    this._pendingSendReconcileTimers.clear();
     this._welcomeHistorySubscription?.unsubscribe(); this._welcomeHistorySubscription = null; this._welcomeHistoryCadenceScope = []; this._welcomeHistoryNextAt = 0;
     this._initialIdentityBase = undefined;
     const groups = Array.from(this.groups.values());
@@ -17679,6 +18207,8 @@ export class EncryptionManager<ErmisChatGenerics extends ExtendableGenerics = De
     this._lastFutureEpochSyncAt = 0;
     this._syncing = false;
     this._syncPromise = null;
+    this._preSyncedForegroundCids = null;
+    this._clearCycleScopeSyncState();
     this._syncWorkPromise = null;
     this._syncWorkScope = null;
     this._syncWorkGateResolve = null;

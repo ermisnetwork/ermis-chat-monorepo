@@ -103,13 +103,61 @@ export class ChannelState<ErmisChatGenerics extends ExtendableGenerics = Default
     this.lastMsgSeqBeforeChatDeleted = null;
   }
 
+  private _coerceDate(value: unknown): Date | null {
+    if (value instanceof Date) {
+      return Number.isFinite(value.getTime()) ? value : null;
+    }
+    if (typeof value === 'string' || typeof value === 'number') {
+      const parsed = new Date(value);
+      return Number.isFinite(parsed.getTime()) ? parsed : null;
+    }
+    return null;
+  }
+
+  private _normalizeMessageDates<T extends Record<string, any>>(message: T): T {
+    if (!message || typeof message !== 'object') return message;
+    if (message.created_at !== undefined && !(message.created_at instanceof Date)) {
+      const parsed = this._coerceDate(message.created_at);
+      if (parsed) {
+        (message as any).created_at = parsed;
+      }
+    }
+    if (message.updated_at !== undefined && message.updated_at !== null && !(message.updated_at instanceof Date)) {
+      const parsed = this._coerceDate(message.updated_at);
+      if (parsed) {
+        (message as any).updated_at = parsed;
+      }
+    }
+    if (message.pinned_at !== undefined && message.pinned_at !== null && !(message.pinned_at instanceof Date)) {
+      const parsed = this._coerceDate(message.pinned_at);
+      if (parsed) {
+        (message as any).pinned_at = parsed;
+      }
+    }
+    return message;
+  }
+
+  private _messageCreatedAtMs(message: { created_at?: unknown }): number {
+    if (!message || message.created_at === undefined || message.created_at === null) return 0;
+    if (message.created_at instanceof Date) {
+      const ms = message.created_at.getTime();
+      return Number.isFinite(ms) ? ms : 0;
+    }
+    const parsed = this._coerceDate(message.created_at);
+    if (parsed) {
+      (message as any).created_at = parsed;
+      return parsed.getTime();
+    }
+    return 0;
+  }
+
   get messages() {
     return this.messageSets.find((s) => s.isCurrent)?.messages || [];
   }
 
   set messages(messages: Array<ReturnType<ChannelState<ErmisChatGenerics>['formatMessage']>>) {
     const index = this.messageSets.findIndex((s) => s.isCurrent);
-    this.messageSets[index].messages = messages;
+    this.messageSets[index].messages = messages.map((m) => this._normalizeMessageDates(m));
   }
 
   get latestMessages() {
@@ -118,7 +166,7 @@ export class ChannelState<ErmisChatGenerics extends ExtendableGenerics = Default
 
   set latestMessages(messages: Array<ReturnType<ChannelState<ErmisChatGenerics>['formatMessage']>>) {
     const index = this.messageSets.findIndex((s) => s.isLatest);
-    this.messageSets[index].messages = messages;
+    this.messageSets[index].messages = messages.map((m) => this._normalizeMessageDates(m));
   }
 
   /**
@@ -302,12 +350,13 @@ export class ChannelState<ErmisChatGenerics extends ExtendableGenerics = Default
           this._channel.getClient().state.updateUserReference(message.user, this._channel.cid);
         }
 
+        const msgTime = this._messageCreatedAtMs(message);
         if (!this.last_message_at) {
-          this.last_message_at = new Date(message.created_at.getTime());
+          this.last_message_at = new Date(msgTime);
         }
 
-        if (message.created_at.getTime() > this.last_message_at.getTime()) {
-          this.last_message_at = new Date(message.created_at.getTime());
+        if (msgTime > this.last_message_at.getTime()) {
+          this.last_message_at = new Date(msgTime);
         }
       }
 
@@ -388,8 +437,9 @@ export class ChannelState<ErmisChatGenerics extends ExtendableGenerics = Default
       let maxTime = 0;
       for (const msg of msgs) {
         if (msg.status !== 'sending' && msg.created_at) {
-          if (msg.created_at.getTime() > maxTime) {
-            maxTime = msg.created_at.getTime();
+          const msgTime = this._messageCreatedAtMs(msg);
+          if (msgTime > maxTime) {
+            maxTime = msgTime;
           }
         }
       }
@@ -397,17 +447,18 @@ export class ChannelState<ErmisChatGenerics extends ExtendableGenerics = Default
       for (let j = 0; j < msgs.length; j++) {
         const msg = msgs[j];
         if (msg.status === 'sending' && msg.created_at) {
-          if (msg.created_at.getTime() <= maxTime) {
+          const msgTime = this._messageCreatedAtMs(msg);
+          if (msgTime <= maxTime) {
             maxTime += 1;
             msg.created_at = new Date(maxTime);
             changed = true;
           } else {
-            maxTime = msg.created_at.getTime();
+            maxTime = msgTime;
           }
         }
       }
       if (changed) {
-        msgs.sort((a, b) => (a.created_at?.getTime() || 0) - (b.created_at?.getTime() || 0));
+        msgs.sort((a, b) => this._messageCreatedAtMs(a) - this._messageCreatedAtMs(b));
       }
     }
 
@@ -513,13 +564,24 @@ export class ChannelState<ErmisChatGenerics extends ExtendableGenerics = Default
   }
 
   removeQuotedMessageReferences(message: MessageResponse<ErmisChatGenerics>) {
-    const parseMessage = (m: ReturnType<ChannelState<ErmisChatGenerics>['formatMessage']>) =>
-      ({
-        ...m,
-        created_at: m.created_at.toISOString(),
-        pinned_at: m.pinned_at?.toISOString(),
-        updated_at: m.updated_at?.toISOString(),
-      } as unknown as MessageResponse<ErmisChatGenerics>);
+    const parseMessage = (m: ReturnType<ChannelState<ErmisChatGenerics>['formatMessage']>) => {
+      const normalized = this._normalizeMessageDates(m);
+      return {
+        ...normalized,
+        created_at:
+          normalized.created_at instanceof Date
+            ? normalized.created_at.toISOString()
+            : this._coerceDate(normalized.created_at)?.toISOString() || new Date(0).toISOString(),
+        pinned_at:
+          normalized.pinned_at instanceof Date
+            ? normalized.pinned_at.toISOString()
+            : this._coerceDate(normalized.pinned_at)?.toISOString(),
+        updated_at:
+          normalized.updated_at instanceof Date
+            ? normalized.updated_at.toISOString()
+            : this._coerceDate(normalized.updated_at)?.toISOString(),
+      } as unknown as MessageResponse<ErmisChatGenerics>;
+    };
 
     this.messageSets.forEach((set) => {
       const updatedMessages = set.messages
@@ -548,8 +610,8 @@ export class ChannelState<ErmisChatGenerics extends ExtendableGenerics = Default
       if (messageSetIndex !== -1) {
         const msgIndex = this.messageSets[messageSetIndex].messages.findIndex((msg) => msg.id === message.id);
         if (msgIndex !== -1) {
-          this.messageSets[messageSetIndex].messages[msgIndex] = updateFunc(
-            this.messageSets[messageSetIndex].messages[msgIndex],
+          this.messageSets[messageSetIndex].messages[msgIndex] = this._normalizeMessageDates(
+            updateFunc(this.messageSets[messageSetIndex].messages[msgIndex]),
           );
         }
       }
@@ -558,7 +620,7 @@ export class ChannelState<ErmisChatGenerics extends ExtendableGenerics = Default
     if (pinned) {
       const msgIndex = this.pinnedMessages.findIndex((msg) => msg.id === message.id);
       if (msgIndex !== -1) {
-        this.pinnedMessages[msgIndex] = updateFunc(this.pinnedMessages[msgIndex]);
+        this.pinnedMessages[msgIndex] = this._normalizeMessageDates(updateFunc(this.pinnedMessages[msgIndex]));
       }
     }
   }

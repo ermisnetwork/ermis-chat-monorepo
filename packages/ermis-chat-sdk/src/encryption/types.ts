@@ -1411,6 +1411,12 @@ export interface PendingE2eeSendRecord {
   manifest?: E2eeAttachmentManifest[];
   attachment_upload_checkpoints?: Array<PendingE2eeAttachmentUploadCheckpoint | undefined>;
   retry_count: number;
+  /** Consecutive read-only /message/reconcile responses returning HTTP 503 message_delivery_unknown. */
+  reconcile_unknown_count?: number;
+  /** Epoch ms of first HTTP 503 message_delivery_unknown reconcile response for this sealed ciphertext. */
+  reconcile_unknown_first_at?: number;
+  /** True once a single bounded UUID-idempotent POST /message fallback has been attempted after reconcile exhaustion. */
+  reconcile_fallback_attempted?: boolean;
   last_error?: string;
   status: PendingE2eeSendStatus;
   created_at: number;
