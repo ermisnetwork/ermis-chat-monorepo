@@ -77,7 +77,7 @@ const routeParts = new Set([
   'invites', 'accept', 'reject', 'skip', 'leave', 'join', 'members', 'channels', 'messages',
   'message', 'group_info', 'generation', 'external_join', 'operations', 'sync', 'scope_sync',
   'auth', 'login', 'refresh_token', 'google_login', 'verify_otp', 'send_otp', 'devices', 'key_packages',
-  'e2ee', 'connect', 'attachment', 'reconcile', 'users', 'contacts', 'topics', 'remove', 'membership',
+  'e2ee', 'connect', 'attachment', 'reconcile', 'epoch_archives', 'users', 'contacts', 'topics', 'remove', 'membership',
 ]);
 const networkPatterns = /^(client|connection|ws|channel|message|e2ee):([a-z_]+)(?:\(\))?\s*-\s*(Request|Response|Error)\s*-\s*url:/i;
 const statuses = new Set(['network', 'request', 'response']);

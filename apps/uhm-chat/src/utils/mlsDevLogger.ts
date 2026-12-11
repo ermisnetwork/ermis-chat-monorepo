@@ -6,8 +6,9 @@ const diagnostic = /(?:scope_sync_checkpoint result=no_progress|receive_checkpoi
 const syncState = /scope_sync_state status=(idle|syncing|needs_retry|ready|joined_welcome|joined_external|pending_external_join|stale_group_info|skipped|failed) buffered=(present|empty)(?![a-z_])/;
 const pendingSend = /pending_send_checkpoint result=(epoch_stale|epoch_retry|sent|retryable|terminal)(?![a-z_])/;
 const pendingFailure = /pending_send_failed category=(epoch_stale|generation_stale|network_or_local|server|other)(?![a-z_])/;
+const pendingDeferred = /pending_send_deferred reason=[a-z0-9_]+ mode=(started|not_started|unknown) ws_healthy=(true|false|unknown) nav_online=(true|false|unknown)(?![a-z_])/;
 const archiveUpload = /archive_upload_checkpoint result=(permission_blocked|acknowledged|terminal|retryable)(?![a-z_])/;
-const sendIntent = /^mls_send_intent stage=(prepared|dispatch|reconcile|accepted|predecessor|deferred) uuid=[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12} cipher_sha256=(?:[0-9a-f]{64}|none) generation=\d{1,9} epoch=\d{1,9} count=\d{1,9} mode=(started|not_started|unknown)$/i;
+const sendIntent = /^mls_send_intent stage=(prepared|dispatch|reconcile|reconcile_fallback|accepted|predecessor|predecessor_unblocked|failed_terminal|deferred) uuid=[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12} cipher_sha256=(?:[0-9a-f]{64}|none) generation=\d{1,9} epoch=\d{1,9} count=\d{1,9} mode=(started|not_started|unknown)$/i;
 const repeated = new Map<string, number>();
 const receiveDiagnostics = new Map<string, number>();
 const scopeDigests = new Map<string, Promise<string>>();
@@ -167,7 +168,7 @@ export const mlsDevLogger: Logger = (level, message, extraData) => {
     if (result) scopedDiagnostic(details.cid, `protocol_replay:${result}:${reason}`,
       `local=${epoch(details.groupEpoch)} target=${epoch(details.targetEpoch)} result=${result} reason=${reason}`);
   }
-  const marker = message.match(checkpoint)?.[0] || message.match(diagnostic)?.[0] || message.match(syncState)?.[0] || message.match(pendingSend)?.[0] || message.match(pendingFailure)?.[0] || message.match(archiveUpload)?.[0];
+  const marker = message.match(checkpoint)?.[0] || message.match(diagnostic)?.[0] || message.match(syncState)?.[0] || message.match(pendingSend)?.[0] || message.match(pendingFailure)?.[0] || message.match(pendingDeferred)?.[0] || message.match(archiveUpload)?.[0];
   if (marker) capture(marker);
   if (level !== 'warn' && level !== 'error') return;
   // Bound console noise while preserving a first occurrence and later recurrence.

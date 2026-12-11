@@ -1364,7 +1364,10 @@ export class IndexedDBEncryptionStorage implements EncryptionStorageAdapter {
           const currentRecord = request.result as PendingE2eeSendRecord;
           if (replacement?.application_http_started === true && submitted.application_http_started === false &&
               currentRecord.application_http_started !== false) return;
-          if (replacement && currentRecord.application_http_started === true) replacement.application_http_started = true;
+          if (replacement && currentRecord.application_http_started === true &&
+              !(submitted.application_http_started === true && replacement.application_http_started === false)) {
+            replacement.application_http_started = true;
+          }
           const currentStatus = currentRecord.status;
           if (replacement && ((currentStatus === 'sent' && replacement.status !== 'sent') ||
               (currentStatus === 'canceled' && replacement.status !== 'canceled' && replacement.status !== 'sent') ||

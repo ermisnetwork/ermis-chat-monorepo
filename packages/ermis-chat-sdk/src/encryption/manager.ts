@@ -15667,6 +15667,7 @@ export class EncryptionManager<ErmisChatGenerics extends ExtendableGenerics = De
 
   private _freshApplicationSendRecords = new WeakSet<PendingE2eeSendRecord>();
   private _pendingSendReconcileTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  private _pendingSendNotStartedHealAttempts = new Map<string, number>();
 
   private _isReconcileDeliveryUnknownError(error: unknown): boolean {
     if (!error || typeof error !== 'object') return false;
@@ -15743,6 +15744,136 @@ export class EncryptionManager<ErmisChatGenerics extends ExtendableGenerics = De
       clearTimeout(existing);
       this._pendingSendReconcileTimers.delete(messageId);
     }
+    this._pendingSendNotStartedHealAttempts.delete(messageId);
+  }
+
+  private _classifyDeferredSendReason(error: unknown): string {
+    const typed = error as {
+      code?: unknown;
+      offlinePrecheck?: unknown;
+      isOffline?: unknown;
+      status?: unknown;
+      response?: { status?: unknown };
+    } | null;
+    if (typed?.offlinePrecheck === true) return 'offline_precheck';
+    if (isEpochStaleError(error)) return 'epoch_stale';
+    if (this._isReconcileDeliveryUnknownError(error)) return 'reconcile_503_unknown';
+    const code = typeof typed?.code === 'string' ? typed.code : '';
+    const allowedCodes: Record<string, string> = {
+      ERR_NETWORK: 'network_error',
+      ECONNABORTED: 'network_error',
+      ETIMEDOUT: 'network_error',
+      ECONNRESET: 'network_error',
+      provider_mutation_busy: 'provider_mutation_busy',
+      pending_send_conflict: 'pending_send_conflict',
+      provider_persistence_uncertain: 'provider_persistence_uncertain',
+      provider_checkpoint_conflict: 'provider_checkpoint_conflict',
+      provider_checkpoint_invalid: 'provider_checkpoint_invalid',
+      recovery_scope_changed: 'recovery_scope_changed',
+      old_group_generation: 'old_group_generation',
+      client_upgrade_required: 'client_upgrade_required',
+      mls_scope_binding_pending: 'mls_scope_binding_pending',
+      mls_generation_binding_pending: 'mls_generation_binding_pending',
+      mls_mutation_outcome_pending: 'mls_mutation_outcome_pending',
+      pending_send_checkpoint_invalid: 'pending_send_checkpoint_invalid',
+      application_checkpoint_missing: 'application_checkpoint_missing',
+      application_receipt_invalid: 'application_receipt_invalid',
+    };
+    if (code && allowedCodes[code]) return allowedCodes[code];
+    if (typed?.isOffline === true) return 'network_error';
+    const status = Number(typed?.response?.status ?? typed?.status);
+    if (Number.isFinite(status)) {
+      if (status >= 500) return 'http_5xx';
+      if (status >= 400) return 'http_4xx';
+    }
+    return 'local_error';
+  }
+
+  private _traceDeferredSendDiagnostic(record: PendingE2eeSendRecord, error: unknown): void {
+    const reason = this._classifyDeferredSendReason(error);
+    const mode = record.application_http_started === true ? 'started' : record.application_http_started === false ? 'not_started' : 'unknown';
+    const ws = this.client?.wsConnection;
+    const wsHealthy = ws ? (ws.isHealthy === true ? 'true' : 'false') : 'unknown';
+    const navOnline = typeof navigator !== 'undefined' && typeof navigator.onLine === 'boolean'
+      ? (navigator.onLine ? 'true' : 'false')
+      : 'unknown';
+    sdkLog('info', `pending_send_deferred reason=${reason} mode=${mode} ws_healthy=${wsHealthy} nav_online=${navOnline}`);
+  }
+
+  private _schedulePendingSendNotStartedSelfHeal(record: PendingE2eeSendRecord, error: unknown): void {
+    if (
+      !record.message_id ||
+      record.operation_kind === 'update' ||
+      !record.mls_ciphertext ||
+      record.application_http_started !== false ||
+      record.status === 'sent' ||
+      record.status === 'canceled' ||
+      record.status === 'failed_terminal' ||
+      this._pendingSendReconcileTimers.has(record.message_id)
+    ) {
+      return;
+    }
+    if (this._isNetworkOfflineForSend()) return;
+    const code = typeof (error as { code?: unknown } | null)?.code === 'string'
+      ? String((error as { code?: string }).code)
+      : '';
+    if ([
+      'provider_mutation_busy',
+      'pending_send_conflict',
+      'provider_persistence_uncertain',
+      'provider_checkpoint_conflict',
+      'provider_checkpoint_invalid',
+      'recovery_scope_changed',
+      'old_group_generation',
+      'client_upgrade_required',
+      'pending_send_checkpoint_invalid',
+    ].includes(code)) {
+      return;
+    }
+    const status = Number((error as any)?.response?.status ?? (error as any)?.status);
+    if (Number.isFinite(status) && status >= 400 && status < 500 && !isEpochStaleError(error)) {
+      return;
+    }
+    const priorAttempts = this._pendingSendNotStartedHealAttempts.get(record.message_id) || 0;
+    if (priorAttempts >= EncryptionManager._PENDING_RECONCILE_BACKOFF_MS.length) {
+      return;
+    }
+    const delayMs = EncryptionManager._PENDING_RECONCILE_BACKOFF_MS[priorAttempts];
+    this._pendingSendNotStartedHealAttempts.set(record.message_id, priorAttempts + 1);
+    const scope = this._captureSyncScopeGuard();
+    const messageId = record.message_id;
+    const timer = setTimeout(() => {
+      this._pendingSendReconcileTimers.delete(messageId);
+      void (async () => {
+        try {
+          scope();
+          if (this._isNetworkOfflineForSend()) return;
+          const latest = await this.storage?.loadPendingE2eeSend(messageId);
+          scope();
+          if (
+            !latest ||
+            !latest.mls_ciphertext ||
+            latest.application_http_started !== false ||
+            latest.status !== 'failed_retryable'
+          ) {
+            return;
+          }
+          if (this._pendingE2eeSendJobs.has(messageId)) {
+            this._resumePendingE2eeSendRequests.add(messageId);
+            return;
+          }
+          const liveParams = this._liveParamsForPendingE2eeSend(latest);
+          scope();
+          void this._processQueuedE2eeAttachmentMessage(latest, liveParams);
+        } catch {
+          // Scope retired or unavailable; do not resurrect stale work.
+        }
+      })();
+    }, delayMs);
+    if (typeof (timer as { unref?: () => void }).unref === 'function') {
+      (timer as { unref: () => void }).unref();
+    }
+    this._pendingSendReconcileTimers.set(messageId, timer);
   }
 
   private _schedulePendingSendReconcileSelfHeal(record: PendingE2eeSendRecord): void {
@@ -18110,9 +18241,15 @@ export class EncryptionManager<ErmisChatGenerics extends ExtendableGenerics = De
   }
 
   private _isNetworkOfflineForSend(): boolean {
-    if (typeof navigator !== 'undefined' && navigator.onLine === false) return true;
     if (this._channelEvidenceWasOffline) return true;
-    if (this.client?.wsConnection && this.client.wsConnection.isHealthy === false) return true;
+    const ws = this.client?.wsConnection;
+    if (ws) {
+      if (ws.isHealthy === false) return true;
+      // A live healthy WebSocket proves real transport connectivity even when
+      // OS/VPN/proxy/browser quirks leave navigator.onLine stuck at false.
+      if (ws.isHealthy === true) return false;
+    }
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) return true;
     return false;
   }
 
@@ -18167,7 +18304,7 @@ export class EncryptionManager<ErmisChatGenerics extends ExtendableGenerics = De
         // Never mark application_http_started=true while offline: keep the sealed
         // ciphertext queued with application_http_started=false so reconnect submits
         // it via POST /message instead of locking it to the read-only /message/reconcile route.
-        throw Object.assign(new Error('Network Error'), { code: 'ERR_NETWORK', isOffline: true });
+        throw Object.assign(new Error('Network Error'), { code: 'ERR_NETWORK', isOffline: true, offlinePrecheck: true });
       }
       if (!fresh) {
         await this._assertRestoredSendGeneration(record, assertRecord); assertRecord();
@@ -18197,7 +18334,7 @@ export class EncryptionManager<ErmisChatGenerics extends ExtendableGenerics = De
         record = {...durable};
         if (this._shouldFallbackAfterReconcileUnknown(durable)) {
           if (this._isNetworkOfflineForSend()) {
-            throw Object.assign(new Error('Network Error'), { code: 'ERR_NETWORK', isOffline: true });
+            throw Object.assign(new Error('Network Error'), { code: 'ERR_NETWORK', isOffline: true, offlinePrecheck: true });
           }
           // After confirmed repeated HTTP 503 message_delivery_unknown responses,
           // attempt one bounded UUID-idempotent POST /message with the exact same
@@ -18344,6 +18481,7 @@ export class EncryptionManager<ErmisChatGenerics extends ExtendableGenerics = De
       // Stale continuations cannot mark another scope's job or publish their result.
       assertScope();
       this._traceApplicationIntent('deferred', record);
+      this._traceDeferredSendDiagnostic(record, error);
       if (!['recovery_scope_changed','provider_checkpoint_conflict','provider_checkpoint_invalid','provider_persistence_uncertain','pending_send_conflict'].includes((error as {code?: string})?.code || '')) {
         const now = Date.now();
         const isDeliveryUnknown = (reconciling || fallbackSubmit) && this._isReconcileDeliveryUnknownError(error);
@@ -18387,6 +18525,10 @@ export class EncryptionManager<ErmisChatGenerics extends ExtendableGenerics = De
           if (activeChannel && typeof (activeChannel as any).failPendingE2eeAttachmentUpload === 'function') {
             (activeChannel as any).failPendingE2eeAttachmentUpload(record.message_id, error);
           }
+        } else if (nextRecord.application_http_started !== false && isDeliveryUnknown) {
+          this._schedulePendingSendReconcileSelfHeal(nextRecord);
+        } else if (nextRecord.application_http_started === false) {
+          this._schedulePendingSendNotStartedSelfHeal(nextRecord, error);
         }
       }
       throw error;
@@ -18673,6 +18815,12 @@ export class EncryptionManager<ErmisChatGenerics extends ExtendableGenerics = De
         this._isReconcileDeliveryUnknownError(err)
       ) {
         this._schedulePendingSendReconcileSelfHeal(record);
+      } else if (
+        !isTerminal &&
+        record.mls_ciphertext &&
+        record.application_http_started === false
+      ) {
+        this._schedulePendingSendNotStartedSelfHeal(record, err);
       }
       sdkLog('info', `pending_send_checkpoint result=${isTerminal ? 'terminal' : 'retryable'}`);
       const status = Number((err as any)?.response?.status ?? (err as any)?.status);
@@ -19400,6 +19548,7 @@ export class EncryptionManager<ErmisChatGenerics extends ExtendableGenerics = De
     this._pendingMutationReconcileTimers.clear();
     for (const timer of this._pendingSendReconcileTimers.values()) clearTimeout(timer);
     this._pendingSendReconcileTimers.clear();
+    this._pendingSendNotStartedHealAttempts.clear();
     if (this._lkgBackupTrailingTimer) clearTimeout(this._lkgBackupTrailingTimer);
     this._lkgBackupTrailingTimer = null;
     this._lkgBackupPendingTrigger = null;

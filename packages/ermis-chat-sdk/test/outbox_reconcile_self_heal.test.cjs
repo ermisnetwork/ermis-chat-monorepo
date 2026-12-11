@@ -27,7 +27,7 @@ function unknown503() {
   return { response: { status: 503, data: { reason: 'message_delivery_unknown' } } };
 }
 
-async function createFixture() {
+async function createFixture(options = {}) {
   const w = await loadWasm();
   const user = `outbox-self-heal-${++sequence}`;
   const device = 'device-qa';
@@ -38,7 +38,7 @@ async function createFixture() {
     .digest('hex');
 
   const m = new EncryptionManager();
-  const storage = new IndexedDBEncryptionStorage(user);
+  const storage = new IndexedDBEncryptionStorage(user, options.logger || (() => {}));
   Object.assign(m, {
     storage,
     userId: user,
@@ -51,7 +51,7 @@ async function createFixture() {
   m.initialized = true;
   const chatClient = new ErmisChat('fixture', 'project', 'http://fixture.invalid', {
     browser: false,
-    logger: () => {},
+    logger: options.logger || (() => {}),
   });
   chatClient._setUser({ id: user });
   chatClient.deviceId = device;
@@ -586,6 +586,188 @@ test('SH-WEB-05b: Channel._hydrateTopicPreviewsFromLocalCache preserves Date cre
       ),
     );
   } finally {
+    await f.close();
+  }
+});
+
+test('SH-WEB-OFFLINE-GATE-01a: navigator.onLine=false does not block E2EE send when wsConnection.isHealthy=true', async () => {
+  const f = await createFixture();
+  const originalNavigator = globalThis.navigator;
+  const requests = [];
+  try {
+    Object.defineProperty(globalThis, 'navigator', {
+      configurable: true,
+      value: { onLine: false },
+    });
+    f.chatClient.wsConnection = { isHealthy: true };
+    f.m.e2eeClient.sendMessage = async (_t, _id, body, options) => {
+      requests.push({ id: body.message.id, reconcileOnly: Boolean(options?.reconcileOnly) });
+      return {
+        message: {
+          id: body.message.id,
+          msg_seq: requests.length,
+          last_event_seq: requests.length,
+          created_at: '2026-12-11T10:05:00.000Z',
+        },
+      };
+    };
+
+    const msgId = randomUUID();
+    const res = await f.send('check link https://github.com/Sub2s/skypc-issues/issues/226', msgId);
+    assert.equal(res.message.id, msgId);
+    assert.equal(requests.length, 1);
+    assert.equal(requests[0].reconcileOnly, false);
+    const persisted = await f.m.storage.loadPendingE2eeSend(msgId);
+    assert.equal(persisted.status, 'sent');
+  } finally {
+    if (originalNavigator === undefined) delete globalThis.navigator;
+    else Object.defineProperty(globalThis, 'navigator', { configurable: true, value: originalNavigator });
+    await f.close();
+  }
+});
+
+test('SH-WEB-OFFLINE-GATE-01b: real offline (ws unhealthy or absent with navigator.onLine=false) still defers without HTTP and logs diagnostic reason', async () => {
+  const logs = [];
+  const f = await createFixture({ logger: (_level, message) => logs.push(String(message)) });
+  const originalNavigator = globalThis.navigator;
+  let sendCalls = 0;
+  try {
+    f.m.e2eeClient.sendMessage = async () => {
+      sendCalls += 1;
+      throw new Error('must not reach HTTP while offline');
+    };
+
+    // Case 1: wsConnection.isHealthy === false
+    Object.defineProperty(globalThis, 'navigator', {
+      configurable: true,
+      value: { onLine: false },
+    });
+    f.chatClient.wsConnection = { isHealthy: false };
+    const id1 = randomUUID();
+    await assert.rejects(
+      f.send('offline ws down', id1),
+      (err) => err?.code === 'ERR_NETWORK' && err?.isOffline === true && err?.offlinePrecheck === true,
+    );
+    assert.equal(sendCalls, 0);
+    const held1 = await f.m.storage.loadPendingE2eeSend(id1);
+    assert.equal(held1.application_http_started, false);
+    assert.equal(held1.status, 'failed_retryable');
+    assert.ok(
+      logs.some((line) => line.includes('pending_send_deferred reason=offline_precheck mode=not_started ws_healthy=false nav_online=false')),
+      `expected diagnostic marker, got: ${logs.join(' | ')}`,
+    );
+
+    // Case 2: wsConnection absent + navigator.onLine === false
+    f.chatClient.wsConnection = null;
+    assert.equal(f.m._isNetworkOfflineForSend(), true);
+  } finally {
+    if (originalNavigator === undefined) delete globalThis.navigator;
+    else Object.defineProperty(globalThis, 'navigator', { configurable: true, value: originalNavigator });
+    await f.close();
+  }
+});
+
+test('SH-WEB-STORAGE-EPOCH-STALE-CLEAR: authoritative true->false clear persists after 400 epoch_stale while stale false caller still cannot clear true', async () => {
+  const f = await createFixture();
+  const id = randomUUID();
+  try {
+    const initial = await f.m._prepareApplicationSend({
+      message_id: id,
+      cid: f.cid,
+      e2ee_group_id: f.cid,
+      channel_type: 'team',
+      channel_id: f.cid.slice(5),
+      operation_kind: 'send',
+      payload: { text: 'epoch stale clear test' },
+      status: 'sending',
+      created_at: 1,
+      updated_at: 1,
+    });
+    assert.equal(initial.application_http_started, false);
+
+    // Winner marks true
+    const marked = { ...initial, application_http_started: true };
+    assert.equal(await f.m.storage.savePendingE2eeSendOutcome(initial, marked), true);
+    assert.equal((await f.m.storage.loadPendingE2eeSend(id)).application_http_started, true);
+
+    // Stale caller still holding initial (false) must NOT clear true
+    assert.equal(await f.m.storage.savePendingE2eeSendOutcome(initial, { ...initial, last_error: 'stale' }), true);
+    assert.equal((await f.m.storage.loadPendingE2eeSend(id)).application_http_started, true);
+
+    // Authoritative winner holding marked (true) clearing to false (after 400 epoch_stale) MUST persist false
+    const current = await f.m.storage.loadPendingE2eeSend(id);
+    assert.equal(current.application_http_started, true);
+    assert.equal(
+      await f.m.storage.savePendingE2eeSendOutcome(current, { ...current, application_http_started: false }),
+      true,
+    );
+    assert.equal((await f.m.storage.loadPendingE2eeSend(id)).application_http_started, false);
+  } finally {
+    await f.close();
+  }
+});
+
+test('SH-WEB-OUTBOX-NOT-STARTED-SELF-HEAL: transient pre-HTTP failure on mode=not_started auto-heals in background and unblocks subsequent sends', async () => {
+  const f = await createFixture();
+  const originalBackoff = EncryptionManager._PENDING_RECONCILE_BACKOFF_MS;
+  const id = randomUUID();
+  const nextId = randomUUID();
+  let sendAttempts = 0;
+  let healComplete;
+  const healed = new Promise((resolve) => { healComplete = resolve; });
+  try {
+    EncryptionManager._PENDING_RECONCILE_BACKOFF_MS = [25, 50, 100];
+    const ch = f.chatClient.channel('team', f.cid.slice(5));
+    ch.data = { cid: f.cid, type: 'team', id: f.cid.slice(5), mls_enabled: true };
+    ch.initialized = true;
+    f.chatClient.activeChannels[f.cid] = ch;
+    const origComplete = ch.completePendingE2eeAttachmentUpload.bind(ch);
+    ch.completePendingE2eeAttachmentUpload = (mid, response) => {
+      origComplete(mid, response);
+      if (mid === id) healComplete(response);
+    };
+
+    // First attempt: simulate authoritative 400 epoch_stale whose recovery temporarily fails,
+    // leaving durable record at application_http_started=false & status='failed_retryable'.
+    let recoveryCalls = 0;
+    f.m._recoverEpochStaleGroup = async () => {
+      recoveryCalls += 1;
+      if (recoveryCalls === 1) {
+        throw Object.assign(new Error('Transient sync hiccup'), { code: 'ERR_NETWORK' });
+      }
+    };
+    f.m.e2eeClient.sendMessage = async (_t, _id, body) => {
+      sendAttempts += 1;
+      if (body.message.id === id && sendAttempts === 1) {
+        throw { response: { status: 400, data: { message: 'epoch_stale: current epoch differs' } } };
+      }
+      return {
+        message: {
+          id: body.message.id,
+          msg_seq: sendAttempts,
+          last_event_seq: sendAttempts,
+          created_at: '2026-12-11T10:06:00.000Z',
+        },
+      };
+    };
+
+    await assert.rejects(f.send('transient epoch_stale failure', id));
+    const afterFirstFail = await f.m.storage.loadPendingE2eeSend(id);
+    assert.equal(afterFirstFail.application_http_started, false, '400 epoch_stale must clear application_http_started back to false');
+    assert.equal(afterFirstFail.status, 'failed_retryable');
+
+    // Background not_started self-heal timer must fire automatically without F5 or manual Retry.
+    await Promise.race([
+      healed,
+      new Promise((_, reject) => setTimeout(() => reject(new Error('not_started self-heal did not trigger in time')), 2000)),
+    ]);
+    assert.equal(await f.m.storage.loadPendingE2eeSend(id), null, 'healed record should be cleaned up after sent');
+
+    // Subsequent message immediately sends cleanly
+    const nextRes = await f.send('message after auto-heal', nextId);
+    assert.equal(nextRes.message.id, nextId);
+  } finally {
+    EncryptionManager._PENDING_RECONCILE_BACKOFF_MS = originalBackoff;
     await f.close();
   }
 });

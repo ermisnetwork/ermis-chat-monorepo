@@ -1,19 +1,10 @@
-import { useEffect, useRef, useState, useSyncExternalStore } from 'react';
+import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Check, LockKeyhole, RefreshCw } from 'lucide-react';
 import type { ErmisChat } from '@ermis-network/ermis-chat-sdk';
 import { recordMlsRepairDiagnostic } from '@/utils/mlsRepairDiagnostics';
 import { SECURE_SESSION_WORKING_LIMIT_MS, secureSessionPresentation } from './secureSessionNotice';
 import { useSecureSessionRecovery } from './useSecureSessionRecovery';
-
-function subscribeConnection(changed: () => void) {
-  window.addEventListener('online', changed);
-  window.addEventListener('offline', changed);
-  return () => {
-    window.removeEventListener('online', changed);
-    window.removeEventListener('offline', changed);
-  };
-}
 
 export function SecureSessionBanner({ client, channelCid, scopeCid, sendReady, canRecover }: {
   client: ErmisChat;
@@ -24,7 +15,23 @@ export function SecureSessionBanner({ client, channelCid, scopeCid, sendReady, c
 }) {
   const { t, i18n } = useTranslation();
   const notice = useSecureSessionRecovery(client, channelCid, scopeCid);
-  const online = useSyncExternalStore(subscribeConnection, () => navigator.onLine, () => true);
+  const subscribeTransport = useCallback((changed: () => void) => {
+    window.addEventListener('online', changed);
+    window.addEventListener('offline', changed);
+    const sub1 = client.on('connection.changed', changed);
+    const sub2 = client.on('connection.recovered', changed);
+    return () => {
+      window.removeEventListener('online', changed);
+      window.removeEventListener('offline', changed);
+      sub1.unsubscribe();
+      sub2.unsubscribe();
+    };
+  }, [client]);
+  const online = useSyncExternalStore(
+    subscribeTransport,
+    () => navigator.onLine || client.wsConnection?.isHealthy === true,
+    () => true,
+  );
   const [now, setNow] = useState(Date.now);
   const [showSuccess, setShowSuccess] = useState(false);
   const sawRecovery = useRef(false);

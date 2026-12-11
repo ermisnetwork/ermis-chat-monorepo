@@ -333,7 +333,6 @@ export class Channel<ErmisChatGenerics extends ExtendableGenerics = DefaultGener
           error.code === 'ERR_NETWORK' ||
           error.isOffline === true ||
           error.isWSFailure ||
-          (typeof navigator !== 'undefined' && navigator.onLine === false) ||
           !this.getClient().wsConnection?.isHealthy;
         this.state.updateMessageStatus(messageId, isOfflineError ? 'failed_offline' : 'error');
         const failedMsg = this._findLocalMessageById(messageId);
@@ -691,7 +690,7 @@ export class Channel<ErmisChatGenerics extends ExtendableGenerics = DefaultGener
       typedError?.code === 'ERR_NETWORK' ||
       typedError?.isOffline === true ||
       typedError?.isWSFailure === true ||
-      (typeof navigator !== 'undefined' && navigator.onLine === false) ||
+      (!this.getClient().wsConnection && typeof navigator !== 'undefined' && navigator.onLine === false) ||
       typedError?.message?.toLowerCase().includes('network error') === true ||
       this.getClient().wsConnection?.isHealthy === false);
     this.state.updateMessageById(messageId, (message) => ({
