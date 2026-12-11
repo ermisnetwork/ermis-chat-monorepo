@@ -1068,7 +1068,9 @@ export class EncryptionManager<ErmisChatGenerics extends ExtendableGenerics = De
   private _gapSyncInFlight = new Map<string, Promise<void>>();
   private _gapSyncRetryTimers = new Map<string, ReturnType<typeof setTimeout>>();
   private _gapSyncPendingReasons = new Map<string, string>();
+  private _pendingSnapshotLocks = new Map<string, Promise<void>>();
   private _lkgSelfRescueAttemptedEpoch = new Map<string, number>();
+  private _lastHistoryMissSyncAt = new Map<string, number>();
 
   /** Lazy accessor for Layer 1 Contiguous `msg_seq` Gap Gate + 250ms Reorder Hold. */
   public _getRealtimeGapGate(): RealtimeMsgSeqGapGate<Record<string, unknown>> {
@@ -1081,6 +1083,55 @@ export class EncryptionManager<ErmisChatGenerics extends ExtendableGenerics = De
       });
     }
     return this._realtimeGapGate;
+  }
+
+  /** Observe a non-E2EE (e.g. system) message's canonical `msg_seq` so system messages never create false gaps. */
+  public observeNonE2eeMessageSeq(routeCid: string, message: Record<string, unknown> | null | undefined): void {
+    const seq = extractCanonicalMsgSeq(message);
+    if (seq === null || !routeCid) return;
+    const groupCid = this._resolveMessageE2eeGroupId(message as any, routeCid);
+    if (!this._realtimeGapGate && !this.groups.has(groupCid)) return;
+    const readyHeld = this._getRealtimeGapGate().observeKnownSeq(routeCid, groupCid, seq);
+    if (readyHeld.length > 0) {
+      this._scheduleReorderHoldDrain(routeCid, groupCid, readyHeld);
+    }
+  }
+
+  /**
+   * Self-heal tail messages dropped by ephemeral WebSocket delivery when channel history
+   * (`watch()`/`query()`) observes uncached current/future-epoch `content_type: 'mls'` rows.
+   * Respects Layer 2: never invokes `process_message()` directly from history hydration —
+   * schedules a bounded, rate-limited sequential `scope_sync` from the durable cursor.
+   */
+  public scheduleHistoryCacheMissSync(
+    routeCid: string,
+    uncachedMessages: Array<Record<string, unknown>>,
+  ): boolean {
+    if (!this.initialized || !this.e2eeClient || !routeCid || !uncachedMessages?.length) return false;
+    const groupCid = this._resolveChannelE2eeGroupId(routeCid, this._getActiveChannel(routeCid));
+    if (!this.groups.has(groupCid)) return false;
+    if (this._isEncryptionProcessingBlockedForRoute(routeCid, groupCid)) return false;
+    if (!this._automaticRecoveryAllowed(groupCid)) return false;
+    const localEpoch = this._localEpoch(groupCid);
+    if (localEpoch === undefined) return false;
+    const hasLiveRecoverable = uncachedMessages.some((m) => {
+      const ep = typeof m?.mls_epoch === 'number' ? m.mls_epoch : undefined;
+      return ep === undefined || ep >= localEpoch;
+    });
+    if (!hasLiveRecoverable) return false;
+    if (this._gapSyncInFlight.has(groupCid) || this.isSyncingScope(groupCid)) return false;
+    const now = Date.now();
+    const lastAt = this._lastHistoryMissSyncAt.get(groupCid) || 0;
+    if (now - lastAt < 2000) return false;
+    this._lastHistoryMissSyncAt.set(groupCid, now);
+    sdkLog('info', '[MLS] history_cache_miss_scope_sync', {
+      scope: groupCid,
+      cid: routeCid,
+      uncachedCount: uncachedMessages.length,
+      localEpoch,
+    });
+    void this._triggerGapScopeSync(groupCid, 'history_cache_miss');
+    return true;
   }
 
   private _isSameEpochTooDistantInThePast(
@@ -1141,11 +1192,16 @@ export class EncryptionManager<ErmisChatGenerics extends ExtendableGenerics = De
     work = (async () => {
       let convergedReady = false;
       try {
-        const saved = await this.storage.loadScopeSyncCursor?.(groupCid);
-        let since: EventCursor = saved || {
-          created_at: '1970-01-01T00:00:00.000000000Z',
-          event_id: '',
-        };
+        const saved = await this._loadScopeSyncCursor(groupCid);
+        const activeScopeChannel = this._getActiveChannel(groupCid);
+        let since: EventCursor = saved
+          ? { created_at: saved.created_at, event_id: saved.event_id || ZERO_EVENT_ID }
+          : activeScopeChannel
+            ? this._membershipBoundedEventCursor(activeScopeChannel, null)
+            : { created_at: '1970-01-01T00:00:00.000000000Z', event_id: ZERO_EVENT_ID };
+        if (!since.event_id) {
+          since = { created_at: since.created_at, event_id: ZERO_EVENT_ID };
+        }
         let state: E2eeSyncState | null = null;
         for (let page = 0; page < 10; page++) {
           state = await this._syncChannelFromCursor(groupCid, since);
@@ -1162,7 +1218,16 @@ export class EncryptionManager<ErmisChatGenerics extends ExtendableGenerics = De
         }
         if (convergedReady) {
           this._getRealtimeGapGate().unlockScope(groupCid);
-          await this._flushPendingSnapshotsForScope(groupCid, `gap_sync_${reason}`).catch(() => undefined);
+          const flushed = await this._flushPendingSnapshotsForScope(groupCid, `gap_sync_${reason}`, {
+            respectGapGate: true,
+          }).catch(() => ({ decrypted: [], pending: [], gapBlocked: false }));
+          if (flushed.gapBlocked) {
+            // `/sync` returned ready before a concurrent lower `msg_seq` committed to DB;
+            // keep scope gap-locked so bounded retries fetch the missing lower `msg_seq`
+            // instead of leapfrogging `_lastContiguousByCid` past the hole.
+            convergedReady = false;
+            this._getRealtimeGapGate().lockScope(groupCid);
+          }
         }
       } catch (err) {
         sdkLog('warn', '[MLS] realtime_gap_sync_failed', {
@@ -1196,7 +1261,9 @@ export class EncryptionManager<ErmisChatGenerics extends ExtendableGenerics = De
           } else {
             sdkLog('warn', '[MLS] realtime_gap_sync_unlock_after_retries', { scope: groupCid, reason });
             this._realtimeGapGate.unlockScope(groupCid);
-            void this._flushPendingSnapshotsForScope(groupCid, `gap_sync_fallback_${reason}`).catch(() => undefined);
+            void this._flushPendingSnapshotsForScope(groupCid, `gap_sync_fallback_${reason}`, {
+              respectGapGate: false,
+            }).catch(() => undefined);
           }
         }
       }
@@ -3156,6 +3223,9 @@ export class EncryptionManager<ErmisChatGenerics extends ExtendableGenerics = De
     const result = await this.storage.rollbackToLkgProviderBackup(ownerFence);
     if (!result.rolledBack || !result.provider_bytes) {
       sdkLog('warn', '[MLS] lkg_rollback_skipped', { reason, outcome: result.reason });
+      if (this._providerPersistenceUncertain && result.reason === 'outbound_fence_advanced') {
+        return this._reconcileProviderFromDurableCheckpoint(reason);
+      }
       return false;
     }
     if (wasmModule?.Provider?.from_bytes) {
@@ -3207,6 +3277,81 @@ export class EncryptionManager<ErmisChatGenerics extends ExtendableGenerics = De
     const scopesToFlush = new Set<string>([...restoredScopes, ...this.groups.keys()]);
     for (const scopeCid of scopesToFlush) {
       await this._flushPendingSnapshotsForScope(scopeCid, 'lkg_rollback').catch(() => undefined);
+    }
+    return true;
+  }
+
+  /**
+   * Safe fallback when `_providerPersistenceUncertain` fires after an outbound send has
+   * already committed to IndexedDB (so rolling back to an older LKG snapshot is forbidden
+   * by `outbound_fence_advanced`). Rehydrates the live WASM Provider from the authoritative
+   * durable IndexedDB checkpoint without rewinding past any committed outbound send.
+   */
+  private async _reconcileProviderFromDurableCheckpoint(reason: string): Promise<boolean> {
+    if (
+      !this._providerPersistenceUncertain ||
+      !this.userId ||
+      !this.deviceId ||
+      typeof this.storage.loadProviderCheckpoint !== 'function'
+    ) {
+      return false;
+    }
+    const durableCp = await this.storage.loadProviderCheckpoint(this.userId, this.deviceId).catch(() => null);
+    if (!durableCp?.provider_bytes || durableCp.provider_bytes.byteLength === 0) {
+      return false;
+    }
+    if (wasmModule?.Provider?.from_bytes) {
+      let restoredProvider: any;
+      try {
+        restoredProvider = wasmModule.Provider.from_bytes(new Uint8Array(durableCp.provider_bytes));
+      } catch (err) {
+        sdkLog('warn', '[MLS] durable_checkpoint_corrupt', {
+          reason,
+          error: (err as Error)?.message || String(err),
+        });
+        return false;
+      }
+      const oldProvider = this._activeProvider;
+      this.provider = restoredProvider;
+      this._providerDurableBase = {
+        storage: this.storage,
+        userId: this.userId,
+        deviceId: this.deviceId,
+        revision: durableCp.revision ?? null,
+      };
+      this._providerPersistenceUncertain = false;
+      for (const [cid, marker] of this._groupGenerations) {
+        const previous = this.groups.get(cid);
+        try {
+          const reloaded =
+            marker?.group_generation && marker.group_id
+              ? wasmModule.Group.load_with_group_id(restoredProvider, marker.group_id)
+              : wasmModule.Group.load(restoredProvider, cid);
+          this.groups.set(cid, reloaded);
+          previous?.free?.();
+        } catch {
+          // Group may not exist yet; normal sync/join restores it.
+        }
+      }
+      oldProvider?.free?.();
+      if (typeof this.storage.saveProviderState === 'function') {
+        const canonicalBytes = new Uint8Array(restoredProvider.to_bytes());
+        const guard = this._providerWriteGuard();
+        await this.storage.saveProviderState(this.userId, this.deviceId, canonicalBytes, guard);
+        if (guard) this._advanceProviderRevision(guard);
+      }
+    } else {
+      this._providerPersistenceUncertain = false;
+    }
+    this._scopeSyncBlocked.clear();
+    sdkLog('warn', '[MLS] durable_checkpoint_reconciled', {
+      reason,
+      revision: durableCp.revision ?? null,
+      bytes: durableCp.provider_bytes.byteLength,
+    });
+    this._scheduleLkgBackup('session_hydration');
+    for (const scopeCid of Array.from(this.groups.keys())) {
+      await this._flushPendingSnapshotsForScope(scopeCid, 'durable_checkpoint_reconciled').catch(() => undefined);
     }
     return true;
   }
@@ -8865,6 +9010,22 @@ export class EncryptionManager<ErmisChatGenerics extends ExtendableGenerics = De
     return message.updated_at || message.created_at || this._nowCursor();
   }
 
+  private _withPendingSnapshotLock<T>(routeCid: string, work: () => Promise<T>): Promise<T> {
+    const prev = this._pendingSnapshotLocks.get(routeCid) || Promise.resolve();
+    let release!: () => void;
+    const next = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const tail = prev.then(() => next);
+    this._pendingSnapshotLocks.set(routeCid, tail);
+    return prev.then(work).finally(() => {
+      release();
+      if (this._pendingSnapshotLocks.get(routeCid) === tail) {
+        this._pendingSnapshotLocks.delete(routeCid);
+      }
+    });
+  }
+
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   private async _rememberPendingE2eeSnapshot(routeCid: string, message: Record<string, any>): Promise<void> {
     if (
@@ -8874,12 +9035,14 @@ export class EncryptionManager<ErmisChatGenerics extends ExtendableGenerics = De
       return;
     }
     try {
-      const existing = await this.storage.loadPendingE2eeSnapshots(routeCid);
-      const cursor = this._pendingSnapshotCursor(message);
-      await this._savePendingSnapshots(routeCid, [
-        ...existing,
-        this._toPendingSnapshot(routeCid, this._pendingSnapshotEventType(message), message, cursor, cursor),
-      ]);
+      await this._withPendingSnapshotLock(routeCid, async () => {
+        const existing = await this.storage.loadPendingE2eeSnapshots(routeCid);
+        const cursor = this._pendingSnapshotCursor(message);
+        await this._savePendingSnapshots(routeCid, [
+          ...existing,
+          this._toPendingSnapshot(routeCid, this._pendingSnapshotEventType(message), message, cursor, cursor),
+        ]);
+      });
     } catch (err) {
       sdkLog('warn', '[Encryption] Failed to persist pending E2EE snapshot:', routeCid, err);
     }
@@ -8995,63 +9158,153 @@ export class EncryptionManager<ErmisChatGenerics extends ExtendableGenerics = De
   private async _flushPendingSnapshotsForScope(
     scopeCid: string,
     trigger = 'unlock',
-  ): Promise<{ decrypted: StoredMessage[]; pending: PendingE2eeSnapshot[] }> {
+    options?: { respectGapGate?: boolean },
+  ): Promise<{ decrypted: StoredMessage[]; pending: PendingE2eeSnapshot[]; gapBlocked: boolean }> {
     if (
       typeof (this.storage as any)?.loadPendingE2eeSnapshots !== 'function' ||
       typeof (this.storage as any)?.savePendingE2eeSnapshots !== 'function'
     ) {
-      return { decrypted: [], pending: [] };
+      return { decrypted: [], pending: [], gapBlocked: false };
     }
-    const pendingCids = this._pendingRouteCidsForScope(scopeCid);
-    const pendingSnapshots: PendingE2eeSnapshot[] = [];
+    const respectGapGate = options?.respectGapGate === true;
+    const allDecrypted: StoredMessage[] = [];
+    let finalPending: PendingE2eeSnapshot[] = [];
+    let gapBlocked = false;
 
-    for (const pendingCid of pendingCids) {
-      pendingSnapshots.push(...(await this.storage.loadPendingE2eeSnapshots(pendingCid)));
+    for (let pass = 0; pass < 5; pass++) {
+      const pendingCids = this._pendingRouteCidsForScope(scopeCid);
+      const pendingSnapshots: PendingE2eeSnapshot[] = [];
+
+      for (const pendingCid of pendingCids) {
+        pendingSnapshots.push(...(await this.storage.loadPendingE2eeSnapshots(pendingCid)));
+      }
+
+      const retryBatch = this._dedupePendingSnapshots(pendingSnapshots);
+      if (retryBatch.length === 0) {
+        gapBlocked = false;
+        break;
+      }
+
+      // Layer 1 Gap Gate protection: when flushing after a gap-triggered scope_sync,
+      // never decrypt snapshots whose `msg_seq > lastContiguousSeq + 1` ahead of a still-missing
+      // lower `msg_seq` (e.g. a concurrent sender whose DB commit lagged behind `/sync`).
+      let eligibleBatch = retryBatch;
+      const gapHeldBatch: PendingE2eeSnapshot[] = [];
+      if (respectGapGate && this._realtimeGapGate) {
+        const sortedForGap = [...retryBatch].sort((a, b) => {
+          const cidA = a.cid || scopeCid;
+          const cidB = b.cid || scopeCid;
+          if (cidA !== cidB) return cidA.localeCompare(cidB);
+          const seqA = extractCanonicalMsgSeq(a.message as any) ?? Number.MAX_SAFE_INTEGER;
+          const seqB = extractCanonicalMsgSeq(b.message as any) ?? Number.MAX_SAFE_INTEGER;
+          if (seqA !== seqB) return seqA - seqB;
+          return new Date(String((a.message as any)?.created_at || 0)).getTime() - new Date(String((b.message as any)?.created_at || 0)).getTime();
+        });
+        const expectedNextByCid = new Map<string, number>();
+        eligibleBatch = [];
+        for (const snap of sortedForGap) {
+          const routeCid = snap.cid || scopeCid;
+          const seq = extractCanonicalMsgSeq(snap.message as any);
+          if (seq === null) {
+            eligibleBatch.push(snap);
+            continue;
+          }
+          if (!expectedNextByCid.has(routeCid)) {
+            const last = this._realtimeGapGate.getLastContiguousSeq(routeCid);
+            expectedNextByCid.set(routeCid, last === undefined ? -1 : last + 1);
+          }
+          const expectedNext = expectedNextByCid.get(routeCid)!;
+          if (expectedNext < 0) {
+            eligibleBatch.push(snap);
+            expectedNextByCid.set(routeCid, seq + 1);
+          } else if (seq <= expectedNext) {
+            eligibleBatch.push(snap);
+            if (seq === expectedNext) expectedNextByCid.set(routeCid, seq + 1);
+          } else {
+            gapHeldBatch.push(snap);
+          }
+        }
+      }
+      gapBlocked = gapHeldBatch.length > 0;
+      if (eligibleBatch.length === 0) {
+        finalPending = retryBatch;
+        break;
+      }
+
+      const attemptedVersions = new Set<string>(eligibleBatch.map((s) => s.version));
+      const retryMessages = eligibleBatch.map((snapshot) => ({
+        ...(snapshot.message as any),
+        cid: snapshot.cid || (snapshot.message as any)?.cid || scopeCid,
+      }));
+      const { decrypted, buffered } = await this.decryptApplicationMessages(scopeCid, retryMessages);
+      const bufferedSet = new Set<unknown>(buffered);
+      const bufferedVersions = new Set(buffered.map((message: any) => this._pendingSnapshotVersion(message)));
+      const stillPendingEligible = eligibleBatch.filter((snapshot, idx) =>
+        bufferedSet.has(retryMessages[idx]) ||
+        bufferedVersions.has(snapshot.version) ||
+        bufferedVersions.has(this._pendingSnapshotVersion(snapshot.message as any)),
+      );
+      const stillPending = [...stillPendingEligible, ...gapHeldBatch];
+      const stillPendingVersions = new Set<string>(stillPendingEligible.map((s) => s.version));
+      const resolvedVersions = new Set<string>();
+      for (const ver of attemptedVersions) {
+        if (!stillPendingVersions.has(ver)) resolvedVersions.add(ver);
+      }
+      const cidsToSave = new Set<string>([
+        ...pendingCids,
+        ...retryBatch.map((snapshot) => snapshot.cid || scopeCid),
+        ...stillPending.map((snapshot) => snapshot.cid || scopeCid),
+      ]);
+      const pendingByRouteCid = new Map<string, PendingE2eeSnapshot[]>();
+
+      for (const snapshot of stillPending) {
+        const routeCid = snapshot.cid || scopeCid;
+        const existing = pendingByRouteCid.get(routeCid) || [];
+        existing.push(snapshot);
+        pendingByRouteCid.set(routeCid, existing);
+      }
+
+      let newlyArrivedCount = 0;
+      const persistedPending: PendingE2eeSnapshot[] = [];
+      for (const pendingCid of cidsToSave) {
+        await this._withPendingSnapshotLock(pendingCid, async () => {
+          const liveNow = await this.storage.loadPendingE2eeSnapshots(pendingCid);
+          const survivors: PendingE2eeSnapshot[] = [];
+          for (const snap of liveNow) {
+            if (!attemptedVersions.has(snap.version)) {
+              if (!gapHeldBatch.some((g) => g.version === snap.version)) {
+                newlyArrivedCount += 1;
+              }
+              survivors.push(snap);
+            } else if (!resolvedVersions.has(snap.version)) {
+              survivors.push(snap);
+            }
+          }
+          const merged = this._dedupePendingSnapshots([
+            ...survivors,
+            ...(pendingByRouteCid.get(pendingCid) || []),
+          ]);
+          await this._savePendingSnapshots(pendingCid, merged);
+          persistedPending.push(...merged);
+        });
+      }
+
+      if (decrypted.length > 0) {
+        allDecrypted.push(...decrypted);
+        sdkLog('info', '[MLS] instant_redecrypt_count', {
+          scope: scopeCid,
+          count: decrypted.length,
+          remaining: persistedPending.length,
+          trigger,
+        });
+        this._publishDecryptedMessages(decrypted);
+      }
+      finalPending = persistedPending;
+      if (newlyArrivedCount === 0 && decrypted.length === 0) break;
+      if (newlyArrivedCount === 0 && !gapBlocked) break;
     }
 
-    const retryBatch = this._dedupePendingSnapshots(pendingSnapshots);
-    if (retryBatch.length === 0) return { decrypted: [], pending: [] };
-
-    const retryMessages = retryBatch.map((snapshot) => ({
-      ...(snapshot.message as any),
-      cid: snapshot.cid || (snapshot.message as any)?.cid || scopeCid,
-    }));
-    const { decrypted, buffered } = await this.decryptApplicationMessages(scopeCid, retryMessages);
-    const bufferedSet = new Set<unknown>(buffered);
-    const bufferedVersions = new Set(buffered.map((message: any) => this._pendingSnapshotVersion(message)));
-    const stillPending = retryBatch.filter((snapshot, idx) =>
-      bufferedSet.has(retryMessages[idx]) ||
-      bufferedVersions.has(snapshot.version) ||
-      bufferedVersions.has(this._pendingSnapshotVersion(snapshot.message as any)),
-    );
-    const cidsToSave = new Set<string>([
-      ...pendingCids,
-      ...retryBatch.map((snapshot) => snapshot.cid || scopeCid),
-      ...stillPending.map((snapshot) => snapshot.cid || scopeCid),
-    ]);
-    const pendingByRouteCid = new Map<string, PendingE2eeSnapshot[]>();
-
-    for (const snapshot of stillPending) {
-      const routeCid = snapshot.cid || scopeCid;
-      const existing = pendingByRouteCid.get(routeCid) || [];
-      existing.push(snapshot);
-      pendingByRouteCid.set(routeCid, existing);
-    }
-
-    for (const pendingCid of cidsToSave) {
-      await this._savePendingSnapshots(pendingCid, pendingByRouteCid.get(pendingCid) || []);
-    }
-
-    if (decrypted.length > 0) {
-      sdkLog('info', '[MLS] instant_redecrypt_count', {
-        scope: scopeCid,
-        count: decrypted.length,
-        remaining: stillPending.length,
-        trigger,
-      });
-    }
-    this._publishDecryptedMessages(decrypted);
-    return { decrypted, pending: stillPending };
+    return { decrypted: allDecrypted, pending: finalPending, gapBlocked };
   }
 
   private async _flushPendingE2eeSnapshots(
@@ -9060,14 +9313,26 @@ export class EncryptionManager<ErmisChatGenerics extends ExtendableGenerics = De
     const pending = this._dedupePendingSnapshots(await this.storage.loadPendingE2eeSnapshots(cid));
     if (pending.length === 0) return { decrypted: [], pending: [] };
 
+    const attemptedVersions = new Set<string>(pending.map((s) => s.version));
     const { decrypted, buffered } = await this.decryptApplicationMessages(
       cid,
       pending.map((snapshot) => snapshot.message as any),
     );
     const bufferedVersions = new Set(buffered.map((message: any) => this._pendingSnapshotVersion(message)));
     const stillPending = pending.filter((snapshot) => bufferedVersions.has(snapshot.version));
-    await this._savePendingSnapshots(cid, stillPending);
-    return { decrypted, pending: stillPending };
+    const stillPendingVersions = new Set<string>(stillPending.map((s) => s.version));
+    const resolvedVersions = new Set<string>();
+    for (const ver of attemptedVersions) {
+      if (!stillPendingVersions.has(ver)) resolvedVersions.add(ver);
+    }
+    let merged: PendingE2eeSnapshot[] = stillPending;
+    await this._withPendingSnapshotLock(cid, async () => {
+      const liveNow = await this.storage.loadPendingE2eeSnapshots(cid);
+      const survivors = liveNow.filter((snap) => !resolvedVersions.has(snap.version));
+      merged = this._dedupePendingSnapshots([...survivors, ...stillPending]);
+      await this._savePendingSnapshots(cid, merged);
+    });
+    return { decrypted, pending: merged };
   }
 
   /**
@@ -10685,7 +10950,9 @@ export class EncryptionManager<ErmisChatGenerics extends ExtendableGenerics = De
       }
 
       if (!result?.events || result.events.length === 0) {
-        const flushed = await this._flushPendingSnapshotsForScope(cid); assertSyncScope();
+        const flushed = await this._flushPendingSnapshotsForScope(cid, 'scope_sync_empty', {
+          respectGapGate: this._realtimeGapGate?.isScopeGapLocked(cid) ?? false,
+        }); assertSyncScope();
         const advancedEmptyCursor =
           result?.has_more &&
           result?.filtered_cursor_safe === true &&
@@ -10708,7 +10975,7 @@ export class EncryptionManager<ErmisChatGenerics extends ExtendableGenerics = De
           },
         );
         await this._saveEncryptionSyncCheckpoint({ scopeCursors: { [cid]: nextDurable } }); assertSyncScope();
-        if (finalState.status === 'ready') {
+        if (finalState.status === 'ready' && !flushed.gapBlocked) {
           this._realtimeGapGate?.unlockScope(cid);
         }
         this._emitSyncState(finalState); assertSyncScope();
@@ -18974,7 +19241,7 @@ export class EncryptionManager<ErmisChatGenerics extends ExtendableGenerics = De
             if (batchStored && batchStored.length === prepared.length) {
               for (let i = 0; i < prepared.length; i++) {
                 this._decryptedMsgIds.add(this._messageVersionKey(prepared[i].msg));
-                this._realtimeGapGate?.recordContiguousSeq(
+                this._getRealtimeGapGate().recordContiguousSeq(
                   prepared[i].routeCid,
                   prepared[i].groupCid,
                   extractCanonicalMsgSeq(prepared[i].msg),
@@ -19013,7 +19280,7 @@ export class EncryptionManager<ErmisChatGenerics extends ExtendableGenerics = De
       const existing = await storage.loadMessage(msg.id); assertScope();
       if (this._isSupersededApplicationProjection(existing, routeCid, msg)) {
         this._decryptedMsgIds.add(this._messageVersionKey(msg));
-        this._realtimeGapGate?.recordContiguousSeq(routeCid, groupCid, extractCanonicalMsgSeq(msg));
+        this._getRealtimeGapGate().recordContiguousSeq(routeCid, groupCid, extractCanonicalMsgSeq(msg));
         await this._clearRepairIssue(routeCid, msg); assertScope();
         decrypted.push(existing!);
         continue;
@@ -19025,13 +19292,13 @@ export class EncryptionManager<ErmisChatGenerics extends ExtendableGenerics = De
       }
       if (cacheMatches && !existing!.mls_ciphertext_hash) {
         // Display compatibility for old rows; never treat this as an atomic provider proof.
-        this._realtimeGapGate?.recordContiguousSeq(routeCid, groupCid, extractCanonicalMsgSeq(msg));
+        this._getRealtimeGapGate().recordContiguousSeq(routeCid, groupCid, extractCanonicalMsgSeq(msg));
         decrypted.push(existing!); await this._clearRepairIssue(routeCid, msg); assertScope(); continue;
       }
       try {
         const stored = await this._receiveApplicationCheckpoint(routeCid, groupCid, msg, retainedZero ? 0 : undefined); assertScope();
         this._decryptedMsgIds.add(this._messageVersionKey(msg));
-        this._realtimeGapGate?.recordContiguousSeq(routeCid, groupCid, extractCanonicalMsgSeq(msg));
+        this._getRealtimeGapGate().recordContiguousSeq(routeCid, groupCid, extractCanonicalMsgSeq(msg));
         await this._clearRepairIssue(routeCid, msg); assertScope();
         decrypted.push(stored);
       } catch (error) {
@@ -19133,6 +19400,7 @@ export class EncryptionManager<ErmisChatGenerics extends ExtendableGenerics = De
     for (const timer of this._gapSyncRetryTimers.values()) clearTimeout(timer);
     this._gapSyncRetryTimers.clear();
     this._gapSyncPendingReasons.clear();
+    this._pendingSnapshotLocks.clear();
     this._realtimeGapGate?.destroy();
     this._realtimeGapGate = null;
     this._gapSyncInFlight.clear();

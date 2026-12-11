@@ -801,3 +801,217 @@ test('SH-MANUAL-RETRY-WEB-01: manual Try again recovers LKG uncertainty, escalat
     await f.close();
   }
 });
+
+test('BUG-WEB-GAP-SYNC-EMPTY-EVENT-ID-01: _triggerGapScopeSync always sends valid ZERO_EVENT_ID when no cursor is saved yet', async () => {
+  const f = await createRealFixture();
+  try {
+    f.manager.e2eeClient = {};
+    let capturedSince = null;
+    f.manager._syncChannelFromCursor = async (_cid, since) => {
+      capturedSince = since;
+      return { status: 'ready', has_more: false, needs_retry: false };
+    };
+    f.manager._getRealtimeGapGate().lockScope(f.cid);
+    await f.manager._triggerGapScopeSync(f.cid, 'reorder_timeout');
+    assert.ok(capturedSince, '_syncChannelFromCursor must be invoked');
+    assert.equal(
+      capturedSince.event_id,
+      '00000000-0000-0000-0000-000000000000',
+      'event_id MUST be valid ZERO_EVENT_ID (never empty string) for creator scopes without saved cursor',
+    );
+  } finally {
+    await f.close();
+  }
+});
+
+test('BUG-WEB-PENDING-SNAPSHOT-CLOBBER-01: concurrent _rememberPendingE2eeSnapshot during _flushPendingSnapshotsForScope is never overwritten and drains completely', async () => {
+  const f = await createRealFixture();
+  try {
+    const m1 = f.encryptSeq(1, 'CLOBBER-MSG-1');
+    const m2 = f.encryptSeq(2, 'CLOBBER-MSG-2');
+    const m3 = f.encryptSeq(3, 'CLOBBER-MSG-3');
+
+    await f.manager._rememberPendingE2eeSnapshot(f.cid, m1);
+
+    let injectedConcurrent = false;
+    const origDecrypt = f.manager.decryptApplicationMessages.bind(f.manager);
+    f.manager.decryptApplicationMessages = async (scopeCid, messages) => {
+      if (!injectedConcurrent) {
+        injectedConcurrent = true;
+        // Simulate 2 realtime messages arriving concurrently while pass 1 is awaiting decryptApplicationMessages
+        await Promise.all([
+          f.manager._rememberPendingE2eeSnapshot(f.cid, m2),
+          f.manager._rememberPendingE2eeSnapshot(f.cid, m3),
+        ]);
+      }
+      return origDecrypt(scopeCid, messages);
+    };
+
+    const res = await f.manager._flushPendingSnapshotsForScope(f.cid, 'gap_sync_reorder_timeout');
+    const texts = res.decrypted.map((m) => m.text).sort();
+    assert.deepEqual(
+      texts,
+      ['CLOBBER-MSG-1', 'CLOBBER-MSG-2', 'CLOBBER-MSG-3'],
+      'Snapshots written concurrently during flush MUST NOT be clobbered and MUST all decrypt',
+    );
+    const remaining = await f.storage.loadPendingE2eeSnapshots(f.cid);
+    assert.equal(remaining.length, 0);
+  } finally {
+    await f.close();
+  }
+});
+
+test('BUG-WEB-GAP-FLUSH-LEAPFROG-01: gap-aware _flushPendingSnapshotsForScope never leapfrogs missing msg_seq when /sync lags behind concurrent commit, and drains cleanly once missing seq arrives', async () => {
+  const f = await createRealFixture();
+  try {
+    const m72 = f.encryptSeq(72, 'LEAP-72');
+    const m73 = f.encryptSeq(73, 'LEAP-73');
+    const m74 = f.encryptSeq(74, 'LEAP-74');
+    const m75 = f.encryptSeq(75, 'LEAP-75');
+
+    // Decrypt 72 normally -> anchor is 72
+    const dec72 = await f.manager.decryptApplicationMessages(f.cid, [m72]);
+    assert.equal(dec72.decrypted.length, 1);
+    assert.equal(f.manager._getRealtimeGapGate().getLastContiguousSeq(f.cid), 72);
+
+    // Out-of-order 74 & 75 arrive and are buffered while 73 hasn't committed to DB yet
+    await f.manager._rememberPendingE2eeSnapshot(f.cid, m74);
+    await f.manager._rememberPendingE2eeSnapshot(f.cid, m75);
+    f.manager._getRealtimeGapGate().lockScope(f.cid);
+
+    // Gap-aware flush MUST NOT decrypt 74/75 or jump lastContiguousSeq past missing 73
+    const blockedRes = await f.manager._flushPendingSnapshotsForScope(f.cid, 'gap_sync_reorder_timeout', {
+      respectGapGate: true,
+    });
+    assert.equal(blockedRes.gapBlocked, true, 'Must report gapBlocked while seq 73 is missing');
+    assert.equal(blockedRes.decrypted.length, 0, 'Must NOT decrypt seq 74/75 ahead of missing seq 73');
+    assert.equal(f.manager._getRealtimeGapGate().getLastContiguousSeq(f.cid), 72, 'lastContiguousSeq MUST remain 72');
+    assert.equal((await f.storage.loadPendingE2eeSnapshots(f.cid)).length, 2, 'seq 74/75 must stay buffered');
+
+    // Now /sync retry #1 fetches & decrypts delayed seq 73 -> lastContiguousSeq becomes 73
+    const dec73 = await f.manager.decryptApplicationMessages(f.cid, [m73]);
+    assert.equal(dec73.decrypted.length, 1);
+    assert.equal(f.manager._getRealtimeGapGate().getLastContiguousSeq(f.cid), 73);
+
+    // Gap-aware flush immediately drains 74 & 75 in strict ascending order -> 72 -> 73 -> 74 -> 75!
+    const healedRes = await f.manager._flushPendingSnapshotsForScope(f.cid, 'gap_sync_reorder_timeout', {
+      respectGapGate: true,
+    });
+    assert.equal(healedRes.gapBlocked, false);
+    assert.deepEqual(
+      healedRes.decrypted.map((m) => m.text),
+      ['LEAP-74', 'LEAP-75'],
+    );
+    assert.equal(f.manager._getRealtimeGapGate().getLastContiguousSeq(f.cid), 75);
+    assert.equal((await f.storage.loadPendingE2eeSnapshots(f.cid)).length, 0);
+
+    // Also verify non-E2EE system message seq 76 advances contiguous anchor without false gap (once unlocked)
+    f.manager._getRealtimeGapGate().unlockScope(f.cid);
+    f.manager.observeNonE2eeMessageSeq(f.cid, { id: 'sys-76', cid: f.cid, msg_seq: 76, type: 'system' });
+    assert.equal(f.manager._getRealtimeGapGate().getLastContiguousSeq(f.cid), 76);
+  } finally {
+    await f.close();
+  }
+});
+
+test('BUG-WEB-HISTORY-TAIL-MISS-SYNC-01: scheduleHistoryCacheMissSync triggers rate-limited scope_sync for live-epoch uncached history rows and ignores past-epoch rows', async () => {
+  const f = await createRealFixture();
+  try {
+    f.manager.e2eeClient = {};
+    const triggered = [];
+    f.manager._triggerGapScopeSync = async (scopeCid, reason) => {
+      triggered.push({ scopeCid, reason });
+    };
+    const localEp = f.manager._localEpoch(f.cid);
+    // Past-epoch message MUST NOT spam scope_sync (only relevant if localEp > 0)
+    const pastTriggered = f.manager.scheduleHistoryCacheMissSync(f.cid, [{ id: 'old-1', mls_epoch: localEp - 1 }]);
+    assert.equal(pastTriggered, false, 'Past-epoch uncached rows must not trigger live scope_sync');
+    assert.equal(triggered.length, 0);
+
+    // Current-epoch tail message dropped by WS MUST trigger scope_sync even with archive disabled
+    const liveTriggered = f.manager.scheduleHistoryCacheMissSync(f.cid, [{ id: 'tail-75', mls_epoch: localEp }]);
+    assert.equal(liveTriggered, true, 'Current-epoch uncached tail row must trigger scope_sync');
+    assert.equal(triggered.length, 1);
+    assert.equal(triggered[0].reason, 'history_cache_miss');
+
+    // Immediate repeated call within 2s cooldown MUST be suppressed
+    const throttled = f.manager.scheduleHistoryCacheMissSync(f.cid, [{ id: 'tail-75', mls_epoch: localEp }]);
+    assert.equal(throttled, false, 'Repeated calls within 2s cooldown must be throttled');
+    assert.equal(triggered.length, 1);
+  } finally {
+    await f.close();
+  }
+});
+
+test('BUG-WEB-UNCERTAIN-OUTBOUND-FENCE-DEADLOCK-01: provider_persistence_uncertain with outbound_fence_advanced reconciles safely from authoritative durable checkpoint while preserving signer_mismatch fail-closed', async () => {
+  const f = await createRealFixture();
+  try {
+    // Capture a valid active durable checkpoint in storage
+    const validBytes = new Uint8Array(f.manager.provider.to_bytes());
+    f.storage.loadProviderCheckpoint = async () => ({
+      revision: 'rev-live-42',
+      provider_bytes: validBytes,
+    });
+    f.storage.saveProviderState = async () => {};
+    f.manager._providerDurableBase = {
+      storage: f.storage,
+      userId: f.manager.userId,
+      deviceId: f.manager.deviceId,
+      revision: 'rev-live-42',
+    };
+
+    // 1. Security fence (signer_mismatch) MUST stay fail-closed!
+    f.storage.rollbackToLkgProviderBackup = async () => ({
+      rolledBack: false,
+      reason: 'signer_mismatch',
+    });
+    f.manager._providerPersistenceUncertainFlag = true;
+    const refused = await f.manager.recoverFromLkgProviderBackup('auto_heal_persistence_uncertain');
+    assert.equal(refused, false, 'signer_mismatch must remain strictly fail-closed');
+    assert.equal(f.manager._providerPersistenceUncertainFlag, true);
+
+    // 2. outbound_fence_advanced MUST reconcile safely from authoritative durable checkpoint!
+    f.storage.rollbackToLkgProviderBackup = async () => ({
+      rolledBack: false,
+      reason: 'outbound_fence_advanced',
+    });
+    const healed = await f.manager.recoverFromLkgProviderBackup('auto_heal_persistence_uncertain');
+    assert.equal(healed, true, 'outbound_fence_advanced must reconcile from durable checkpoint instead of bricking');
+    assert.equal(f.manager._providerPersistenceUncertainFlag, false, 'uncertainty flag must clear after reconciliation');
+    assert.ok(f.manager.groups.has(f.cid), 'active group must remain loaded after reconciliation');
+  } finally {
+    await f.close();
+  }
+});
+
+test('BUG-WEB-CANCELED-DRAFT-BLOCKS-LEAVE-01: unsealed canceled/failed_terminal drafts do not block loadMlsCleanupState while active sending/sealed rows still fence leave', async () => {
+  const f = await createRealFixture();
+  try {
+    const cid = f.cid;
+    const base = {
+      cid,
+      e2ee_group_id: cid,
+      channel_type: 'team',
+      channel_id: cid.slice(5),
+      operation_kind: 'send',
+      text: 'draft',
+      payload: { text: 'draft' },
+      e2ee_attachment_ids: [],
+      send_envelope: {},
+      retry_count: 0,
+      created_at: Date.now(),
+      updated_at: Date.now(),
+    };
+    await f.storage.savePendingE2eeSend({ ...base, message_id: 'canceled-unsealed', status: 'canceled', last_error: 'user_canceled' });
+    await f.storage.savePendingE2eeSend({ ...base, message_id: 'failed-terminal-unsealed', status: 'failed_terminal', last_error: 'terminal' });
+    const cleanState = await f.storage.loadMlsCleanupState(cid);
+    assert.equal(cleanState.pending_sends.length, 0, 'Unsealed canceled and failed_terminal drafts MUST NOT block channel leave');
+
+    // A sealed or active sending row MUST still fence cleanup!
+    await f.storage.savePendingE2eeSend({ ...base, message_id: 'active-sending', status: 'sending' });
+    const fencedState = await f.storage.loadMlsCleanupState(cid);
+    assert.equal(fencedState.pending_sends.length, 1, 'Active sending rows must still fence leave');
+  } finally {
+    await f.close();
+  }
+});

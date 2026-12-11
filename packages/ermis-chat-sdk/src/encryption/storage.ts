@@ -4545,7 +4545,17 @@ export class IndexedDBEncryptionStorage implements EncryptionStorageAdapter {
       sends.onsuccess = () => { if (sends.result.length > 100) { tx.abort(); return; }
         // Canonically accepted sends remain durable for idempotent reuse. Only
         // unresolved outcomes fence removal; retain every audit row in storage.
-        state.pending_sends = sends.result.filter(record => record.status !== 'sent'); finish(); };
+        // Unsealed canceled / terminal-failed drafts with no in-flight HTTP transport
+        // have no outstanding delivery obligation and must never permanently block leave.
+        state.pending_sends = sends.result.filter(
+          record =>
+            record.status !== 'sent' &&
+            !(
+              (record.status === 'canceled' || record.status === 'failed_terminal') &&
+              !record.application_http_started &&
+              !record.mls_ciphertext
+            ),
+        ); finish(); };
     }
   }
 

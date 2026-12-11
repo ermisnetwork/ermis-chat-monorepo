@@ -3970,6 +3970,8 @@ export class Channel<ErmisChatGenerics extends ExtendableGenerics = DefaultGener
               .catch((err: unknown) => {
                 this.getClient().logger('error', '[E2EE] Failed to decrypt message', { err, cid: this.cid });
               });
+          } else if (encryptionMgr?.initialized && this.cid && event.message) {
+            encryptionMgr.observeNonE2eeMessageSeq?.(this.cid, event.message as any);
           }
           // if (event.message.pinned) {
           //   channelState.addPinnedMessage(event.message);
@@ -4913,6 +4915,9 @@ export class Channel<ErmisChatGenerics extends ExtendableGenerics = DefaultGener
       (row.content_type === 'mls' || (row.content_type !== 'standard' && !!row.mls_ciphertext)),
     );
     const manager=this.getClient().encryptionManager;
+    if (pending.length && this.cid && manager?.scheduleHistoryCacheMissSync) {
+      manager.scheduleHistoryCacheMissSync(this.cid, pending as any[]);
+    }
     if(restoreHistory && pending.length && manager?.restoreHistoryPage) {
       for(let offset=0;offset<pending.length;offset+=50) {
         void manager.restoreHistoryPage(this.type,this.id,pending.slice(offset,offset+50) as any[], {
