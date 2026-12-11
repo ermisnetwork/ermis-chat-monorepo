@@ -11,7 +11,7 @@ const compiled = ts.transpileModule(fs.readFileSync(filename, 'utf8'), {
 });
 const fixture = new Module(filename, module);
 fixture._compile(compiled.outputText, filename);
-const { hasSecureSessionIssue, scopedRecoveryPresentation, secureSessionPresentation: present, secureSessionScope: scope } = fixture.exports;
+const { effectiveSessionReadiness, hasSecureSessionIssue, scopedRecoveryPresentation, secureSessionPresentation: present, secureSessionScope: scope } = fixture.exports;
 
 test('late channel open reads a retained stop before any new event', () => {
   const retained = Object.freeze({ phase: 'waiting', startedAt: 1000 });
@@ -71,4 +71,24 @@ test('BUG-WEB-TRANSIENT-RETRY-BANNER-01: active sync suppresses false red badge 
   const retained = Object.freeze({ phase: 'waiting', startedAt: 1000 });
   assert.equal(hasSecureSessionIssue(retained, 'blocked', true), true);
   assert.equal(scopedRecoveryPresentation(retained, 'blocked', true), retained);
+});
+
+test('BUG-WEB-RETRY-MID-SESSION-READY-MASK-01: mid-session E2EE degradation overrides stale startup ready so Try again & support banners appear', () => {
+  // Healthy channel stays ready -> no banner or badge.
+  assert.equal(effectiveSessionReadiness('ready', { state: 'ready', reason: 'verified' }, undefined, false), 'ready');
+  // Transient in-flight sync/checkpoint with no observed error does not flash a banner.
+  assert.equal(effectiveSessionReadiness('ready', { state: 'repairing', reason: 'local_checkpoint_pending' }, undefined, true), 'ready');
+  // Stalled idle checkpoint (syncing=false) surfaces retry banner & error badge.
+  const stalledReadiness = effectiveSessionReadiness('ready', { state: 'repairing', reason: 'local_checkpoint_pending' }, { phase: 'retry' }, false);
+  assert.equal(stalledReadiness, 'blocked');
+  assert.equal(scopedRecoveryPresentation({ phase: 'retry' }, stalledReadiness, false)?.phase, 'retry');
+  assert.equal(hasSecureSessionIssue({ phase: 'retry' }, stalledReadiness, false), true);
+  // Mid-session provider_persistence_uncertain overrides stale startup ready even while auto-heal probes run.
+  const uncertainReadiness = effectiveSessionReadiness('ready', { state: 'repairing', reason: 'provider_persistence_uncertain' }, { phase: 'retry' }, false);
+  assert.equal(uncertainReadiness, 'blocked');
+  assert.equal(scopedRecoveryPresentation({ phase: 'retry' }, uncertainReadiness, false)?.phase, 'retry');
+  // Server-authoritative manual_intervention_required ('support') surfaces Help banner (no retry bypass).
+  const supportReadiness = effectiveSessionReadiness('ready', { state: 'manual_intervention_required', reason: 'repair_timeout_elapsed' }, { phase: 'support' }, false);
+  assert.equal(supportReadiness, 'blocked');
+  assert.equal(present(scopedRecoveryPresentation({ phase: 'support' }, supportReadiness, false), 1000, true).action, 'help');
 });

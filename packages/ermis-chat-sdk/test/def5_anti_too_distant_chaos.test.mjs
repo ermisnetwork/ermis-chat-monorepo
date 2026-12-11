@@ -1015,3 +1015,92 @@ test('BUG-WEB-CANCELED-DRAFT-BLOCKS-LEAVE-01: unsealed canceled/failed_terminal 
     await f.close();
   }
 });
+
+test('BUG-WEB-RETRY-UNCERTAIN-UI-EVENT-01: toggling _providerPersistenceUncertain dispatches e2ee.state_changed so UhmMessageInput and SecureSessionBanner react live', async () => {
+  const f = await createRealFixture();
+  try {
+    const events = [];
+    const origDispatch = f.manager.client?.dispatchEvent;
+    f.manager.client = {
+      ...(f.manager.client || {}),
+      dispatchEvent: (ev) => {
+        events.push(ev?.type);
+        return origDispatch?.call(f.manager.client, ev);
+      },
+    };
+    f.manager._providerPersistenceUncertain = true;
+    assert.ok(events.includes('e2ee.state_changed'), 'Setting _providerPersistenceUncertain=true MUST dispatch e2ee.state_changed');
+    assert.equal(f.manager.getE2eeState(f.cid)?.reason, 'provider_persistence_uncertain');
+
+    events.length = 0;
+    f.manager._providerPersistenceUncertain = false;
+    assert.ok(events.includes('e2ee.state_changed'), 'Clearing _providerPersistenceUncertain=false MUST dispatch e2ee.state_changed');
+  } finally {
+    await f.close();
+  }
+});
+
+test('BUG-WEB-MANUAL-RETRY-DISCOVERY-COOLDOWN-01: forceManualRetry resets transport/budget discovery cooldown immediately while strictly refusing upgrade/authorization/manual fences', async () => {
+  const f = await createRealFixture();
+  try {
+    const cid = f.cid;
+    f.manager._wasmArtifactSha256 = 'a'.repeat(64);
+    f.manager._groupGenerations.set(cid, { cid, group_generation: 0, group_id: null, current_epoch: f.manager.getEpoch(cid), status: 'active', updated_at: 1 });
+    await f.manager._writeMlsMutation(cid, null);
+    await f.manager._saveEncryptionSyncCheckpoint();
+    const coord = f.manager._getRecoveryDiscoveryCoordinator();
+    coord.arm = () => {};
+    let failMode = 'transport';
+    let fetchCalls = 0;
+    const origFetch = coord.fetchBatch;
+    coord.fetchBatch = async (cids) => {
+      fetchCalls += 1;
+      if (failMode === 'transport') {
+        return {
+          states: Object.fromEntries(cids.map((c) => [c, { result: 'error', reason: 'infrastructure_unavailable', retryable: true }])),
+          unsupported: false,
+        };
+      }
+      if (failMode === 'upgrade') {
+        return {
+          states: Object.fromEntries(cids.map((c) => [c, { result: 'error', reason: 'client_upgrade_required', retryable: false }])),
+          unsupported: false,
+        };
+      }
+      return {
+        states: Object.fromEntries(cids.map((c) => [c, { result: 'state', generation: { group_generation: 0, current_epoch: 0, state: 'activated', reason: 'ok', retryable: false, recovery_action: 'none', recovery_revision: '1', capability: { protocol_version: 1, automatic_enabled: true } } }])),
+        unsupported: false,
+      };
+    };
+
+    // 1. Initial failure schedules a 30s transport cooldown
+    const first = await coord.request([cid]);
+    assert.equal(first.states[cid].result, 'error');
+    assert.equal(fetchCalls, 1);
+
+    // 2. Automatic request within 30s cooldown MUST remain throttled (0 extra HTTP calls)
+    failMode = 'ok';
+    const throttled = await coord.request([cid]);
+    assert.equal(throttled.states[cid].result, 'error');
+    assert.equal(fetchCalls, 1, 'Background automatic discovery must still respect 30s cooldown');
+
+    // 3. Explicit manual Try again (forceManualRetry: true) MUST bypass transport cooldown immediately!
+    const manual = await coord.request([cid], { forceManualRetry: true });
+    assert.equal(manual.states[cid].result, 'state', 'Manual Try again must run fresh discovery immediately after transport failure');
+    assert.equal(fetchCalls, 2);
+
+    // 4. Security fence: client_upgrade_required (deferred/upgrade) MUST NEVER be bypassed by forceManualRetry!
+    failMode = 'upgrade';
+    const upg = await coord.request([cid]);
+    assert.equal(upg.states[cid].reason, 'client_upgrade_required');
+    assert.equal(fetchCalls, 3);
+    failMode = 'ok';
+    const refused = await coord.request([cid], { forceManualRetry: true });
+    assert.equal(refused.states[cid].reason, 'client_upgrade_required', 'forceManualRetry must never override client_upgrade_required');
+    assert.equal(fetchCalls, 3, 'No HTTP fetch allowed after deferred upgrade fence');
+
+    coord.fetchBatch = origFetch;
+  } finally {
+    await f.close();
+  }
+});

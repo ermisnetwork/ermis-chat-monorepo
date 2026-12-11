@@ -1,6 +1,6 @@
 import { useCallback, useSyncExternalStore } from 'react';
 import type { ErmisChat } from '@ermis-network/ermis-chat-sdk';
-import { hasSecureSessionIssue, scopedRecoveryPresentation } from './secureSessionNotice';
+import { effectiveSessionReadiness, hasSecureSessionIssue, scopedRecoveryPresentation } from './secureSessionNotice';
 
 export function useSecureSessionRecovery(client: ErmisChat, channelCid: string, scopeCid: string, indicator: true): boolean;
 export function useSecureSessionRecovery(client: ErmisChat, channelCid: string, scopeCid: string, indicator?: false): ReturnType<typeof scopedRecoveryPresentation>;
@@ -23,7 +23,7 @@ export function useSecureSessionRecovery(client: ErmisChat, channelCid: string, 
   const read = useCallback(() => {
     const manager = client.encryptionManager;
     if (!manager?.initialized || manager.userId !== user || !scopeCid) return indicator ? false : undefined;
-    const readiness = client.getChannelSessionReadiness(channelCid);
+    const rawReadiness = client.getChannelSessionReadiness(channelCid);
     const observed = manager.getMlsRecoveryPresentation(scopeCid);
     const e2eeState = (manager as any).getE2eeState?.(scopeCid);
     const sessionProgress = (client as any).getSessionSyncProgress?.();
@@ -35,6 +35,7 @@ export function useSecureSessionRecovery(client: ErmisChat, channelCid: string, 
         e2eeState?.reason === 'local_checkpoint_pending' &&
         Boolean((manager as any).isCheckpointInFlight?.())),
     );
+    const readiness = effectiveSessionReadiness(rawReadiness, e2eeState, observed, syncing);
     return indicator
       ? hasSecureSessionIssue(observed, readiness, syncing)
       : scopedRecoveryPresentation(observed, readiness, syncing);

@@ -599,8 +599,12 @@ export class EncryptionManager<ErmisChatGenerics extends ExtendableGenerics = De
     return this._providerPersistenceUncertainFlag;
   }
   private set _providerPersistenceUncertain(value: boolean) {
+    const changed = value !== this._providerPersistenceUncertainFlag;
     const becameUncertain = value && !this._providerPersistenceUncertainFlag;
     this._providerPersistenceUncertainFlag = value;
+    if (changed && this.initialized) {
+      this.client?.dispatchEvent?.({type: 'e2ee.state_changed'} as any);
+    }
     if (becameUncertain) {
       this._scheduleProviderPersistenceAutoHeal('persistence_uncertain_marked');
     }
@@ -5753,9 +5757,9 @@ export class EncryptionManager<ErmisChatGenerics extends ExtendableGenerics = De
     for(const result of results)if(result.status==='rejected'){this._armValidationAckRetry();throw result.reason;}
   }
 
-  private async _discoverMlsRecoveryStates(cids:string[]):Promise<{states:Record<string,MlsRecoveryDiscoveryAppliedItem>;unsupported:boolean}> {
+  private async _discoverMlsRecoveryStates(cids:string[], options?: { forceManualRetry?: boolean }):Promise<{states:Record<string,MlsRecoveryDiscoveryAppliedItem>;unsupported:boolean}> {
     if(this._mlsRecoveryDiscoverySupported===false)return{states:{},unsupported:true};
-    try {return await this._getRecoveryDiscoveryCoordinator().request(cids);}
+    try {return await this._getRecoveryDiscoveryCoordinator().request(cids, options);}
     catch(error){if((error as {code?:string})?.code==='client_upgrade_required')return {states:Object.fromEntries(cids.map(cid=>[cid,{result:'error',reason:'client_upgrade_required',retryable:false}])),unsupported:false};throw error;}
   }
 
@@ -14399,6 +14403,7 @@ export class EncryptionManager<ErmisChatGenerics extends ExtendableGenerics = De
     cid: string,
     discoveredState?: MlsGenerationStateResponse,
     discoveryUnsupported = false,
+    options?: { forceManualRetry?: boolean },
   ): Promise<MlsGenerationRecoveryResult> {
     const existing = this._generationRecoveryWork.get(cid);
     if (existing) return existing;
@@ -14406,7 +14411,7 @@ export class EncryptionManager<ErmisChatGenerics extends ExtendableGenerics = De
     const work = Promise.resolve().then(async () => {
       assertOwner();
       try {
-        const result = await this._recoverMlsGeneration(channelType, channelId, cid, assertOwner, discoveredState, discoveryUnsupported);
+        const result = await this._recoverMlsGeneration(channelType, channelId, cid, assertOwner, discoveredState, discoveryUnsupported, options?.forceManualRetry === true);
         assertOwner();
         this._presentGenerationRecovery(cid, result);
         return result;
@@ -14461,7 +14466,7 @@ export class EncryptionManager<ErmisChatGenerics extends ExtendableGenerics = De
         const automatic = this._generationRecoveryWork.get(scopeCid);
         if (!automatic && phase !== 'confirming') await this.reconcileGroupInfoRefresh(scopeCid);
         assertOwner();
-        const recovery = await (automatic ?? this.recoverMlsGeneration(parts.channelType, parts.channelId, scopeCid));
+        const recovery = await (automatic ?? this.recoverMlsGeneration(parts.channelType, parts.channelId, scopeCid, undefined, false, { forceManualRetry: true }));
         assertOwner();
         if (recovery.status !== 'recovered' && recovery.status !== 'history_incomplete') return;
         let ready = await this.ensureChannelReady(parts.channelType, parts.channelId, scopeCid, {source: 'manual_retry'});
@@ -14545,6 +14550,7 @@ export class EncryptionManager<ErmisChatGenerics extends ExtendableGenerics = De
     assertOwner: () => void,
     discoveredState?: MlsGenerationStateResponse,
     discoveryUnsupported = false,
+    forceManualRetry = false,
   ): Promise<MlsGenerationRecoveryResult> {
     if (!this.initialized || !this.e2eeClient || !this.userId || !this.deviceId) {
       throw new Error('[Encryption] Not initialized');
@@ -14609,7 +14615,7 @@ export class EncryptionManager<ErmisChatGenerics extends ExtendableGenerics = De
 
     let state = discoveredState;
     if (!state) {
-      const discovery = await this._discoverMlsRecoveryStates([cid]);
+      const discovery = await this._discoverMlsRecoveryStates([cid], forceManualRetry ? { forceManualRetry: true } : undefined);
       if (discovery.unsupported) {
         return unsupportedDiscoveryResult();
       }

@@ -103,7 +103,7 @@ export const UhmMessageInput: React.FC<UhmMessageInputProps> = ({
         : undefined;
       update();
     };
-    const subscriptions = ['e2ee.channel_ready','e2ee.sync_state','e2ee.session_progress','channel.updated']
+    const subscriptions = ['e2ee.channel_ready','e2ee.sync_state','e2ee.session_progress','e2ee.state_changed','e2ee.recovery_presentation_changed','channel.updated']
       .map(type => client.on(type as any, update));
     subscriptions.push(client.on('e2ee.initialized' as any, observeLocalState));
     observeLocalState();

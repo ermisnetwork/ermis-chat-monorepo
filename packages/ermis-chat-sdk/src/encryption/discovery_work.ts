@@ -64,7 +64,7 @@ export class DurableRecoveryDiscoveryCoordinator {
   assertCurrent(): void {this.current();}
   private capabilities(): void {const s=this.context.storage;if(s.recoveryDiscoveryWorkVersion!==1 || !s.loadRecoveryDiscoveryWork || !s.listDueRecoveryDiscoveryWork || !s.saveRecoveryDiscoveryWork)throw recoveryControlError('client_upgrade_required');}
   private clock(): number {const n=this.now();if(!Number.isSafeInteger(n) || n<=0 || !Number.isSafeInteger(n+30_000))throw recoveryControlError('invalid_clock');return n;}
-  private async enqueue(cids: string[], hint?: RecoveryChangedHint): Promise<Record<string,MlsRecoveryDiscoveryAppliedItem>> {
+  private async enqueue(cids: string[], hint?: RecoveryChangedHint, forceManualRetry = false): Promise<Record<string,MlsRecoveryDiscoveryAppliedItem>> {
     this.current();this.capabilities();const s=this.context.storage,now=this.clock();
     const errors:Record<string,MlsRecoveryDiscoveryAppliedItem>={};
     for(let offset=0;offset<cids.length;offset+=200){
@@ -78,20 +78,26 @@ export class DurableRecoveryDiscoveryCoordinator {
         const observed=this.context.observedHead?.(cid)||null;
         if(observed && !validHead(observed))throw recoveryControlError('storage_corruption');
         const changedHead=observed && newerHead(observed,knownHead(old));
-        if(old && (hint ? !newerHead(hint.data,knownHead(old)) : old.disposition!=='settled' && !changedHead))continue;
+        const canForceManualReset =
+          forceManualRetry &&
+          !hint &&
+          old !== null &&
+          old.disposition !== 'settled' &&
+          (old.reason === 'transport' || old.reason === 'budget' || old.reason === 'requested');
+        if(old && !canForceManualReset && (hint ? !newerHead(hint.data,knownHead(old)) : old.disposition!=='settled' && !changedHead))continue;
         const retainedHead=observed && newerHead(observed,old?.observed_head||null)?observed:old?.observed_head;
         const next: RecoveryDiscoveryWork={version:1,user_id:this.context.userId,device_id:this.context.deviceId,cid,job_id:crypto.randomUUID(),
           signing_identity_sha256:this.context.signer,artifact_sha256:this.context.artifact,hint:hint?structuredClone(hint):old?.hint||null,
           ...(retainedHead?{observed_head:structuredClone(retainedHead)}:{}),
-          retry_at:Math.max(now+(hint?250:0),old?.lease_id?old.retry_at:0),attempts:0,lease_id:null,disposition:'pending',reason:'requested'};
+          retry_at:canForceManualReset?now:Math.max(now+(hint?250:0),old?.lease_id?old.retry_at:0),attempts:0,lease_id:null,disposition:'pending',reason:'requested'};
         changes.push({cid,expected:old,next});
       }
       if(changes.length){await this.change(changes,guard);this.current();guard.assertOwner();}
     }
     return errors;
   }
-  async request(cids: string[]): Promise<RecoveryDiscoveryResult<MlsRecoveryDiscoveryAppliedItem>> {
-    const unique=[...new Set(cids)];await this.context.maintain();this.current();const errors=await this.enqueue(unique);const result=await this.run();this.current();
+  async request(cids: string[], options?: { forceManualRetry?: boolean }): Promise<RecoveryDiscoveryResult<MlsRecoveryDiscoveryAppliedItem>> {
+    const unique=[...new Set(cids)];await this.context.maintain();this.current();const errors=await this.enqueue(unique,undefined,options?.forceManualRetry===true);const result=await this.run();this.current();
     const states: Record<string,MlsRecoveryDiscoveryAppliedItem>={...Object.fromEntries(unique.filter(cid=>result.states[cid]).map(cid=>[cid,result.states[cid]])),...errors},missing=unique.filter(cid=>!states[cid]);
     // A retained terminal scheduling reason must not turn into a fresh infrastructure retry loop.
     // This projects only an error; durable discovery metadata never restores a Ready/server state.

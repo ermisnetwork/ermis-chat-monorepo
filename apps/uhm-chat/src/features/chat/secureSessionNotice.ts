@@ -5,6 +5,23 @@ export const SECURE_SESSION_WORKING_LIMIT_MS = 30_000;
 const blocked: MlsRecoveryPresentation = Object.freeze({ phase: 'retry' });
 const syncingNotice: MlsRecoveryPresentation = Object.freeze({ phase: 'syncing' });
 
+export function effectiveSessionReadiness(
+  rawReadiness: string | undefined,
+  e2eeState: { state?: string; reason?: string } | null | undefined,
+  observed: MlsRecoveryPresentation | undefined,
+  syncing = false,
+): string | undefined {
+  if (rawReadiness !== 'ready') return rawReadiness;
+  if (!e2eeState || e2eeState.state === 'ready') return rawReadiness;
+  const degradedMidSession =
+    Boolean(observed) ||
+    !syncing ||
+    e2eeState.state === 'manual_intervention_required' ||
+    e2eeState.state === 'upgrade_required' ||
+    e2eeState.reason === 'provider_persistence_uncertain';
+  return degradedMidSession ? 'blocked' : rawReadiness;
+}
+
 export function scopedRecoveryPresentation(
   observed: MlsRecoveryPresentation | undefined,
   readiness: string | undefined,
