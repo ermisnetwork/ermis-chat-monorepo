@@ -133,6 +133,7 @@ export {
   isOwnerMember,
   isFriendChannel,
   canStartDirectCall,
+  canEnableChannelE2ee,
   canManageChannel,
   canRemoveTargetMember,
   canBanTargetMember,

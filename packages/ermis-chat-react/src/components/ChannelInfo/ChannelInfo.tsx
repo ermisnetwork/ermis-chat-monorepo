@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { Virtualizer as _Virtualizer } from 'virtua';
-import { canManageChannel, CHANNEL_ROLES } from '../../channelRoleUtils';
+import { canEnableChannelE2ee, canManageChannel, CHANNEL_ROLES } from '../../channelRoleUtils';
 import { isGroupChannel, isTopicChannel } from '../../channelTypeUtils';
 import { useBannedState } from '../../hooks/useBannedState';
 import { useBlockedState } from '../../hooks/useBlockedState';
@@ -727,7 +727,13 @@ export const ChannelInfo: React.FC<ChannelInfoProps> = React.memo((props) => {
                 encryptionEpoch={encryptionEpoch}
                 onRotateKey={!isTopic && isE2ee && canManageChannel(currentUserRole) ? handleRotateKey : undefined}
                 rotateKeyDisabled={isRotatingKey || isBlocked || isClosedTopic}
-                onEnableE2ee={!isTopic && !isE2ee && (currentUserRole === CHANNEL_ROLES.OWNER || canManageChannel(currentUserRole) || (channel?.data as any)?.created_by_id === currentUserId) ? handleEnableE2ee : undefined}
+                onEnableE2ee={canEnableChannelE2ee({
+                  currentUserRole,
+                  createdById: (channel?.data as any)?.created_by_id,
+                  currentUserId,
+                  isTopic,
+                  isE2ee,
+                }) ? handleEnableE2ee : undefined}
                 enableE2eeDisabled={isEnablingE2ee || isBlocked || isClosedTopic || !client?.encryptionManager?.initialized}
                 searchLabel={actionsSearchLabel}
                 settingsLabel={actionsSettingsLabel}

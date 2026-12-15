@@ -71,6 +71,21 @@ export function isFriendChannel(
   return isOwnerMember(targetMember?.channel_role as string) && isOwnerMember(currentMember?.channel_role as string);
 }
 
+/** Checks whether the current user can enable E2EE on a channel (Owner/Admin only, matching Bellboy `/enable`). */
+export function canEnableChannelE2ee(options: {
+  currentUserRole?: string;
+  createdById?: string | null;
+  currentUserId?: string | null;
+  isTopic?: boolean;
+  isE2ee?: boolean;
+}): boolean {
+  const { currentUserRole, createdById, currentUserId, isTopic, isE2ee } = options;
+  if (isTopic || isE2ee) return false;
+  if (currentUserRole === CHANNEL_ROLES.OWNER || currentUserRole === 'admin') return true;
+  // Fallback when member role has not hydrated yet on a freshly created channel.
+  return !currentUserRole && Boolean(currentUserId) && createdById === currentUserId;
+}
+
 /** Checks whether both participants in a direct channel have accepted the relationship. */
 export function canStartDirectCall(
   channel: Channel | null | undefined,

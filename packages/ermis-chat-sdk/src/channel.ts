@@ -4311,11 +4311,46 @@ export class Channel<ErmisChatGenerics extends ExtendableGenerics = DefaultGener
         break;
       case 'channel.updated':
         if (event.channel) {
+          const wasE2ee = channel.data?.mls_enabled === true;
           channel._mergeChannelDataFromEvent(event.channel);
+          const isNowE2ee = channel.data?.mls_enabled === true;
 
-          // Metadata delivery does not request offline catch-up. The online Welcome/
-          // Commit owner applies locally; a new invitation has its own admission path.
+          if (!wasE2ee && isNowE2ee && channel.type !== 'topic' && channel.cid) {
+            // Propagate live parent team E2EE enablement to mounted non-gated child topic
+            // channels so topic headers/wrappers repaint the E2EE badge immediately.
+            const activeChannels = this.getClient().activeChannels || {};
+            for (const active of Object.values(activeChannels)) {
+              if (
+                active &&
+                active.cid !== channel.cid &&
+                active.type === 'topic' &&
+                active.data?.parent_cid === channel.cid &&
+                (active.data as any)?.gate !== true
+              ) {
+                active._callChannelListeners({
+                  ...event,
+                  type: 'channel.updated',
+                  cid: active.cid,
+                  channel: active.data,
+                } as any);
+              }
+            }
 
+            // Self-heal if ephemeral Welcome was dropped or awaits external join.
+            const encryptionMgrUpdated = this.getClient().encryptionManager;
+            if (
+              channel.id &&
+              encryptionMgrUpdated?.initialized &&
+              !encryptionMgrUpdated.ownsE2eeGroup?.(channel.cid) &&
+              typeof encryptionMgrUpdated.ensureChannelReady === 'function'
+            ) {
+              void encryptionMgrUpdated
+                .ensureChannelReady(channel.type, channel.id, channel.cid, {
+                  source: 'channel_e2ee_enabled',
+                })
+                .catch(() => {});
+            }
+          }
         }
         break;
       case 'pollchoice.new':
@@ -4736,7 +4771,21 @@ export class Channel<ErmisChatGenerics extends ExtendableGenerics = DefaultGener
               const disposition = await encryptionMgrProto.processMlsWelcome(this.cid, protoMsg,
                 mlsProtocolProcessingOptions(event, protoMsg, this.cid, false),
                 {created_at: event.created_at!, event_id: protoMsg.event_id || (event as any).event_id});
-              if (disposition === 'pending_external_join') this.getClient().logger('warn', '[Encryption Event] Welcome awaits the existing join operation', {cid: this.cid});
+              if (disposition === 'pending_external_join') {
+                this.getClient().logger('warn', '[Encryption Event] Welcome awaits the existing join operation', {cid: this.cid});
+                if (
+                  this.type !== 'topic' &&
+                  this.id &&
+                  this.cid &&
+                  typeof encryptionMgrProto.ensureChannelReady === 'function'
+                ) {
+                  void encryptionMgrProto
+                    .ensureChannelReady(this.type, this.id, this.cid, {
+                      source: 'welcome_pending_external_join',
+                    })
+                    .catch(() => {});
+                }
+              }
               if (disposition === 'pending_membership') this.getClient().logger('info', '[Encryption Event] Welcome awaits membership');
               if (disposition === 'obsolete_welcome') this.getClient().logger('info', '[Encryption Event] Welcome skipped as obsolete');
             } catch {

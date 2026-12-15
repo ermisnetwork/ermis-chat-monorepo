@@ -13895,7 +13895,7 @@ export class EncryptionManager<ErmisChatGenerics extends ExtendableGenerics = De
     // Check consent before consuming one-shot KeyPackages or staging a Commit.
     // The enable handler remains authoritative if membership changes afterwards.
     const snapshot = await this.client!.post<{channel: {
-      mls_enabled?: boolean; members?: Array<{channel_role?: string}>;
+      mls_enabled?: boolean; members?: Array<{user_id?: string; channel_role?: string}>;
     }}>(this.client!.baseURL + `/channels/${channelType}/${channelId}/query`, {
       state: true, watch: false, messages: {limit: 0},
     });
@@ -13910,7 +13910,29 @@ export class EncryptionManager<ErmisChatGenerics extends ExtendableGenerics = De
       throw Object.assign(new Error('All members must accept their invites before enabling E2EE. Resolve declined invitations first.'),
         {code: 'e2ee_enable_members_not_accepted'});
     }
-    const {members} = await transport.getKeyPackagesByCid(channelType, channelId); assertTarget();
+    const kpResponse = await transport.getKeyPackagesByCid(channelType, channelId); assertTarget();
+    const members = kpResponse?.members || [];
+    const rosterUserIds = roster.map(member => member?.user_id).filter((id): id is string => Boolean(id));
+    const outcomeUserIds = Array.isArray((kpResponse as any)?.outcomes)
+      ? (kpResponse as any).outcomes.map((o: any) => o?.user_id).filter((id: unknown): id is string => typeof id === 'string' && Boolean(id))
+      : [];
+    const requiredRecipientIds = Array.from(
+      new Set([...(rosterUserIds.length > 0 ? rosterUserIds : targets), ...outcomeUserIds]),
+    ).filter(userId => userId !== this.userId);
+    const membersWithKeyPackages = new Set(
+      members.filter(member => member.key_packages?.length > 0).map(member => member.user_id),
+    );
+    const missingKeyPackageUserIds = requiredRecipientIds.filter(userId => !membersWithKeyPackages.has(userId));
+    if (missingKeyPackageUserIds.length > 0) {
+      throw Object.assign(
+        new Error(
+          `[Encryption] Cannot enable E2EE. The following members have no uploaded KeyPackages: ${missingKeyPackageUserIds.join(
+            ', ',
+          )}. Ask them to sign in once with E2EE enabled, then try again.`,
+        ),
+        { code: 'missing_key_packages', missingUserIds: missingKeyPackageUserIds },
+      );
+    }
     const kps = members.flatMap(member => member.key_packages.map(kp => wasmModule.KeyPackage.from_bytes(new Uint8Array(kp.key_package))));
     const pending = await this._prepareBootstrapMutation(cid, assertTarget, kps,
       {kind: 'enable', channel_type: channelType, channel_id: channelId, target_user_ids: targets}, recoveryPolicy);
