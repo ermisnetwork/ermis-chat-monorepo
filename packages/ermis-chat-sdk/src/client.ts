@@ -830,7 +830,7 @@ export class ErmisChat<ErmisChatGenerics extends ExtendableGenerics = DefaultGen
     const userId = this.userID, deviceId = this.deviceId, uploads = this.standardAttachmentUploadStorage;
     const interval = this.cleaningIntervalRef;
     const epoch = ++this._hostSyncScopeEpoch;
-    this._sessionReadiness = undefined; this._dismissedSessionProgress = undefined; this._sessionEncryptionInitialization = undefined; this._sessionProgressSnapshot = null; this._progressJobs.clear(); this._progressCycle = null; this._historyProgress = null; this._presentedHistoryCids.clear();
+    this._sessionReadiness = undefined; this._dismissedSessionProgress = undefined; this._sessionEncryptionInitialization = undefined; this._sessionProgressSnapshot = null; this._progressJobs.clear(); this._progressCycle = null; this._historyProgress = null; this._presentedHistoryCids.clear(); this._mlsRemovalQueues.clear(); this._startupMetadata.clear(); this._metadataQueries.clear(); this.pendingGroupInfoRefreshEvents = []; this.latestKeyPackagesRemaining = undefined; this.latestKeyPackageRefill = undefined;
     const ownsHost = () => epoch === this._hostSyncScopeEpoch && this.userID === userId && this.deviceId === deviceId &&
       this.encryptionManager === manager && this.messageStorage === storage && this.userCache === cache &&
       this.activeChannels === channels && this.wsConnection === connection && this.tokenManager === tokens &&
@@ -1581,7 +1581,7 @@ export class ErmisChat<ErmisChatGenerics extends ExtendableGenerics = DefaultGen
     return !!event.cid && !!this.encryptionManager?.initialized &&
       (!!event.mls_enabled || !!this.activeChannels[event.cid]?.data?.mls_enabled || !!this.encryptionManager.hasLocalMlsCleanupState?.(event.cid)) &&
       (event.type === 'channel.deleted' || event.type === 'notification.channel_deleted' ||
-       (event.type === 'notification.invite_rejected' && event.member?.user_id === this.userID) ||
+       (event.type === 'notification.invite_rejected' && (event.member?.user_id || event.member?.user?.id) === this.userID) ||
        (event.type === 'member.removed' && (event.member?.user_id || event.user?.id) === this.userID));
   }
 
@@ -1743,11 +1743,21 @@ export class ErmisChat<ErmisChatGenerics extends ExtendableGenerics = DefaultGen
       }
     }
     if (event.type === 'notification.invite_rejected') {
-      if (event.member?.user_id === this.userID && event.cid) {
+      const rejectedUserId = event.member?.user_id || event.member?.user?.id;
+      if (rejectedUserId === this.userID && event.cid) {
         client.state.deleteAllChannelReference(event.cid);
-        this.activeChannels[event.cid]?.state.clearMessages();
-        this.activeChannels[event.cid]?.state.resetSyncState();
-        this.activeChannels[event.cid]?._disconnect();
+        const rejectedChannel = this.activeChannels[event.cid];
+        if (rejectedChannel?.state?.membership) {
+          rejectedChannel.state.membership = {
+            ...rejectedChannel.state.membership,
+            ...(event.member || {}),
+            user_id: rejectedUserId,
+            channel_role: 'rejected',
+          } as any;
+        }
+        rejectedChannel?.state.clearMessages();
+        rejectedChannel?.state.resetSyncState();
+        rejectedChannel?._disconnect();
         if (!durableRemoval) void this._clearChannelLocalStorage(event.cid).catch(err => this.logger('warn', 'Rejected channel storage cleanup failed', {err, cid: event.cid}));
 
         postListenerCallbacks.push(() => {

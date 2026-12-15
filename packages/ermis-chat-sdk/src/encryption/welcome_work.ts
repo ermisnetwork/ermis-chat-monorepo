@@ -8,7 +8,7 @@ import {sha256Hex} from './sha256';
 import {nextWelcomeHistorySource} from './welcome_history';
 
 export type WelcomeWorkChange = (
-  | {kind: 'pending'; record: WelcomeRecoveryCheckpoint; readiness: ExternalJoinReadinessState}
+  | {kind: 'pending'; record: WelcomeRecoveryCheckpoint; readiness: ExternalJoinReadinessState; rejoin?: import('./external_join_work').ExternalJoinRejoinProof}
   | {kind: 'apply'; record: WelcomeRecoveryCheckpoint; checkpoint: JoinPersistenceCheckpoint}
   | {kind: 'reconcile_external'; record: WelcomeRecoveryCheckpoint; checkpoint: JoinPersistenceCheckpoint}
   | {kind: 'manual'; signing_identity_sha256: string; checkpoint: JoinPersistenceCheckpoint}) & {source_revision?: string; source_now?: number};
@@ -23,6 +23,7 @@ export function nextWelcomeWorkBase(expected: ExternalJoinWorkBase, change: Welc
   validateExternalJoinWelcomeBase(base, user, device, cid, row.signing_identity_sha256);
   const removalKey = `mls_removal:v1:${cid}`, removal = state.cleanup.metadata[removalKey];
   const rejoin = row.checkpoint?.rejoin;
+  const pendingRejoin = change.kind === 'pending' ? change.rejoin : undefined;
   if (rejoin) {
     const previous = state.cleanup.marker as import('./types').MlsGroupGenerationMarker | null;
     if (change.kind !== 'apply' || row.status !== 'applied' || !removal || !previous || previous.status !== 'historical' ||
@@ -35,7 +36,19 @@ export function nextWelcomeWorkBase(expected: ExternalJoinWorkBase, change: Welc
       throw recoveryControlError('mls_readd_reconciliation_required');
     }
   }
-  if (!state.provider_bytes || !state.identity_bytes || removal && !rejoin) throw recoveryControlError('local_checkpoint_pending');
+  if (pendingRejoin) {
+    const previous = state.cleanup.marker as import('./types').MlsGroupGenerationMarker | null;
+    if (row.status !== 'pending_external_join' || !removal || !previous || previous.status !== 'historical' ||
+        !equal(pendingRejoin.previous_marker, previous) || !equal(pendingRejoin.removal, removal) ||
+        previous.group_generation !== row.group_generation || row.epoch <= previous.current_epoch ||
+        !Number.isSafeInteger(pendingRejoin.canonical_epoch) || pendingRejoin.canonical_epoch < row.epoch ||
+        !Number.isFinite(Date.parse(pendingRejoin.membership_created_at)) ||
+        Date.parse(row.event_cursor.created_at) < Date.parse(pendingRejoin.membership_created_at) - 1 ||
+        state.cleanup.metadata[`external_candidate:v1:${cid}`] || state.cleanup.metadata[`mls_rebootstrap_candidate:v1:${cid}`]) {
+      throw recoveryControlError('mls_readd_reconciliation_required');
+    }
+  }
+  if (!state.provider_bytes || !state.identity_bytes || (removal && !rejoin && !pendingRejoin)) throw recoveryControlError('local_checkpoint_pending');
   const control = state.control, generationDisposition = row.status === 'superseded_by_generation';
   if (generationDisposition) validateWelcomeGenerationDisposition(row);
   if (control && (control.group_generation > (generationDisposition ? row.checkpoint!.marker.group_generation : row.group_generation) || control.group_generation === (generationDisposition ? row.checkpoint!.marker.group_generation : row.group_generation) &&

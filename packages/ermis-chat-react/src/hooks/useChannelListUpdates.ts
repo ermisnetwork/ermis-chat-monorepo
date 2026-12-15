@@ -105,12 +105,13 @@ export function useChannelListUpdates(
       // mark it as read immediately so unreadCount resets to 0.
       // Skip markRead if the current user is banned, blocked, or pending in that channel.
       const active = activeChannelRef.current;
-      if (active?.cid === eventCid && !isOwnMessage) {
+      if (active?.cid === eventCid && !isOwnMessage && !active.disconnected) {
+        const activeRole = active.state?.membership?.channel_role as string | undefined;
         const isBannedInActive = Boolean(active.state?.membership?.banned);
         const isBlockedInActive = isDirectChannel(active) && Boolean(active.state?.membership?.blocked);
-        const isPendingActive = isPendingMember(active.state?.membership?.channel_role as string);
+        const isInactiveInvite = isPendingMember(activeRole) || activeRole === 'rejected' || activeRole === 'skipped';
 
-        if (!isBannedInActive && !isBlockedInActive && !isPendingActive) {
+        if (!isBannedInActive && !isBlockedInActive && !isInactiveInvite) {
           active.markRead().catch(() => {
             // silently ignore mark-read errors
           });
@@ -201,13 +202,14 @@ export function useChannelListUpdates(
         }
 
         // If the caller requested an explicit api call (e.g. for channel.created)
-        if (forceWatch && !channelInstance.initialized) {
+        if (forceWatch && !channelInstance.initialized && !channelInstance.disconnected) {
           await channelInstance.watch().catch((err) => console.error('Failed to watch channel:', err));
         }
+        if (channelInstance.disconnected) return;
 
         setChannels((prev) => {
           // Double check to prevent duplicates after async pause
-          if (prev.some((c) => c.cid === cid)) {
+          if (channelInstance.disconnected || prev.some((c) => c.cid === cid)) {
             return prev;
           }
           return [channelInstance, ...prev];
@@ -218,9 +220,9 @@ export function useChannelListUpdates(
           let attempts = 0;
           const checkInitialized = setInterval(() => {
             attempts++;
-            if (channelInstance.initialized || attempts > 60 /* 3s max */) {
+            if (channelInstance.disconnected || channelInstance.initialized || attempts > 60 /* 3s max */) {
               clearInterval(checkInitialized);
-              if (channelInstance.initialized) {
+              if (channelInstance.initialized && !channelInstance.disconnected) {
                 // Force useMemo in ChannelList to recalculate classification (invite vs regular) just in case
                 setChannels((p) => [...p]);
                 // Manually synthesize a channel.updated event to bust the React.memo inside ChannelItem
@@ -460,13 +462,14 @@ export function useChannelListUpdates(
     // so React.memo'd ChannelRow components won't re-render. This ensures they do.
     const handleSyncCompleted = () => {
       const active = activeChannelRef.current;
-      if (active) {
+      if (active && !active.disconnected) {
         const chState = active.state as unknown as Record<string, unknown> | undefined;
+        const activeRole = active.state?.membership?.channel_role as string | undefined;
         const isBannedInActive = Boolean(active.state?.membership?.banned);
         const isBlockedInActive = isDirectChannel(active) && Boolean(active.state?.membership?.blocked);
-        const isPendingActive = isPendingMember(active.state?.membership?.channel_role as string);
+        const isInactiveInvite = isPendingMember(activeRole) || activeRole === 'rejected' || activeRole === 'skipped';
 
-        if (!isBannedInActive && !isBlockedInActive && !isPendingActive) {
+        if (!isBannedInActive && !isBlockedInActive && !isInactiveInvite) {
           if ((chState?.unreadCount as number) > 0) {
             active.markRead().catch(() => {});
             if (chState) chState.unreadCount = 0;

@@ -12,7 +12,7 @@ async function fixture(pending=true,generation=0,existingCursor=null,retainedWel
  const user='external-activation-'+ ++sequence,device='device',cid='team:'+user,peer=cid+'-peer',s=new IndexedDBEncryptionStorage(user),m=new EncryptionManager(),events=[];
  Object.assign(m,{userId:user,deviceId:device,storage:s,_injectedWasm:wasm,_wasmArtifactSha256:sha256Hex(binary)});await m._initWasm();await m._initIdentity();m.initialized=true;m.client={activeChannels:{},dispatchEvent:e=>events.push(e)};m._armValidationAckRetry=()=>{};m.safeArchiveCurrentEpoch=async()=>{};m.ensureKeyPackagesFromServer=async()=>{};
  const g=wasm.Group.create_with_cid(m._activeProvider,m.identity,peer),marker={cid:peer,group_generation:0,group_id:null,current_epoch:0,status:'active',updated_at:1};m.groups.set(peer,g);m._groupGenerations.set(peer,marker);await s.saveGroupState(peer,marker);
- for(const id of [cid,peer])m.client.activeChannels[id]={data:{mls_enabled:true},state:{members:{[user]:{user_id:user}}}};
+ for(const id of [cid,peer])m.client.activeChannels[id]={data:{mls_enabled:true},state:{members:{[user]:{user_id:user,channel_role:'member'}}}};
  if(existingCursor)await s.saveScopeSyncCursor(cid,existingCursor);
  const kp=m.identity.key_package(m._activeProvider),ref=kp.hash_ref(m._activeProvider);kp.free();await m._persistProviderStrict();
  const p=new wasm.Provider(),i=new wasm.Identity(p,'remote'),groupId=generation?Uint8Array.of(42,43,sequence%255):null,remote=generation?wasm.Group.create_with_group_id(p,i,groupId):wasm.Group.create_with_cid(p,i,cid),otherP=new wasm.Provider(),otherI=new wasm.Identity(otherP,'other'),otherKp=otherI.key_package(otherP),bundle=remote.add_members(p,i,[otherKp]);remote.merge_pending_commit(p);otherI.free();otherP.free();

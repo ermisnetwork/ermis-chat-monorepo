@@ -83,13 +83,13 @@ export class RetainedGroupRejoin {
     if (!this.c.isActive(provider)) { group?.free(); provider.free(); }
   }
 
-  async start(type: string, id: string, cid: string): Promise<number> {
+  async start(type: string, id: string, cid: string, prefetchedInfo?: GetGroupInfoResponse): Promise<number> {
     this.c.assertNoPending();
     let priorMarker = this.c.marker(cid), priorGroup = this.c.group(cid);
     if (!priorMarker || !priorGroup || priorMarker.status === 'historical') {
       throw new Error('Retained rejoin requires an active installed group');
     }
-    const info = await this.c.fetchGroupInfo(type, id);
+    const info = prefetchedInfo ? structuredClone(prefetchedInfo) : await this.c.fetchGroupInfo(type, id);
     this.c.assertCurrent();
     // Fetch may yield to another writer which replaces/frees the previous handle.
     priorMarker = this.c.marker(cid); priorGroup = this.c.group(cid);
@@ -214,7 +214,17 @@ export class RetainedGroupRejoin {
       if (group.has_pending_commit()) group.merge_pending_commit(provider);
       const epoch = Number(group.epoch());
       if (epoch !== pending.expected_epoch + 1) throw new Error('Retained rejoin epoch mismatch');
-      const finalMarker = { ...marker, current_epoch: epoch, updated_at: Date.now() };
+      const acceptedAtSec = durableReceipt?.acceptance_context?.accepted_at;
+      const welcomeCreatedAt =
+        typeof acceptedAtSec === 'number' && Number.isFinite(acceptedAtSec) && acceptedAtSec > 0
+          ? new Date(acceptedAtSec * 1000).toISOString()
+          : new Date().toISOString();
+      const finalMarker = {
+        ...marker,
+        current_epoch: epoch,
+        welcome_created_at: welcomeCreatedAt,
+        updated_at: Date.now(),
+      };
       const readiness: ExternalJoinReadinessState = { cid, status: 'joined_external', reason: 'manual_external_join',
         first_decryptable_epoch: epoch, updated_at: Date.now() };
       await this.write(base, cid, provider, group, finalMarker, null, readiness, durableReceipt);

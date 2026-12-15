@@ -3606,6 +3606,7 @@ export class IndexedDBEncryptionStorage implements EncryptionStorageAdapter {
             meta.put(wanted.state.cleanup.metadata[cursorKey], cursorKey);
           }
           meta.delete(`${EXTERNAL_CANDIDATE_PREFIX}${cid}`);
+          if (submitted.rejoin) meta.delete(`mls_removal:v1:${cid}`);
           for (const row of cp.welcome_dispositions || []) { meta.put(row, externalWelcomeKey(row)); meta.delete(externalWelcomeKey(row, true)); }
           if (wanted.welcome_history_work && !sameSyncCheckpointValue(wanted.welcome_history_work, captured.welcome_history_work)) {
             const work = wanted.welcome_history_work; meta.put(work.source_revision, welcomeHistorySourceKey(device, cid));

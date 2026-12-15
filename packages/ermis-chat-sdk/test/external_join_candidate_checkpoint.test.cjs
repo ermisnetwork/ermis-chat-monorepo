@@ -58,6 +58,7 @@ async function fixture() {
     const m = new EncryptionManager(); Object.assign(m, {userId: user, deviceId: device, storage});
     m._injectedWasm = wasm; m._wasmArtifactSha256 = sha256Hex(fs.readFileSync(path.resolve(__dirname, '../src/encryption/wasm/openmls_wasm_bg.wasm'))); await m._initWasm(); await m._initIdentity(); await m._persistProviderStrict();
     m.initialized = true; m.safeArchiveCurrentEpoch = async () => {}; m.ensureKeyPackagesFromServer = async () => {};
+    m.client = {activeChannels: {[cid]: {cid, data: {mls_enabled: true}, state: {membership: {user_id: user, channel_role: 'member'}, members: {[user]: {user_id: user, channel_role: 'member'}}}}}, dispatchEvent() {}};
     return m;
   }
   const m = await manager(); let post = 0, body, receiptOverride, hideReceipt = false, uploadCalls = 0;

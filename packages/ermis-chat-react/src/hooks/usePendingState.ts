@@ -36,7 +36,16 @@ export function usePendingState(channel: Channel | null | undefined, currentUser
       if (event.member && channel.state && channel.state.membership) {
         const current = channel.state.membership as Record<string, unknown>;
         const incoming = event.member as Record<string, unknown>;
-        const normalizedRole = incoming.channel_role === 'pending' ? 'member' : incoming.channel_role;
+        const normalizedRole =
+          event.type === 'notification.invite_rejected'
+            ? 'rejected'
+            : event.type === 'notification.invite_messaging_skipped'
+              ? 'skipped'
+              : incoming.channel_role === 'pending'
+                ? channel.type === 'messaging'
+                  ? 'owner'
+                  : 'member'
+                : incoming.channel_role;
         const alreadySynced =
           (current.user_id || (current.user as Record<string, unknown> | undefined)?.id) ===
             (incoming.user_id || (incoming.user as Record<string, unknown> | undefined)?.id) &&

@@ -10,7 +10,7 @@ const binary=fs.readFileSync(new URL('../src/encryption/wasm/openmls_wasm_bg.was
 const enc=encodeURIComponent;
 async function fixture(){const user='history-continuation-'+ ++seq,device='device',cid='team:'+user,s=new IndexedDBEncryptionStorage(user),m=new EncryptionManager();
  Object.assign(m,{userId:user,deviceId:device,storage:s,_injectedWasm:wasm,_wasmArtifactSha256:sha256Hex(binary),client:{activeChannels:{},dispatchEvent:()=>{}},e2eeClient:{}});await m._initWasm();await m._initIdentity();m.initialized=true;m._armValidationAckRetry=()=>{};m.safeArchiveCurrentEpochForCid=async()=>{};
- const g=wasm.Group.create_with_cid(m.provider,m.identity,cid),marker={cid,group_generation:0,group_id:null,current_epoch:0,status:'active',updated_at:1};m.groups.set(cid,g);m._groupGenerations.set(cid,marker);m.client.activeChannels[cid]={data:{mls_enabled:true},state:{members:{[user]:{user_id:user}}}};await s.saveGroupState(cid,marker);
+ const g=wasm.Group.create_with_cid(m.provider,m.identity,cid),marker={cid,group_generation:0,group_id:null,current_epoch:0,status:'active',updated_at:1};m.groups.set(cid,g);m._groupGenerations.set(cid,marker);m.client.activeChannels[cid]={data:{mls_enabled:true},state:{members:{[user]:{user_id:user,channel_role:'member'}}}};await s.saveGroupState(cid,marker);
  const kp=m.identity.key_package(m.provider),ref=kp.hash_ref(m.provider);kp.free();await m._persistProviderStrict();const state=await s.loadMlsReadyBase(user,device,cid),signer=sha256Hex(m.identity.signature_public_key()),db=await s.getDB(),transaction=db.transaction.bind(db);
  const continuation=()=>({owner:{provider_bytes:state.provider_bytes,identity_bytes:state.identity_bytes,revision:state.revision,marker:state.cleanup.marker,control:state.control,pending:state.cleanup.metadata[`mls_mutation:v1:${cid}`],external:state.cleanup.metadata[`external_candidate:v1:${cid}`],signer,artifact:sha256Hex(binary)},operation_id:crypto.randomUUID(),assertOwner:()=>{}});
  const row=(id,status='applied')=>({version:1,user_id:user,device_id:device,cid,signing_identity_sha256:signer,event_cursor:{event_id:id,created_at:'2026-10-15T00:00:00Z'},group_generation:0,epoch:0,payload_sha256:sha256Hex(new TextEncoder().encode(id)),status,...(status==='pending_external_join'?{}:{checkpoint:{provider_sha256:sha256Hex(state.provider_bytes),marker}})});
@@ -70,7 +70,7 @@ for(const mode of ['constructor','post','unsubscribe'])test('proved source commi
 
 async function addCid(h, suffix, count) {
   const cid=h.cid+'-'+suffix,group=wasm.Group.create_with_cid(h.m.provider,h.m.identity,cid),marker={...h.marker,cid};h.m.groups.set(cid,group);h.m._groupGenerations.set(cid,marker);
-  h.m.client.activeChannels[cid]={data:{mls_enabled:true},state:{members:{[h.user]:{user_id:h.user}}}};await h.s.saveGroupState(cid,marker);
+  h.m.client.activeChannels[cid]={data:{mls_enabled:true},state:{members:{[h.user]:{user_id:h.user,channel_role:'member'}}}};await h.s.saveGroupState(cid,marker);
   await h.m._persistProviderStrict();const rows=Array.from({length:count},(_,i)=>{const row={...h.row('z'+String(i).padStart(4,'0')),cid,checkpoint:{provider_sha256:sha256Hex(h.m.provider.to_bytes()),marker}};return[externalWelcomeKey(row),row];});await h.put(rows);
   const c=h.m._captureWelcomeHistoryWorkOwner(cid).continuation;await h.s.saveWelcomeHistoryWork(h.user,h.device,cid,await h.s.loadWelcomeHistoryWork(h.user,h.device,cid),c,Date.now());return cid;
 }

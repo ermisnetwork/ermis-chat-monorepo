@@ -17,7 +17,7 @@ async function fixture() {
   const bundle = group.add_members(m.provider, m.identity, [kp]); group.merge_pending_commit(m.provider); group.save_state(m.provider);
   m.groups.set(cid, group); m._groupGenerations.set(cid, {cid, group_generation: 0, group_id: null, current_epoch: 1, status: 'active', updated_at: Date.now()});
   await m._writeMlsMutation(cid, null);
-  m.client = {baseURL: 'http://fixture', activeChannels: {}, dispatchEvent() {}}; m.e2eeClient = {}; m.initialized = true; m.ensureKeyPackagesFromServer = async () => {};
+  m.client = {baseURL: 'http://fixture', activeChannels: {[cid]: {cid, data: {mls_enabled: true}, state: {membership: {user_id: user, channel_role: 'owner'}, members: {[user]: {user_id: user, channel_role: 'owner'}}}}}, dispatchEvent() {}}; m.e2eeClient = {}; m.initialized = true; m.ensureKeyPackagesFromServer = async () => {};
   const tree = group.export_ratchet_tree(), protocol = {type: 'welcome', user: {id: user}, device_id: device, target_user_ids: [user, 'peer'], epoch: 1, group_generation: 0, welcome: new Uint8Array(bundle.welcome), ratchet_tree: tree.to_bytes()}; tree.free();
   const options = acceptedFixture.accepted(m, cid, protocol.welcome, 1), cursor = {created_at: new Date(options.acceptanceContext.accepted_at * 1000).toISOString(), event_id: options.acceptanceContext.event_id};
   return {m, storage, user, device, cid, protocol, options, cursor, close: async () => {await storage.close(); peer.free(); p.free();}};

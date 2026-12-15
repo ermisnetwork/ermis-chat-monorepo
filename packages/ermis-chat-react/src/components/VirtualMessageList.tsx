@@ -254,9 +254,10 @@ export const VirtualMessageList: React.FC<MessageListProps> = React.memo(({
       // The async _handleChannelEvent in the SDK races with client listeners,
       // so the WS event alone is not reliable for updating React state in time.
       if (activeChannel.state && currentUserId) {
+        const acceptedRole = activeChannel.type === 'messaging' ? 'owner' : 'member';
         const updatedMembership = {
           ...activeChannel.state.membership,
-          channel_role: 'member',
+          channel_role: acceptedRole,
           user_id: currentUserId,
         } as Record<string, unknown>;
         activeChannel.state.membership = updatedMembership;
@@ -264,7 +265,7 @@ export const VirtualMessageList: React.FC<MessageListProps> = React.memo(({
         if (activeChannel.state.members?.[currentUserId]) {
           activeChannel.state.members[currentUserId] = {
             ...activeChannel.state.members[currentUserId],
-            channel_role: 'member',
+            channel_role: acceptedRole,
           };
         }
 

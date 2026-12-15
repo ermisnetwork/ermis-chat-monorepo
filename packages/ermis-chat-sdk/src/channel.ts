@@ -2060,7 +2060,28 @@ export class Channel<ErmisChatGenerics extends ExtendableGenerics = DefaultGener
 
   async rejectInvite() {
     const url = this.getClient().baseURL + `/invites/${this.type}/${this.id}/reject`;
-    return this.getClient().post<APIResponse>(url);
+    const res = await this.getClient().post<APIResponse>(url);
+    const client = this.getClient();
+    const currentUserId = client.userID || client.user?.id;
+    const membership = this.state?.membership as (Record<string, unknown> & { user_id?: string }) | undefined;
+    if (
+      membership &&
+      (!currentUserId ||
+        !membership.user_id ||
+        membership.user_id === currentUserId)
+    ) {
+      this.state.membership = { ...membership, channel_role: 'rejected' } as any;
+    }
+    if (currentUserId && this.state?.members?.[currentUserId]) {
+      delete this.state.members[currentUserId];
+    }
+    this.state?.clearMessages?.();
+    this.state?.resetSyncState?.();
+    this._disconnect();
+    if (this.cid && client.activeChannels?.[this.cid] === this) {
+      delete client.activeChannels[this.cid];
+    }
+    return res;
   }
 
   async skipInvite() {
@@ -2517,6 +2538,10 @@ export class Channel<ErmisChatGenerics extends ExtendableGenerics = DefaultGener
    * @returns Successful acknowledgement from the server.
    */
   async markRead() {
+    const role = this.state?.membership?.channel_role;
+    if (this.disconnected || role === 'pending' || role === 'rejected' || role === 'skipped') {
+      return {} as APIResponse;
+    }
     if (this.state.unreadCount > 0) {
       this.state.unreadCount = 0;
       this.getClient().dispatchEvent({
@@ -2553,6 +2578,11 @@ export class Channel<ErmisChatGenerics extends ExtendableGenerics = DefaultGener
   async watch(options?: ChannelQueryOptions) {
     // Make sure we wait for the connect promise if there is a pending one
     await this.getClient().wsPromise;
+    if (this.disconnected && this.state?.membership?.channel_role === 'rejected') {
+      const error = new Error('Channel invite has been rejected') as Error & { code?: string };
+      error.code = 'channel_invite_rejected';
+      throw error;
+    }
 
     const combined = { ...options };
     const state = await this.query(combined, 'latest');
@@ -2708,6 +2738,11 @@ export class Channel<ErmisChatGenerics extends ExtendableGenerics = DefaultGener
   ) {
     // Make sure we wait for the connect promise if there is a pending one
     await this.getClient().wsPromise;
+    if (this.disconnected && this.state?.membership?.channel_role === 'rejected') {
+      const error = new Error('Channel invite has been rejected') as Error & { code?: string };
+      error.code = 'channel_invite_rejected';
+      throw error;
+    }
 
     this._seedE2eeStateFromLocalCache(options, messageSetToAddToIfDoesNotExist);
 
@@ -2811,10 +2846,10 @@ export class Channel<ErmisChatGenerics extends ExtendableGenerics = DefaultGener
         delete this.getClient().activeChannels[tempChannelCid];
       }
 
-      if (!(this.cid in this.getClient().activeChannels)) {
+      if (!this.disconnected && !(this.cid in this.getClient().activeChannels)) {
         this.getClient().activeChannels[this.cid] = this;
       }
-    } else if (!(this.cid in this.getClient().activeChannels)) {
+    } else if (!this.disconnected && !(this.cid in this.getClient().activeChannels)) {
       this.getClient().activeChannels[this.cid] = this;
     }
 
@@ -2854,6 +2889,11 @@ export class Channel<ErmisChatGenerics extends ExtendableGenerics = DefaultGener
   async createDirectChannel(messageSetToAddToIfDoesNotExist: MessageSetType = 'current') {
     // Make sure we wait for the connect promise if there is a pending one
     await this.getClient().wsPromise;
+    if (this.disconnected && this.state?.membership?.channel_role === 'rejected') {
+      const error = new Error('Channel invite has been rejected') as Error & { code?: string };
+      error.code = 'channel_invite_rejected';
+      throw error;
+    }
 
     const queryURL = `${this.getClient().baseURL}/channels/${this.type}`;
 
@@ -4384,10 +4424,11 @@ export class Channel<ErmisChatGenerics extends ExtendableGenerics = DefaultGener
 
           const currentUserId = this.getClient().userID || this.getClient().user?.id;
           const previousRole = channelState.members[event.member.user_id]?.channel_role;
-          // When a member accepts an invite, ensure their role is updated from "pending" to "member"
-          // before attaching the membership object read by MLS ownership guards.
+          // When a member accepts an invite, ensure their role is updated from "pending" to the
+          // canonical joined role ("owner" for messaging DM, "member" for team) before attaching
+          // the membership object read by MLS ownership guards.
           if (event.member.channel_role === 'pending') {
-            event.member.channel_role = 'member';
+            event.member.channel_role = this.type === 'messaging' ? 'owner' : 'member';
           }
           if (event.member.user_id === currentUserId) {
             channelState.membership = event.member;
@@ -4487,53 +4528,69 @@ export class Channel<ErmisChatGenerics extends ExtendableGenerics = DefaultGener
           }
         }
         break;
-      case 'notification.invite_rejected':
-        if (event.member?.user_id) {
-          const current = channelState.members[event.member.user_id];
+      case 'notification.invite_rejected': {
+        const targetUserId = event.member?.user_id || event.member?.user?.id;
+        if (targetUserId) {
+          const current = channelState.members[targetUserId];
           const removedAt = event.created_at;
           if (current?.created_at && removedAt && Date.parse(current.created_at) > Date.parse(removedAt)) break;
-          delete channelState.members[event.member.user_id];
+          delete channelState.members[targetUserId];
           if (this.type === 'team' && channel.data) {
-            channel.data.members = this._withoutRosterMember(channel.data.members, event.member.user_id);
+            channel.data.members = this._withoutRosterMember(channel.data.members, targetUserId);
           }
 
-          const encryptionMgrReject = this.getClient().encryptionManager;
-          if (event.mls_enabled && encryptionMgrReject?.initialized && this.cid && this.type === 'team' && this.id) {
-            const targetUserId = event.member.user_id;
-            encryptionMgrReject.queuePendingEviction(this.cid, targetUserId).catch((err: unknown) => {
-              this.getClient().logger(
-                'error',
-                '[Encryption Event] Failed to queue pending eviction after invite_rejected',
-                {
-                  err,
-                  cid: this.cid,
-                  user_id: targetUserId,
-                },
-              );
-            });
+          const currentUserId = this.getClient().userID || this.getClient().user?.id;
+          if (targetUserId === currentUserId) {
+            channelState.membership = {
+              ...(channelState.membership || {}),
+              ...(event.member || {}),
+              user_id: targetUserId,
+              channel_role: 'rejected',
+            } as any;
+          } else {
+            const encryptionMgrReject = this.getClient().encryptionManager;
+            if (
+              (event.mls_enabled || this._isEffectiveE2ee()) &&
+              encryptionMgrReject?.initialized &&
+              this.cid &&
+              this.type === 'team' &&
+              this.id
+            ) {
+              encryptionMgrReject.queuePendingEviction(this.cid, targetUserId).catch((err: unknown) => {
+                this.getClient().logger(
+                  'error',
+                  '[Encryption Event] Failed to queue pending eviction after invite_rejected',
+                  {
+                    err,
+                    cid: this.cid,
+                    user_id: targetUserId,
+                  },
+                );
+              });
 
-            if (Array.isArray(event.topic_cids)) {
-              for (const topicCid of event.topic_cids) {
-                const colonIdx = topicCid.indexOf(':');
-                if (colonIdx <= 0) continue;
-                if (!encryptionMgrReject.ownsE2eeGroup(topicCid)) continue;
-                encryptionMgrReject.queuePendingEviction(topicCid, targetUserId).catch((err: unknown) => {
-                  this.getClient().logger(
-                    'error',
-                    '[Encryption Event] Failed to queue topic pending eviction after invite_rejected',
-                    {
-                      err,
-                      cid: topicCid,
-                      user_id: targetUserId,
-                    },
-                  );
-                });
+              if (Array.isArray(event.topic_cids)) {
+                for (const topicCid of event.topic_cids) {
+                  const colonIdx = topicCid.indexOf(':');
+                  if (colonIdx <= 0) continue;
+                  if (!encryptionMgrReject.ownsE2eeGroup(topicCid)) continue;
+                  encryptionMgrReject.queuePendingEviction(topicCid, targetUserId).catch((err: unknown) => {
+                    this.getClient().logger(
+                      'error',
+                      '[Encryption Event] Failed to queue topic pending eviction after invite_rejected',
+                      {
+                        err,
+                        cid: topicCid,
+                        user_id: targetUserId,
+                      },
+                    );
+                  });
+                }
               }
             }
-
           }
         }
         break;
+      }
       case 'notification.invite_messaging_skipped':
         if (event.member?.user_id) {
           const user = getUserInfo(event.member.user_id, users);
@@ -4681,6 +4738,7 @@ export class Channel<ErmisChatGenerics extends ExtendableGenerics = DefaultGener
                 {created_at: event.created_at!, event_id: protoMsg.event_id || (event as any).event_id});
               if (disposition === 'pending_external_join') this.getClient().logger('warn', '[Encryption Event] Welcome awaits the existing join operation', {cid: this.cid});
               if (disposition === 'pending_membership') this.getClient().logger('info', '[Encryption Event] Welcome awaits membership');
+              if (disposition === 'obsolete_welcome') this.getClient().logger('info', '[Encryption Event] Welcome skipped as obsolete');
             } catch {
               this.getClient().logger('warn', '[Encryption Event] Welcome requires durable recovery', {cid: this.cid});
               encryptionMgrProto.noteRealtimeProtocolFailure(this.cid, protoMsg, protocolOwner);
@@ -4689,6 +4747,9 @@ export class Channel<ErmisChatGenerics extends ExtendableGenerics = DefaultGener
           }
           case 'commit':
           case 'external_commit': {
+            if (encryptionMgrProto.isChannelEncryptionSyncBlocked?.(this.cid)) {
+              break;
+            }
             const isOwnDeviceCommit =
               protoUserId === encryptionMgrProto.userId &&
               !!protoDeviceId &&

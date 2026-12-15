@@ -20,10 +20,16 @@ export interface ExternalJoinWorkBase {
   welcome_retained?: Record<string, WelcomeRecoveryCheckpoint>;
   welcome_history_work?: import('./welcome_history').WelcomeHistoryWorkBase;
 }
+export interface ExternalJoinRejoinProof {
+  previous_marker: MlsGroupGenerationMarker;
+  removal: unknown;
+  membership_created_at: string;
+  canonical_epoch: number;
+}
 export type ExternalJoinWorkChange =
-  | {kind: 'prepare'; candidate: ExternalJoinCandidateCheckpoint}
-  | {kind: 'activate'; candidate: ExternalJoinCandidateCheckpoint; checkpoint: JoinPersistenceCheckpoint; receipt: ExternalJoinReceipt}
-  | {kind: 'record_active_member_recovery'; updated_at: number}
+  | {kind: 'prepare'; candidate: ExternalJoinCandidateCheckpoint; rejoin?: ExternalJoinRejoinProof}
+  | {kind: 'activate'; candidate: ExternalJoinCandidateCheckpoint; checkpoint: JoinPersistenceCheckpoint; receipt: ExternalJoinReceipt; rejoin?: ExternalJoinRejoinProof}
+  | {kind: 'record_active_member_recovery'; updated_at: number; rejoin?: ExternalJoinRejoinProof}
   | {kind: 'restore_readiness'; operation_id: string; updated_at: number};
 export const externalWelcomePrefix = (cid: string, device: string, pending = false) =>
   `${pending ? 'welcome_pending' : 'welcome_recovery'}:v1:${encodeURIComponent(device)}:${encodeURIComponent(cid)}:`;
@@ -129,15 +135,39 @@ export function validateExternalJoinReadyBase(base: ExternalJoinWorkBase, user: 
   }
   if (Object.values(base.welcome_pending).some(row => row.group_generation === marker.group_generation && row.epoch < receipt.epoch!)) throw recoveryControlError('canonical_receipt_pending');
 }
+function validateExternalJoinRejoinProof(
+  state: MlsReadyBase,
+  cid: string,
+  rejoin: ExternalJoinRejoinProof,
+  target?: {group_generation: number; group_id?: Uint8Array | null; epoch: number},
+): void {
+  const previous = state.cleanup.marker as MlsGroupGenerationMarker | null;
+  const removal = state.cleanup.metadata[`mls_removal:v1:${cid}`];
+  if (!removal || !previous || previous.status !== 'historical' ||
+      !equal(rejoin.previous_marker, previous) || !equal(rejoin.removal, removal) ||
+      !Number.isFinite(Date.parse(rejoin.membership_created_at)) ||
+      !integer(rejoin.canonical_epoch) || rejoin.canonical_epoch <= previous.current_epoch) {
+    throw recoveryControlError('mls_readd_reconciliation_required');
+  }
+  if (target && (target.group_generation !== previous.group_generation ||
+      !equal(target.group_id ?? null, previous.group_id ?? null) ||
+      target.epoch <= previous.current_epoch)) {
+    throw recoveryControlError('mls_readd_reconciliation_required');
+  }
+}
+
 export function nextExternalJoinWorkBase(expected: ExternalJoinWorkBase, change: ExternalJoinWorkChange, user: string, device: string, cid: string): ExternalJoinWorkBase {
   const base = structuredClone(expected), state = base.state, candidateKey = `external_candidate:v1:${cid}`;
+  const removalKey = `mls_removal:v1:${cid}`, removal = state.cleanup.metadata[removalKey];
   if (change.kind === 'record_active_member_recovery' || change.kind === 'restore_readiness') {
     const marker=state.cleanup.marker as MlsGroupGenerationMarker|null,
       prior=state.cleanup.metadata[`external_join_readiness:${cid}`] as ExternalJoinReadinessState|null;
+    const rejoin = change.kind === 'record_active_member_recovery' ? change.rejoin : undefined;
+    if (rejoin) validateExternalJoinRejoinProof(state, cid, rejoin);
     if (!integer(change.updated_at) || !change.updated_at || !state.provider_bytes || !state.identity_bytes ||
         state.control?.recovery_action === 'manual_intervention_required' ||
         state.cleanup.metadata[candidateKey] || state.cleanup.metadata[`mls_mutation:v1:${cid}`] ||
-        state.cleanup.metadata[`mls_removal:v1:${cid}`] || state.cleanup.metadata[`mls_rebootstrap_candidate:v1:${cid}`]) {
+        (removal && !rejoin) || state.cleanup.metadata[`mls_rebootstrap_candidate:v1:${cid}`]) {
       throw recoveryControlError('mls_mutation_outcome_pending');
     }
     if(change.kind === 'record_active_member_recovery') {
@@ -157,10 +187,16 @@ export function nextExternalJoinWorkBase(expected: ExternalJoinWorkBase, change:
     return base;
   }
   const job = change.candidate;
+  const rejoin = change.rejoin;
+  if (rejoin) validateExternalJoinRejoinProof(state, cid, rejoin, {
+    group_generation: job.marker.group_generation,
+    group_id: job.marker.group_id,
+    epoch: job.body.epoch,
+  });
   validateExternalJoinCandidate(job, user, device, cid); assertExternalJoinGeneration(job, state.control);
   validateExternalJoinWelcomeBase(base, user, device, cid, job.signing_identity_sha256);
   if (!state.provider_bytes || !state.identity_bytes || base.rejected ||
-      state.cleanup.metadata[`mls_mutation:v1:${cid}`] || state.cleanup.metadata[`mls_removal:v1:${cid}`] ||
+      state.cleanup.metadata[`mls_mutation:v1:${cid}`] || (removal && !rejoin) ||
       state.cleanup.metadata[`mls_rebootstrap_candidate:v1:${cid}`]) throw recoveryControlError('mls_mutation_outcome_pending');
   const marker = state.cleanup.marker as MlsGroupGenerationMarker | null;
   if (marker?.status === 'active') {
@@ -195,6 +231,7 @@ export function nextExternalJoinWorkBase(expected: ExternalJoinWorkBase, change:
   if (!equal(cp.welcome_dispositions || [], dispositions)) throw recoveryControlError('welcome_checkpoint_invalid');
   state.provider_bytes = new Uint8Array(cp.provider_bytes); state.revision = guard.next_revision; state.cleanup.marker = structuredClone(cp.generation!);
   state.cleanup.metadata[candidateKey] = null; state.cleanup.metadata[`external_join_readiness:${cid}`] = structuredClone(cp.readiness);
+  if (rejoin) state.cleanup.metadata[removalKey] = null;
   // Receipt validation above binds the server second to this exact Commit.
   // Seed only an absent initial position, in the same provider/CAS transaction.
   // Zero UUID includes every event in that second, including the accepted Commit.
