@@ -1,6 +1,6 @@
 ---
-name: "Uhm Chat Development Standards"
-description: "Guidelines and architecture strict standards for developing and maintaining the uhm-chat application."
+name: uhm_chat_standards
+description: Guidelines and strict architecture, localization, Tailwind/Radix, and Vite performance standards for developing and maintaining the uhm-chat application (apps/uhm-chat).
 ---
 
 # Uhm Chat Development Standards

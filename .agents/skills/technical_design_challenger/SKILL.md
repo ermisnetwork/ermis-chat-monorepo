@@ -1,6 +1,6 @@
 ---
-name: "Technical Design Challenger"
-description: "An adversarial design-review gate for architecture, API contract, storage, E2EE/MLS, performance, migration, rollout, or high-blast-radius changes. Surfaces independent tradeoffs, failure modes, compatibility risks, and production gates instead of simply following the preferred option."
+name: technical_design_challenger
+description: Adversarial design-review gate for architecture, API contract, storage, E2EE/MLS, performance, migration, rollout, or high-blast-radius changes. Surfaces independent tradeoffs, failure modes, Big-O complexity models, compatibility risks, and production gates instead of simply following the preferred option.
 ---
 
 # Technical Design Challenger
@@ -60,7 +60,7 @@ Produce a **tradeoff matrix** (markdown table) with alternatives as columns and 
 1. **Recommend** the alternative you believe is best, citing the tradeoff matrix.
 2. **List explicit conditions** under which your recommendation would be wrong (e.g., *"If we need offline-first support within 2 sprints, Alternative B becomes superior because…"*).
 3. **Propose a verification plan**: specific tests, metrics, or rollout gates that would catch a regression introduced by this change.
-4. **Present all of the above to the user** inside the `implementation_plan.md` artifact under a clearly marked `## Design Challenge Review` section.
+4. **Present all of the above to the user** inside the feature's canonical `docs/todo/<feature>_plan.md` (or plan artifact when outside a tracked feature) under a clearly marked `## Design Challenge Review` section, including a concrete Big-O time/memory, DB/network round-trip, and payload cost model.
 5. **STOP and wait for user approval.** Do not proceed to implementation until the user explicitly approves the chosen alternative.
 
 ---

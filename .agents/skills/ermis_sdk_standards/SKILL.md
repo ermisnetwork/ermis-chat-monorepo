@@ -1,6 +1,6 @@
 ---
-name: "Ermis Chat SDK Development Standards"
-description: "Guidelines and standards for modifying the core Ermis Chat SDK (packages/ermis-chat-sdk)."
+name: ermis_sdk_standards
+description: Guidelines and standards for modifying the core Ermis Chat SDK (packages/ermis-chat-sdk).
 ---
 
 # Ermis Chat SDK Development Standards
@@ -12,7 +12,7 @@ When making changes to the `packages/ermis-chat-sdk` codebase, abide by the foll
 - **Generics:** All client classes use `<ErmisChatGenerics extends ExtendableGenerics>` to ensure extensibility. Make sure added methods propagate these generics correctly.
 
 ## Design Review Gate
-- For architecture, API contract, storage, E2EE/MLS, performance, migration, rollout, or high-blast-radius changes, use `$technical-design-challenger` before implementation. Surface independent tradeoffs, failure modes, compatibility risks, and production gates instead of simply following the preferred option.
+- For architecture, API contract, storage, E2EE/MLS, performance, migration, rollout, or high-blast-radius changes, use the `technical-design-challenger` (or `technical_design_challenger`) skill before implementation. Surface independent tradeoffs, failure modes, compatibility risks, and production gates instead of simply following the preferred option.
 
 ## API & Networking
 - **Axios:** All REST API communication is done via `this.doAxiosRequest()`. Do not use `fetch` or bare `axios` instances.

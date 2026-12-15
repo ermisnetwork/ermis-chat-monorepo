@@ -1,6 +1,6 @@
 ---
-name: "Ermis Documentation (Docusaurus) Standards"
-description: "Guidelines and rules for maintaining and creating documentation across the Ermis Chat monorepo (Core SDK and React UI) within apps/docs using Docusaurus."
+name: ermis_docs_standards
+description: Guidelines and rules for maintaining and creating Docusaurus v3 documentation across the Ermis Chat monorepo (Core SDK and React UI) within apps/docs.
 ---
 
 # Ermis Documentation Standards

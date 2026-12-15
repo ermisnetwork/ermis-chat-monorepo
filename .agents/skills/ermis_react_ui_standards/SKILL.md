@@ -1,6 +1,6 @@
 ---
-name: "Ermis Chat React UI Development Standards"
-description: "Guidelines and strict standards for developing and maintaining UI components inside packages/ermis-chat-react."
+name: ermis_react_ui_standards
+description: Guidelines and strict architecture, Vanilla CSS BEM theming, virtualization, and semantic helper standards for developing and maintaining UI components inside packages/ermis-chat-react.
 ---
 
 # Ermis Chat React UI Development Standards
