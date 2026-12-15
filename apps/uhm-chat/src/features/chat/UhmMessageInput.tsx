@@ -1,3 +1,4 @@
+import { countMessageCharacters, resolveMaxMessageLength } from '@ermis-network/ermis-chat-sdk';
 import { useUIStore } from '@/store/useUIStore';
 import {
   EditPreview,
@@ -368,10 +369,18 @@ export const UhmMessageInput: React.FC<UhmMessageInputProps> = ({
     [rawHandleRemoveFile, errorType],
   );
 
+  const maxMessageLength = resolveMaxMessageLength(
+    (activeChannel as any)?.getMaxMessageLength?.() ?? (client as any)?.options?.maxMessageLength,
+  );
+
   // Refresh error message when language changes
   useEffect(() => {
     if (errorType === 'maxChars') {
-      setKeywordError(t('chat.maxCharsExceeded', 'Message blocked: Maximum 5000 characters allowed.'));
+      setKeywordError(
+        t('chat.maxCharsExceeded', 'Message blocked: Maximum {{max}} characters allowed.', {
+          max: maxMessageLength,
+        }),
+      );
     } else if (errorType === 'links') {
       setKeywordError(t('chat.linksDisabled', 'Message blocked: Sending links is disabled for members.'));
     } else if (errorType === 'maxAttachments') {
@@ -383,7 +392,7 @@ export const UhmMessageInput: React.FC<UhmMessageInputProps> = ({
     } else {
       setKeywordError(null);
     }
-  }, [t, errorType, maxAttachments]);
+  }, [t, errorType, maxAttachments, maxMessageLength]);
 
   const filesRef = useRef(files);
   filesRef.current = files;
@@ -457,9 +466,9 @@ export const UhmMessageInput: React.FC<UhmMessageInputProps> = ({
         }
       }
 
-      // Max Characters validation (5000 chars)
-      const charCount = text.length;
-      if (text && charCount > 5000) {
+      // Max Characters validation (default 10000 Unicode chars)
+      const charCount = countMessageCharacters(text);
+      if (text && charCount > maxMessageLength) {
         setErrorType('maxChars');
         return false;
       }
@@ -497,7 +506,7 @@ export const UhmMessageInput: React.FC<UhmMessageInputProps> = ({
     setHasContent(content.length > 0 || files.length > 0);
 
     // Real-time character count check
-    if (content.length > 5000) {
+    if (countMessageCharacters(content) > maxMessageLength) {
       setErrorType('maxChars');
     } else if (errorType === 'maxChars') {
       setErrorType(null);
@@ -514,7 +523,7 @@ export const UhmMessageInput: React.FC<UhmMessageInputProps> = ({
 
     mentionHandleInput();
     activeChannel?.keystroke();
-  }, [mentionHandleInput, files.length, activeChannel, t, errorType]);
+  }, [mentionHandleInput, files.length, activeChannel, t, errorType, maxMessageLength]);
 
   const handleKeyDown = useCallback(
     (e: React.KeyboardEvent) => {

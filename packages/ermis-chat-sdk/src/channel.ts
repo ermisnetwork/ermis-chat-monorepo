@@ -72,6 +72,21 @@ import {
   ChannelQuerySeqOptions,
 } from './types';
 
+export const DEFAULT_MAX_MESSAGE_LENGTH = 10000;
+
+export function resolveMaxMessageLength(configured?: unknown): number {
+  const parsed = typeof configured === 'number' ? configured : Number(configured);
+  if (!Number.isFinite(parsed) || parsed < 1) {
+    return DEFAULT_MAX_MESSAGE_LENGTH;
+  }
+  return Math.floor(parsed);
+}
+
+export function countMessageCharacters(text?: string | null): number {
+  if (!text) return 0;
+  return Array.from(text).length;
+}
+
 type OptimisticMessageDeleteSnapshot<ErmisChatGenerics extends ExtendableGenerics> = {
   message: MessageResponse<ErmisChatGenerics> | FormatMessageResponse<ErmisChatGenerics>;
   messageSeq: number;
@@ -707,6 +722,10 @@ export class Channel<ErmisChatGenerics extends ExtendableGenerics = DefaultGener
 
   getMaxAttachmentsPerMessage(): number {
     return resolveMaxAttachmentsPerMessage((this.getClient() as any)?.options?.maxAttachmentsPerMessage);
+  }
+
+  getMaxMessageLength(): number {
+    return resolveMaxMessageLength((this.getClient() as any)?.options?.maxMessageLength);
   }
 
   async enqueueE2eeAttachmentMessage(

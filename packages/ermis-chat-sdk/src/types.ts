@@ -272,6 +272,8 @@ export type TokenRefreshResult = APIResponse & {
 export type ErmisChatOptions = AxiosRequestConfig & {
   /** Maximum total user attachments permitted per message (shared by Standard and E2EE; default 50). */
   maxAttachmentsPerMessage?: number;
+  /** Maximum text length in Unicode characters permitted per message (default 10000). */
+  maxMessageLength?: number;
   /**
    * Used to disable warnings that are triggered by using connectUser or connectAnonymousUser server-side.
    */

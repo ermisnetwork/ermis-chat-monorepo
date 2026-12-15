@@ -1296,6 +1296,8 @@ export function ChatPage() {
             encryptedMessageFailedLabel={t('chat.encrypted_message', 'Encrypted message')}
             encryptedMessageDecryptingLabel={t('chat.encrypted_message_decrypting', 'Decrypting encrypted message...')}
             encryptedMessageUnavailableLabel={t('chat.encrypted_message_unavailable', 'Encrypted message unavailable')}
+            seeMoreLabel={t('chat.see_more', 'See more')}
+            showLessLabel={t('chat.show_less', 'Show less')}
             typingIndicatorLabel={typingIndicatorLabel}
             deletedMessageLabel={t('chat.deleted_message', 'This message was deleted')}
             systemMessageTranslations={systemMessageTranslations}

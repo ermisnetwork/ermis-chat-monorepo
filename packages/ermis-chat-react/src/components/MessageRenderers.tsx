@@ -5,7 +5,7 @@ import type {
   MessageLabel,
 } from '@ermis-network/ermis-chat-sdk';
 import { CallType, parseSignalMessage, parseSystemMessage } from '@ermis-network/ermis-chat-sdk';
-import React, { useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import ReactDOM from 'react-dom';
 import { ChatCoreContext } from '../context/ChatProvider';
 import { useChatCore } from '../hooks/useChatCore';
@@ -23,6 +23,14 @@ import {
 } from '../messageTypeUtils';
 import type { AttachmentProps, MediaLightboxItem, MessageRendererProps } from '../types';
 import { buildUserMap, formatTime, isImagePreloaded, preloadImage } from '../utils';
+import {
+  countUnicodeChars,
+  getCollapseStageLimits,
+  resolveCollapseControls,
+  sliceUnicodeChars,
+  truncateMessageForStage,
+  type MessageExpandStage,
+} from '../utils/messageCollapse';
 import { getFileIcon } from './ChannelInfo/utils';
 import { MediaLightbox } from './MediaLightbox';
 import { StickerImage } from './TgsStickerPlayer';
@@ -1997,6 +2005,10 @@ export const RegularMessage: React.FC<MessageRendererProps> = React.memo(
     encryptedMessageLabel = 'Encrypted message',
     encryptedMessageFailedLabel = 'Encrypted message could not be decrypted',
     encryptedMessageDecryptingLabel = 'Decrypting encrypted message...',
+    seeMoreLabel = 'See more',
+    showLessLabel = 'Show less',
+    expandStage: controlledExpandStage,
+    onExpandStageChange,
   }) => {
     const { activeChannel, client } = useChatCore();
 
@@ -2011,17 +2023,286 @@ export const RegularMessage: React.FC<MessageRendererProps> = React.memo(
         rawText === 'Encrypted message unavailable' ||
         rawText === encryptedMessageLabel);
 
+    const [uncontrolledStage, setUncontrolledStage] = useState<MessageExpandStage>(0);
+    const currentStage: MessageExpandStage = controlledExpandStage ?? uncontrolledStage;
+    const setStage = useCallback(
+      (nextStage: MessageExpandStage) => {
+        if (onExpandStageChange && message.id) {
+          onExpandStageChange(message.id, nextStage);
+        } else {
+          setUncontrolledStage(nextStage);
+        }
+      },
+      [message.id, onExpandStageChange],
+    );
+
+    const [visuallyOverflowing, setVisuallyOverflowing] = useState(false);
+    const [hadStage0VisualOverflow, setHadStage0VisualOverflow] = useState(false);
+    const [visualCharCap, setVisualCharCap] = useState<number | null>(null);
+    const textContainerRef = useRef<HTMLElement | null>(null);
+
+    const prevMsgIdRef = useRef(message.id);
+    const prevRawTextRef = useRef(rawText);
+    useEffect(() => {
+      if (prevMsgIdRef.current !== message.id) {
+        prevMsgIdRef.current = message.id;
+        prevRawTextRef.current = rawText;
+        setUncontrolledStage(0);
+        setVisuallyOverflowing(false);
+        setHadStage0VisualOverflow(false);
+        setVisualCharCap(null);
+      } else if (prevRawTextRef.current !== rawText) {
+        prevRawTextRef.current = rawText;
+        setVisuallyOverflowing(false);
+        setHadStage0VisualOverflow(false);
+        setVisualCharCap(null);
+      }
+    }, [message.id, rawText]);
+
     const userMap = useMemo<Record<string, string>>(() => {
       return buildUserMap(activeChannel?.state, client?.state?.users);
     }, [activeChannel?.state, client?.state?.users]);
 
-    const hasCodeBlocks = rawText.includes('`');
-    const textContent =
-      rawText && !isEncryptedSentinelText ? renderTextWithMentions(rawText, message, userMap, onMentionClick) : null;
-    // Use <div> wrapper when code blocks are present (they contain block-level elements like <pre> and <button>)
-    // Using <span> would be invalid HTML and break button click events
-    const TextWrapper = hasCodeBlocks ? 'div' : 'span';
-    const textClassName = `ermis-message-list__item-text${hasCodeBlocks ? ' ermis-message-list__item-text--has-code' : ''}`;
+    const hasRenderableText = Boolean(rawText && !isEncryptedSentinelText);
+    const hasCodeBlocks = hasRenderableText && rawText.includes('`');
+
+    const stage0TextInfo = useMemo(
+      () =>
+        hasRenderableText
+          ? truncateMessageForStage(rawText, 0)
+          : { text: '', slicedText: '', truncatedByText: false, maxLines: null },
+      [hasRenderableText, rawText],
+    );
+
+    const currentStageInfo = useMemo(
+      () =>
+        hasRenderableText
+          ? truncateMessageForStage(rawText, currentStage)
+          : { text: '', slicedText: '', truncatedByText: false, maxLines: null },
+      [hasRenderableText, rawText, currentStage],
+    );
+
+    // If an edited message shrinks back under Stage 0 limits, snap back to Stage 0
+    const effectiveStage: MessageExpandStage =
+      currentStage > 0 && !stage0TextInfo.truncatedByText && !hadStage0VisualOverflow ? 0 : currentStage;
+    const stageLimits = getCollapseStageLimits(effectiveStage);
+
+    useEffect(() => {
+      setVisualCharCap(null);
+    }, [effectiveStage, rawText, message.id]);
+
+    // For fenced/inline code blocks, avoid slicing raw markdown (would leave unclosed fences);
+    // clip visually via max-height instead. For normal text/mentions, slice cleanly WITHOUT baked ellipsis
+    // so `...See more` sits inline directly attached to `...` on the last visible line.
+    const baseTextForStage =
+      hasRenderableText && !hasCodeBlocks && effectiveStage !== 2
+        ? currentStageInfo.slicedText
+        : rawText;
+
+    const displayText =
+      hasRenderableText && !hasCodeBlocks && effectiveStage !== 2 && visualCharCap !== null
+        ? sliceUnicodeChars(baseTextForStage, visualCharCap, false)
+        : baseTextForStage;
+
+    const textContent = hasRenderableText
+      ? renderTextWithMentions(displayText, message, userMap, onMentionClick)
+      : null;
+
+    const isTextTruncatedAtCurrentStage =
+      !hasCodeBlocks && (currentStageInfo.truncatedByText || visualCharCap !== null);
+
+    // Measure visual line-wrap overflow and, for plain text, binary-fit `displayText + ...See more`
+    // cleanly within `stageLimits.maxLines` so `...See more` always sits inline at the right end of line 12/48.
+    useLayoutEffect(() => {
+      const el = textContainerRef.current;
+      if (!el || !hasRenderableText || !stageLimits) {
+        setVisuallyOverflowing(false);
+        return;
+      }
+
+      if (hasCodeBlocks) {
+        const isOverflow = el.scrollHeight > el.clientHeight + 2;
+        setVisuallyOverflowing((prev) => (prev === isOverflow ? prev : isOverflow));
+        if (effectiveStage === 0 && isOverflow) {
+          setHadStage0VisualOverflow(true);
+        }
+        return;
+      }
+
+      const computed = window.getComputedStyle(el);
+      const fontSize = parseFloat(computed.fontSize) || 14;
+      const parsedLineHeight = parseFloat(computed.lineHeight);
+      const lineHeight = Number.isFinite(parsedLineHeight) ? parsedLineHeight : fontSize * 1.5;
+      const maxAllowedHeight = lineHeight * (stageLimits.maxLines + 0.45);
+      const currentHeight = el.getBoundingClientRect().height;
+
+      if (currentHeight > maxAllowedHeight) {
+        setVisuallyOverflowing(true);
+        if (effectiveStage === 0) {
+          setHadStage0VisualOverflow(true);
+        }
+        // Compute exact character cap that fits inline `... See more` inside `stageLimits.maxLines`
+        const baseLen = countUnicodeChars(baseTextForStage);
+        if (baseLen > 24 && visualCharCap === null) {
+          const probe = document.createElement('span');
+          probe.style.position = 'fixed';
+          probe.style.visibility = 'hidden';
+          probe.style.pointerEvents = 'none';
+          probe.style.whiteSpace = computed.whiteSpace;
+          probe.style.wordBreak = computed.wordBreak;
+          probe.style.overflowWrap = computed.overflowWrap;
+          probe.style.font = computed.font;
+          probe.style.lineHeight = computed.lineHeight;
+          probe.style.letterSpacing = computed.letterSpacing;
+          probe.style.display = 'block';
+          probe.style.width = `${el.getBoundingClientRect().width}px`;
+          document.body.appendChild(probe);
+
+          const suffix =
+            effectiveStage === 1
+              ? `... ${seeMoreLabel} · ${showLessLabel}`
+              : `... ${seeMoreLabel}`;
+          let lo = 1;
+          let hi = baseLen;
+          let best = 1;
+          while (lo <= hi) {
+            const mid = (lo + hi) >> 1;
+            probe.textContent = sliceUnicodeChars(baseTextForStage, mid, false) + suffix;
+            if (probe.getBoundingClientRect().height <= maxAllowedHeight) {
+              best = mid;
+              lo = mid + 1;
+            } else {
+              hi = mid - 1;
+            }
+          }
+          document.body.removeChild(probe);
+          if (best < baseLen) {
+            setVisualCharCap(best);
+          }
+        }
+      } else if (visualCharCap === null) {
+        setVisuallyOverflowing(false);
+      }
+    }, [
+      hasRenderableText,
+      hasCodeBlocks,
+      rawText,
+      baseTextForStage,
+      displayText,
+      effectiveStage,
+      stageLimits,
+      visualCharCap,
+      seeMoreLabel,
+      showLessLabel,
+    ]);
+
+    const isOverflowingCurrentStage = isTextTruncatedAtCurrentStage || visuallyOverflowing;
+    const collapseControls = hasRenderableText
+      ? resolveCollapseControls(effectiveStage, isOverflowingCurrentStage)
+      : { showSeeMore: false, showShowLess: false, nextStageOnSeeMore: 1 as MessageExpandStage };
+
+    const handleSeeMoreClick = useCallback(
+      (e: React.MouseEvent<HTMLButtonElement>) => {
+        e.stopPropagation();
+        setStage(collapseControls.nextStageOnSeeMore);
+      },
+      [collapseControls.nextStageOnSeeMore, setStage],
+    );
+
+    const handleShowLessClick = useCallback(
+      (e: React.MouseEvent<HTMLButtonElement>) => {
+        e.stopPropagation();
+        setStage(0);
+      },
+      [setStage],
+    );
+
+    const shouldClampCodeBlock = Boolean(hasCodeBlocks && stageLimits);
+    // Keep inline <span> for plain/mention text so `...See more` and timestamp stay seamlessly inline in the text flow.
+    const TextWrapper: 'div' | 'span' = hasCodeBlocks ? 'div' : 'span';
+    const textClassName = [
+      'ermis-message-list__item-text',
+      hasCodeBlocks ? 'ermis-message-list__item-text--has-code' : '',
+      shouldClampCodeBlock ? 'ermis-message-list__item-text--clamped-code' : '',
+    ]
+      .filter(Boolean)
+      .join(' ');
+
+    const clampedStyle: React.CSSProperties | undefined =
+      shouldClampCodeBlock && stageLimits
+        ? { maxHeight: `${stageLimits.maxLines * 1.5}em` }
+        : undefined;
+
+    const hasAnyCollapseControl = collapseControls.showSeeMore || collapseControls.showShowLess;
+    const inlineCollapseNode =
+      !hasCodeBlocks && hasAnyCollapseControl ? (
+        <span
+          className={`ermis-message-list__collapse-inline${
+            !collapseControls.showSeeMore && collapseControls.showShowLess
+              ? ' ermis-message-list__collapse-inline--expanded'
+              : ''
+          }`}
+        >
+          {collapseControls.showSeeMore && (
+            <>
+              <span className="ermis-message-list__collapse-ellipsis">...</span>
+              <button
+                type="button"
+                className="ermis-message-list__collapse-btn"
+                data-collapse-action="see-more"
+                onClick={handleSeeMoreClick}
+              >
+                {seeMoreLabel}
+              </button>
+            </>
+          )}
+          {collapseControls.showSeeMore && collapseControls.showShowLess && (
+            <span className="ermis-message-list__collapse-sep">·</span>
+          )}
+          {collapseControls.showShowLess && (
+            <button
+              type="button"
+              className="ermis-message-list__collapse-btn"
+              data-collapse-action="show-less"
+              onClick={handleShowLessClick}
+            >
+              {showLessLabel}
+            </button>
+          )}
+        </span>
+      ) : null;
+
+    const codeCollapseOverlayNode =
+      hasCodeBlocks && hasAnyCollapseControl ? (
+        <div className="ermis-message-list__collapse-actions ermis-message-list__collapse-actions--code">
+          {collapseControls.showSeeMore && (
+            <span className="ermis-message-list__collapse-inline">
+              <span className="ermis-message-list__collapse-ellipsis">...</span>
+              <button
+                type="button"
+                className="ermis-message-list__collapse-btn"
+                data-collapse-action="see-more"
+                onClick={handleSeeMoreClick}
+              >
+                {seeMoreLabel}
+              </button>
+            </span>
+          )}
+          {collapseControls.showSeeMore && collapseControls.showShowLess && (
+            <span className="ermis-message-list__collapse-sep">·</span>
+          )}
+          {collapseControls.showShowLess && (
+            <button
+              type="button"
+              className="ermis-message-list__collapse-btn"
+              data-collapse-action="show-less"
+              onClick={handleShowLessClick}
+            >
+              {showLessLabel}
+            </button>
+          )}
+        </div>
+      ) : null;
 
     const attachmentsToRender = useMemo(() => {
       if (!message.attachments || message.attachments.length === 0) return [];
@@ -2050,10 +2331,24 @@ export const RegularMessage: React.FC<MessageRendererProps> = React.memo(
         </span>
       ) : null;
 
+    const renderedTextBlock = textContent ? (
+      <>
+        <TextWrapper
+          ref={textContainerRef as React.RefObject<any>}
+          className={textClassName}
+          style={clampedStyle}
+        >
+          {textContent}
+          {inlineCollapseNode}
+        </TextWrapper>
+        {codeCollapseOverlayNode}
+      </>
+    ) : null;
+
     if (hasAttachments) {
       return (
         <div className="ermis-message-content--with-attachments">
-          {textContent && <TextWrapper className={textClassName}>{textContent}</TextWrapper>}
+          {renderedTextBlock}
           {encryptedPlaceholder}
           <AttachmentList attachments={attachmentsToRender} e2eeGrantReady={e2eeGrantReady} />
         </div>
@@ -2062,7 +2357,7 @@ export const RegularMessage: React.FC<MessageRendererProps> = React.memo(
 
     return (
       <>
-        {textContent && <TextWrapper className={textClassName}>{textContent}</TextWrapper>}
+        {renderedTextBlock}
         {encryptedPlaceholder}
       </>
     );
@@ -2076,7 +2371,11 @@ export const RegularMessage: React.FC<MessageRendererProps> = React.memo(
       (prev.message as any).status === (next.message as any).status &&
       (prev.message as any).e2ee_status === (next.message as any).e2ee_status &&
       prev.message.attachments === next.message.attachments &&
-      prev.isOwnMessage === next.isOwnMessage
+      prev.isOwnMessage === next.isOwnMessage &&
+      prev.expandStage === next.expandStage &&
+      prev.seeMoreLabel === next.seeMoreLabel &&
+      prev.showLessLabel === next.showLessLabel &&
+      prev.onExpandStageChange === next.onExpandStageChange
     );
   },
 );

@@ -183,6 +183,8 @@ export const VirtualMessageList: React.FC<MessageListProps> = React.memo(({
   encryptedMessageFailedLabel,
   encryptedMessageDecryptingLabel,
   encryptedMessageUnavailableLabel,
+  seeMoreLabel,
+  showLessLabel,
   typingIndicatorLabel,
   deletedMessageLabel = 'This message was deleted',
   systemMessageTranslations,
@@ -213,6 +215,23 @@ export const VirtualMessageList: React.FC<MessageListProps> = React.memo(({
   const parentChannel = parentCid && client ? client.activeChannels[parentCid] : undefined;
 
   const { channelName, channelImage } = useChannelProfile(activeChannel);
+
+  const [expandedMessageStages, setExpandedMessageStages] = useState<Record<string, 0 | 1 | 2>>({});
+  useEffect(() => {
+    setExpandedMessageStages({});
+  }, [activeChannel?.cid]);
+  const handleExpandStageChange = useCallback((messageId: string, stage: 0 | 1 | 2) => {
+    setExpandedMessageStages((prev) => {
+      if (stage === 0) {
+        if (!(messageId in prev)) return prev;
+        const next = { ...prev };
+        delete next[messageId];
+        return next;
+      }
+      if (prev[messageId] === stage) return prev;
+      return { ...prev, [messageId]: stage };
+    });
+  }, []);
 
   const vlistRef = useRef<VListHandle>(null);
   const messagesRef = useRef(messages);
@@ -789,6 +808,10 @@ export const VirtualMessageList: React.FC<MessageListProps> = React.memo(({
                       encryptedMessageLabel={encryptedMessageLabel}
                       encryptedMessageFailedLabel={encryptedMessageFailedLabel}
                       encryptedMessageDecryptingLabel={encryptedMessageDecryptingLabel}
+                      seeMoreLabel={seeMoreLabel}
+                      showLessLabel={showLessLabel}
+                      expandStage={ge.message.id ? (expandedMessageStages[ge.message.id] ?? 0) : 0}
+                      onExpandStageChange={handleExpandStageChange}
                       systemMessageTranslations={systemMessageTranslations}
                       signalMessageTranslations={signalMessageTranslations}
                       onMentionClick={onMentionClick}
@@ -866,6 +889,10 @@ export const VirtualMessageList: React.FC<MessageListProps> = React.memo(({
     encryptedMessageLabel,
     encryptedMessageFailedLabel,
     encryptedMessageDecryptingLabel,
+    seeMoreLabel,
+    showLessLabel,
+    expandedMessageStages,
+    handleExpandStageChange,
     GapIndicatorComponent,
     activeChannel,
   ]);

@@ -104,6 +104,10 @@ export const MessageItem: React.FC<MessageItemProps> = React.memo(({
   encryptedMessageLabel,
   encryptedMessageFailedLabel,
   encryptedMessageDecryptingLabel,
+  seeMoreLabel,
+  showLessLabel,
+  expandStage,
+  onExpandStageChange,
   systemMessageTranslations,
   signalMessageTranslations,
   onMentionClick,
@@ -270,6 +274,10 @@ export const MessageItem: React.FC<MessageItemProps> = React.memo(({
               encryptedMessageLabel={encryptedMessageLabel}
               encryptedMessageFailedLabel={encryptedMessageFailedLabel}
               encryptedMessageDecryptingLabel={encryptedMessageDecryptingLabel}
+              seeMoreLabel={seeMoreLabel}
+              showLessLabel={showLessLabel}
+              expandStage={expandStage}
+              onExpandStageChange={onExpandStageChange}
             />
 
             {/* Message Reactions — inside bubble */}

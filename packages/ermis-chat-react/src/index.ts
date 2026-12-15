@@ -118,6 +118,24 @@ export {
 } from './utils';
 export { getAvatarGradient } from './utils/avatarColors';
 export {
+  MESSAGE_COLLAPSE_STAGE_0_MAX_LINES,
+  MESSAGE_COLLAPSE_STAGE_0_MAX_CHARS,
+  MESSAGE_COLLAPSE_STAGE_1_MAX_LINES,
+  MESSAGE_COLLAPSE_STAGE_1_MAX_CHARS,
+  getCollapseStageLimits,
+  countUnicodeChars,
+  countHardLines,
+  sliceUnicodeChars,
+  truncateMessageForStage,
+  resolveCollapseControls,
+} from './utils/messageCollapse';
+export type {
+  MessageExpandStage,
+  MessageCollapseLimits,
+  TruncatedMessageResult,
+  CollapseControlsState,
+} from './utils/messageCollapse';
+export {
   isGroupChannel,
   isDirectChannel,
   isTopicChannel,

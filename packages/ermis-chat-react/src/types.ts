@@ -669,6 +669,14 @@ export type MessageRendererProps = {
   encryptedMessageFailedLabel?: string;
   /** I18n Label for encrypted messages being decrypted (default: 'Decrypting encrypted message...') */
   encryptedMessageDecryptingLabel?: string;
+  /** I18n Label for expanding collapsed long messages (default: 'See more') */
+  seeMoreLabel?: string;
+  /** I18n Label for collapsing expanded long messages (default: 'Show less') */
+  showLessLabel?: string;
+  /** Controlled 2-stage expand state (0 = 12 lines/600 chars, 1 = 48 lines/2500 chars, 2 = full) */
+  expandStage?: 0 | 1 | 2;
+  /** Callback invoked when the user clicks See more / Show less */
+  onExpandStageChange?: (messageId: string, stage: 0 | 1 | 2) => void;
 };
 
 export type MessageBubbleProps = {
@@ -826,6 +834,10 @@ export type MessageListProps = {
   encryptedMessageDecryptingLabel?: string;
   /** I18n Label for encrypted messages unavailable in sidebar preview (default: 'Encrypted message unavailable') */
   encryptedMessageUnavailableLabel?: string;
+  /** I18n Label for expanding collapsed long messages (default: 'See more') */
+  seeMoreLabel?: string;
+  /** I18n Label for collapsing expanded long messages (default: 'Show less') */
+  showLessLabel?: string;
   /** Custom translation templates for system messages */
   systemMessageTranslations?: SystemMessageTranslations;
   /** Custom translation templates for signal (call) messages */
@@ -950,6 +962,14 @@ export type MessageItemProps = {
   encryptedMessageFailedLabel?: string;
   /** I18n Label for encrypted messages being decrypted (default: 'Decrypting encrypted message...') */
   encryptedMessageDecryptingLabel?: string;
+  /** I18n Label for expanding collapsed long messages (default: 'See more') */
+  seeMoreLabel?: string;
+  /** I18n Label for collapsing expanded long messages (default: 'Show less') */
+  showLessLabel?: string;
+  /** Controlled 2-stage expand state for the message */
+  expandStage?: 0 | 1 | 2;
+  /** Callback invoked when the user clicks See more / Show less */
+  onExpandStageChange?: (messageId: string, stage: 0 | 1 | 2) => void;
   /** Custom translation templates for system messages */
   systemMessageTranslations?: SystemMessageTranslations;
   /** Custom translation templates for signal (call) messages */
@@ -1078,6 +1098,8 @@ export type MessageInputProps = {
   StickerPickerComponent?: React.ComponentType<{ stickerIframeUrl: string; onClose: () => void }>;
   /** Custom sticker button component */
   StickerButtonComponent?: React.ComponentType<{ active: boolean; onClick: () => void }>;
+  /** Maximum text length in Unicode characters allowed per message (defaults to channel/client limit, 10000) */
+  maxMessageLength?: number;
   /** I18n Label for maximum characters exceeded error */
   maxCharsLabel?: string;
   /** Maximum total attachments allowed per message (defaults to client/SDK limit, 50) */

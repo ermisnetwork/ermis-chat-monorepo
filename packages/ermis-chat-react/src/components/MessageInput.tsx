@@ -1,4 +1,5 @@
 import React, { useState, useCallback, useMemo, useEffect, useRef } from 'react';
+import { countMessageCharacters, resolveMaxMessageLength } from '@ermis-network/ermis-chat-sdk';
 import { useChatComposer } from '../hooks/useChatComposer';
 import { useChatCore } from '../hooks/useChatCore';
 import { useBannedState } from '../hooks/useBannedState';
@@ -63,7 +64,8 @@ export const MessageInput: React.FC<MessageInputProps> = React.memo(({
   editingMessageLabel,
   dragAndDropLabel = 'Drop files here to upload',
   DragAndDropOverlayComponent = DefaultDragAndDropOverlay,
-  maxCharsLabel = 'Tin nhắn không được vượt quá 5000 ký tự.',
+  maxMessageLength,
+  maxCharsLabel,
   maxAttachments,
   maxAttachmentsLabel = (limit: number) => `Maximum ${limit} attachments allowed per message.`,
 }) => {
@@ -183,9 +185,14 @@ export const MessageInput: React.FC<MessageInputProps> = React.memo(({
       }
     }
 
-    // Max Characters validation (5000 chars)
-    if (text && text.length > 5000) {
-      setKeywordError(maxCharsLabel);
+    // Max Characters validation (default 10000 Unicode chars)
+    const effectiveMaxMessageLength = resolveMaxMessageLength(
+      maxMessageLength ??
+        (activeChannel as any)?.getMaxMessageLength?.() ??
+        (client as any)?.options?.maxMessageLength,
+    );
+    if (text && countMessageCharacters(text) > effectiveMaxMessageLength) {
+      setKeywordError(maxCharsLabel ?? `Tin nhắn không được vượt quá ${effectiveMaxMessageLength} ký tự.`);
       return false;
     }
 
@@ -205,7 +212,7 @@ export const MessageInput: React.FC<MessageInputProps> = React.memo(({
       return await onBeforeSend(text, attachments);
     }
     return true;
-  }, [activeChannel, onBeforeSend, canSendLinks]);
+  }, [activeChannel, client, onBeforeSend, canSendLinks, maxMessageLength, maxCharsLabel]);
 
   const handleMessageSent = useCallback((text: string) => {
     if (isSlowModeApplied) {
