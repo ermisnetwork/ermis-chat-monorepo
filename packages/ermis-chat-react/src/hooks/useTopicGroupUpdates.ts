@@ -80,6 +80,7 @@ export function useTopicGroupUpdates(
     subs.push(channel.on('channel.unpinned', bump));
     subs.push(client.on('e2ee.initialized' as any, bump));
     subs.push(client.on('e2ee.message_decrypted' as any, handleE2eePreviewUpdate));
+    subs.push(client.on('e2ee.message_terminal_unavailable' as any, handleE2eePreviewUpdate));
     subs.push(client.on('e2ee.local_messages_loaded' as any, handleE2eePreviewUpdate));
     subs.push(client.on('e2ee.post_join_sync' as any, handleE2eePreviewUpdate));
     subs.push(client.on('e2ee.sync_state' as any, handleE2eePreviewUpdate));
@@ -193,32 +194,28 @@ export function useTopicGroupUpdates(
     const client = channel.getClient();
     const allChannels = [channel, ...(channel.state?.topics || [])].map(ch => client.activeChannels[ch.cid] || ch);
 
-    let bestTime = 0;
-    let bestChannel: Channel | null = null;
+    // Sort candidates newest-first so if the most recent sub-topic only holds pending
+    // undecrypted ciphertext (Option A: preview.text === ''), we preserve the newest
+    // decrypted/terminal preview from sibling topics or parent instead of blanking/flashing.
+    const ranked = allChannels
+      .map((ch) => ({ ch, time: getTopicTime(ch) }))
+      .filter((entry) => entry.time > 0)
+      .sort((a, b) => b.time - a.time);
 
-    for (const ch of allChannels) {
-      const time = getTopicTime(ch);
-      if (time > bestTime) {
-        bestTime = time;
-        bestChannel = ch;
-      }
+    for (const { ch } of ranked) {
+      const preview = getLastMessagePreview(ch, currentUserId, options);
+      if (!preview.text) continue;
+      const isFromSubTopic = ch.cid !== channel.cid;
+      const sourceName = isFromSubTopic ? ((ch.data?.name as string) || null) : null;
+      return {
+        text: preview.text,
+        user: preview.user,
+        timestamp: preview.timestamp,
+        sourceName,
+      };
     }
 
-    if (!bestChannel) return null;
-
-    const preview = getLastMessagePreview(bestChannel, currentUserId, options);
-    if (!preview.text && !preview.user) return null;
-
-    // sourceName is non-null only when the message comes from a sub-topic (not the parent/general)
-    const isFromSubTopic = bestChannel.cid !== channel.cid;
-    const sourceName = isFromSubTopic ? (bestChannel.data?.name as string || null) : null;
-
-    return {
-      text: preview.text,
-      user: preview.user,
-      timestamp: preview.timestamp,
-      sourceName,
-    };
+    return null;
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [
     channel,

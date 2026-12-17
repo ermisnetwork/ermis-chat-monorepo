@@ -65,7 +65,21 @@ import { RetainedGroupRejoin, isRetainedRejoinMutation } from './retained_group_
 import type { OwnCommitProtocol, OwnCommitReplayOptions } from './own_commit_replay';
 import { normalizeRequiredBytes } from './encoding';
 import { classifyMlsRebootstrapFailure, resolveMlsRebootstrapClaimIntent } from './generation_rebootstrap';
-import { IndexedDBEncryptionStorage } from './storage';
+import { IndexedDBEncryptionStorage, groupIdBytesToKey } from './storage';
+import {
+  WasmWorkerPool,
+  ScopeLeaseCoordinator,
+  clampMaxDecryptWorkers,
+  computeDefaultMaxDecryptWorkers,
+} from './wasm_worker_pool';
+import type { DecryptWorkerRunner } from './wasm_worker_pool';
+import type {
+  ShardedProviderMeta,
+  ShardedGroupBundleUpdate,
+  ShardedGroupBatchCheckpoint,
+  ShardedMlsReadyCheckpoint,
+  ShardedSyncMetadataCheckpoint,
+} from './types';
 import type {
   ArchiveBlobRecord,
   ArchiveKeyWrapRecord,
@@ -633,16 +647,28 @@ export class EncryptionManager<ErmisChatGenerics extends ExtendableGenerics = De
     return {expected_revision: base.revision, next_revision: newUuid()};
   }
 
-  private _advanceProviderRevision(guard?: import('./types').ProviderWriteGuard): void {
+  private _advanceProviderRevision(
+    guard?: import('./types').ProviderWriteGuard,
+    options?: { preserveValidShardedProofs?: boolean },
+  ): void {
     if (!guard) return;
     const base = this._providerDurableBase;
     if (!base || base.storage !== this.storage || base.userId !== this.userId || base.deviceId !== this.deviceId || base.revision !== guard.expected_revision) {
       throw recoveryControlError('provider_checkpoint_conflict');
     }
     base.revision = guard.next_revision;
+    const preserveValidShardedProofs = options?.preserveValidShardedProofs === true && this._shardedProviderActive;
     for (const [cid, record] of this._commonStates) {
       if (record.snapshot.state !== 'ready') continue;
       try { record.scope(); } catch { continue; }
+      if (preserveValidShardedProofs && record.proof) {
+        try {
+          record.proof();
+          continue;
+        } catch {
+          // Proof retired (mutated group shard or monolithic proof); fall through to retire.
+        }
+      }
       const hot = this.storage.readyObservationVersion === 1 && this._hotReadyScopes.includes(cid);
       if (hot && record.readyOwner) this._retiredHotReady.set(cid, record.readyOwner);
       if (!hot && this.storage.readyObservationVersion === 1 && this._commonStateSubscribers.get(cid)?.size) {
@@ -838,6 +864,14 @@ export class EncryptionManager<ErmisChatGenerics extends ExtendableGenerics = De
       this._inlineReadyContext=readyContext;
       const result = await work(provider, assertCurrent, replaceProvider);
       assertCurrent();
+      if (
+        this._shardedProviderActive &&
+        this._providerDurableBase &&
+        this._providerDurableBase.revision !== this._shardedSyncedRevision &&
+        typeof this.storage.syncShardedProviderDelta === 'function'
+      ) {
+        await this._syncShardedFromCurrentProvider(provider, this._providerDurableBase.revision, assertCurrent);
+      }
       if(ownedReplacement)this._adoptReadyProviderSwap(providerBeforeWork,provider);
       await this._reproveHotReady(readyContext);assertCurrent();
       return result;
@@ -1072,9 +1106,14 @@ export class EncryptionManager<ErmisChatGenerics extends ExtendableGenerics = De
   private _gapSyncInFlight = new Map<string, Promise<void>>();
   private _gapSyncRetryTimers = new Map<string, ReturnType<typeof setTimeout>>();
   private _gapSyncPendingReasons = new Map<string, string>();
+  private static readonly _SCOPE_SYNC_CHUNK_SIZE = 20;
+  private static readonly _WAVE_MAX_APPLICATION_MESSAGES = 500;
+  private static readonly _MAX_PAST_EPOCHS_RETENTION = 16;
   private _pendingSnapshotLocks = new Map<string, Promise<void>>();
   private _lkgSelfRescueAttemptedEpoch = new Map<string, number>();
   private _lastHistoryMissSyncAt = new Map<string, number>();
+  private _terminalUnavailableByRouteCid = new Map<string, Set<string>>();
+  private _terminalUnavailableLoaded = new Set<string>();
 
   /** Lazy accessor for Layer 1 Contiguous `msg_seq` Gap Gate + 250ms Reorder Hold. */
   public _getRealtimeGapGate(): RealtimeMsgSeqGapGate<Record<string, unknown>> {
@@ -1144,6 +1183,7 @@ export class EncryptionManager<ErmisChatGenerics extends ExtendableGenerics = De
     msgEpoch: number | undefined,
   ): boolean {
     if (groupEpoch === undefined || msgEpoch === undefined || groupEpoch !== msgEpoch) return false;
+    if (errMsg.includes('SecretReuse') || errMsg.includes('already_consumed')) return false;
     return errMsg.includes('TooDistantInThePast') || errMsg.includes('Generation is too old');
   }
 
@@ -1153,7 +1193,10 @@ export class EncryptionManager<ErmisChatGenerics extends ExtendableGenerics = De
     message: Record<string, unknown>,
     groupEpoch: number | undefined,
     errMsg: string,
+    allowLkgSelfRescue = true,
   ): Promise<boolean> {
+    if (!allowLkgSelfRescue || this._syncing) return false;
+    if (this._shardedProviderActive && this._monolithicProviderStale) return false;
     const incomingEpoch = typeof message.mls_epoch === 'number' ? message.mls_epoch : undefined;
     if (!this._isSameEpochTooDistantInThePast(errMsg, groupEpoch, incomingEpoch)) return false;
     if (groupEpoch === undefined || this._lkgSelfRescueAttemptedEpoch.get(groupCid) === groupEpoch) {
@@ -1739,6 +1782,215 @@ export class EncryptionManager<ErmisChatGenerics extends ExtendableGenerics = De
   // Prevent any provider snapshot from overtaking a failed decoded-cache write.
   private _pendingApplicationWrites = new Map<string, StoredMessage>();
 
+  // Wave 3: Per-group sharded IndexedDB v2 + bounded K=2..4 Web Worker pool + per-scope lease.
+  private _maxDecryptWorkers: number = computeDefaultMaxDecryptWorkers();
+  private _decryptWorkerFactory?: () => Worker;
+  private _decryptWorkerUrl?: string | URL;
+  private _decryptWorkerRunner?: DecryptWorkerRunner;
+  private _workerPool: WasmWorkerPool | null = null;
+  private _scopeLease = new ScopeLeaseCoordinator();
+  private _shardedProviderActive = false;
+  private _shardedSyncedRevision: string | null = null;
+  private _shardedAccountSha256: string | null = null;
+  private _shardedGroupSha256s = new Map<string, string>();
+  private _monolithicProviderStale = false;
+
+  /** Runtime kill-switch / concurrency cap (clamped 1..4) for parallel E2EE decryption. */
+  setMaxDecryptWorkers(k: number): void {
+    this._maxDecryptWorkers = clampMaxDecryptWorkers(k);
+    this._workerPool?.setMaxDecryptWorkers(this._maxDecryptWorkers);
+  }
+
+  getMaxDecryptWorkers(): number {
+    return this._maxDecryptWorkers;
+  }
+
+  /** Promote the active channel scope to the head of both sync and worker decrypt priority queues. */
+  setActiveScope(cid: string | null | undefined): void {
+    this.setActivePriorityScope(cid);
+  }
+
+  isShardedStorageActive(): boolean {
+    return this._shardedProviderActive;
+  }
+
+  getScopeLease(): ScopeLeaseCoordinator {
+    return this._scopeLease;
+  }
+
+  getWorkerPool(): WasmWorkerPool {
+    if (!this._workerPool) {
+      this._workerPool = new WasmWorkerPool({
+        maxDecryptWorkers: this._maxDecryptWorkers,
+        wasmModule: wasmModule || this._injectedWasm,
+        wasmPath: this._wasmPath,
+        workerFactory: this._decryptWorkerFactory,
+        workerUrl: this._decryptWorkerUrl,
+        workerRunner: this._decryptWorkerRunner,
+        scopeLease: this._scopeLease,
+      });
+      if (this._activeHistoryScope) {
+        this._workerPool.setActiveScope(this._activeHistoryScope);
+      }
+    }
+    return this._workerPool;
+  }
+
+  private _recordShardedCacheFromMeta(meta: ShardedProviderMeta): void {
+    this._shardedProviderActive = true;
+    this._shardedSyncedRevision = meta.revision;
+    this._shardedAccountSha256 = meta.account_sha256;
+    this._shardedGroupSha256s.clear();
+    for (const [gk, sha] of Object.entries(meta.group_sha256s || {})) {
+      this._shardedGroupSha256s.set(gk, sha);
+    }
+  }
+
+  private _canUseShardedStorage(provider: any): boolean {
+    return (
+      this._shardedProviderActive &&
+      this.storage?.providerShardingVersion === 2 &&
+      typeof provider?.export_account_bundle === 'function' &&
+      typeof provider?.export_group_bundle === 'function' &&
+      typeof provider?.import_group_bundle === 'function' &&
+      typeof provider?.list_stored_group_ids === 'function'
+    );
+  }
+
+  private async _activateFreshShardedStorageIfEligible(): Promise<void> {
+    if (
+      this._shardedProviderActive ||
+      this.storage?.providerShardingVersion !== 2 ||
+      typeof this.storage.activateFreshShardedProviderV2 !== 'function' ||
+      !this._activeProvider ||
+      !this.userId ||
+      !this.deviceId ||
+      typeof this._activeProvider.export_account_bundle !== 'function' ||
+      typeof wasmModule?.Provider?.from_sharded_bundles !== 'function'
+    ) {
+      return;
+    }
+    const revision = this._providerDurableBase?.revision ?? null;
+    try {
+      const ok = await this.storage.activateFreshShardedProviderV2(
+        this.userId,
+        this.deviceId,
+        this._activeProvider,
+        revision,
+      );
+      if (!ok) return;
+      const meta = await this.storage.loadShardedProviderMeta?.(this.userId, this.deviceId);
+      if (meta && meta.revision === revision) {
+        this._recordShardedCacheFromMeta(meta);
+        this._monolithicProviderStale = false;
+      }
+    } catch (err) {
+      sdkLog('warn', '[MLS] sharded_v2_fresh_activation_deferred', {
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+  }
+
+  private async _syncShardedFromCurrentProvider(
+    provider: any,
+    revision: string | null,
+    assertCurrent: () => void,
+  ): Promise<void> {
+    if (
+      !this._canUseShardedStorage(provider) ||
+      !this.userId ||
+      !this.deviceId ||
+      typeof this.storage.syncShardedProviderDelta !== 'function'
+    ) {
+      return;
+    }
+    try {
+      const rawAccount = provider.export_account_bundle();
+      const accountBundle = rawAccount instanceof Uint8Array ? rawAccount : new Uint8Array(rawAccount);
+      const accountSha = sha256Hex(accountBundle);
+      const storedGroupIds: Uint8Array[] = provider.list_stored_group_ids() || [];
+      const currentKeys = new Set<string>();
+      const updatedGroups: ShardedGroupBundleUpdate[] = [];
+      const allGroupKeys: string[] = [];
+      const allGroupSha256s: Record<string, string> = {};
+
+      for (const rawGid of storedGroupIds) {
+        const gid = rawGid instanceof Uint8Array ? rawGid : new Uint8Array(rawGid);
+        const groupKey = groupIdBytesToKey(gid);
+        currentKeys.add(groupKey);
+        allGroupKeys.push(groupKey);
+        const rawBundle = provider.export_group_bundle(gid);
+        const bytes = rawBundle instanceof Uint8Array ? rawBundle : new Uint8Array(rawBundle);
+        const sha = sha256Hex(bytes);
+        allGroupSha256s[groupKey] = sha;
+        if (this._shardedGroupSha256s.get(groupKey) !== sha) {
+          updatedGroups.push({ group_key: groupKey, group_id: gid, bytes, sha256: sha });
+        }
+      }
+      const deletedGroupKeys: string[] = [];
+      for (const existingKey of this._shardedGroupSha256s.keys()) {
+        if (!currentKeys.has(existingKey)) deletedGroupKeys.push(existingKey);
+      }
+
+      const synced = await this.storage.syncShardedProviderDelta(this.userId, this.deviceId, {
+        revision,
+        ...(accountSha !== this._shardedAccountSha256 ? { account_bundle: accountBundle } : {}),
+        account_sha256: accountSha,
+        updated_groups: updatedGroups,
+        deleted_group_keys: deletedGroupKeys,
+        all_group_keys: allGroupKeys,
+        all_group_sha256s: allGroupSha256s,
+      });
+      assertCurrent();
+      if (synced) {
+        this._shardedSyncedRevision = revision;
+        this._shardedAccountSha256 = accountSha;
+        this._shardedGroupSha256s.clear();
+        for (const [gk, sha] of Object.entries(allGroupSha256s)) {
+          this._shardedGroupSha256s.set(gk, sha);
+        }
+        this._monolithicProviderStale = false;
+      }
+    } catch (err) {
+      // Never poison an already-committed monolithic checkpoint; cold reload auto-resyncs via revision comparison.
+      sdkLog('warn', '[MLS] sharded_v2_delta_sync_deferred', {
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+  }
+
+  /**
+   * Ensure monolithic `provider:${userId}:${deviceId}` matches `provider` at the current revision
+   * before rare recovery / external-join / GI-refresh paths that require full `loadMlsReadyBase`.
+   */
+  private async _materializeMonolithicProviderIfShardedAhead(
+    provider: any,
+    assertCurrent: () => void,
+  ): Promise<void> {
+    if (
+      !this._shardedProviderActive ||
+      !this._monolithicProviderStale ||
+      !this.userId ||
+      !this.deviceId ||
+      typeof this.storage.materializeMonolithicProviderAtRevision !== 'function'
+    ) {
+      return;
+    }
+    const revision = this._providerDurableBase?.revision ?? null;
+    const raw = provider.to_bytes();
+    const bytes = raw instanceof Uint8Array ? raw : new Uint8Array(raw);
+    const ok = await this.storage.materializeMonolithicProviderAtRevision(
+      this.userId,
+      this.deviceId,
+      revision,
+      bytes,
+    );
+    assertCurrent();
+    if (ok) {
+      this._monolithicProviderStale = false;
+    }
+  }
+
   constructor() {
     // Storage is created in initialize() with the userId for user-scoped DB.
     // Use a temporary placeholder; callers must call initialize() before use.
@@ -1790,6 +2042,13 @@ export class EncryptionManager<ErmisChatGenerics extends ExtendableGenerics = De
     if (options?.wasmModule) {
       this._injectedWasm = options.wasmModule;
     }
+    const configuredMaxWorkers =
+      options?.maxDecryptWorkers ?? (client?.options as { maxDecryptWorkers?: number } | undefined)?.maxDecryptWorkers;
+    this._maxDecryptWorkers = clampMaxDecryptWorkers(configuredMaxWorkers);
+    this._decryptWorkerFactory = options?.decryptWorkerFactory;
+    this._decryptWorkerUrl = options?.decryptWorkerUrl;
+    this._decryptWorkerRunner = options?.decryptWorkerRunner;
+    this._workerPool?.setMaxDecryptWorkers(this._maxDecryptWorkers);
     if (options?.enableSponsoredArchives === false) {
       this._sponsoredArchiveDisabled = true;
     }
@@ -1829,10 +2088,17 @@ export class EncryptionManager<ErmisChatGenerics extends ExtendableGenerics = De
     // 1. Load WASM + restore or create Provider
     await this._initWasm();
     assertOwner();
+    this._workerPool?.setWasmModule(wasmModule, this._wasmPath);
 
     // 2. Create or restore Identity
     await this._initIdentity();
     assertOwner();
+
+    // Activate sharded v2 for brand-new accounts immediately after initial identity commit.
+    if (!this._shardedProviderActive) {
+      await this._activateFreshShardedStorageIfEligible();
+      assertOwner();
+    }
 
     // 3. Create E2eeClient
     this.e2eeClient = new E2eeClient<ErmisChatGenerics>(client, () => this.captureMlsRequestProofOwner());
@@ -2013,6 +2279,7 @@ export class EncryptionManager<ErmisChatGenerics extends ExtendableGenerics = De
           if (storage.groupInfoRefreshCheckpointVersion !== 1 || !storage.loadMlsReadyBase || !storage.saveGroupInfoRefreshCheckpoint) throw recoveryControlError('client_upgrade_required');
           if (!owned || owned.storage !== storage || owned.userId !== userId || owned.deviceId !== deviceId || !provider) throw recoveryControlError('client_upgrade_required');
           assertOwner();
+          await this._materializeMonolithicProviderIfShardedAhead(provider, assertOwner);
           let expected = await storage.loadMlsReadyBase(userId, deviceId, cid); assertOwner();
           if (expected.revision !== revision || !expected.provider_bytes || !bytesEqual(expected.provider_bytes, provider.to_bytes())) {
             const error=Object.assign(recoveryControlError('recovery_checkpoint_conflict'),{gi_owner_conflict:'provider'});
@@ -2171,18 +2438,127 @@ export class EncryptionManager<ErmisChatGenerics extends ExtendableGenerics = De
         sdkLog('warn', '[MLS] receive_checkpoint stage=crash_recovery rolled_back=true');
       }
     }
+
     const checkpoint = await storage.loadIdentityCheckpoint!(userId, deviceId);
     assertBase();
     this._providerDurableBase = {storage, userId, deviceId, revision: checkpoint.revision};
+
+    // Wave 3: Sharded IndexedDB v2 load + automatic atomic v1 -> v2 migration with rollback.
+    if (
+      storage.providerShardingVersion === 2 &&
+      typeof storage.loadShardedProviderState === 'function' &&
+      typeof wasmModule?.Provider?.from_sharded_bundles === 'function'
+    ) {
+      const shardedState = await storage.loadShardedProviderState(userId, deviceId);
+      assertBase();
+
+      if (shardedState.mode === 'sharded') {
+        try {
+          const restored = wasmModule.Provider.from_sharded_bundles(
+            shardedState.account_bundle,
+            shardedState.groups.map((g) => g.bytes),
+          );
+          this.provider = restored;
+          this._providerDurableBase = { storage, userId, deviceId, revision: shardedState.revision };
+          this._initialIdentityBase = {
+            provider: this._activeProvider,
+            bytes: shardedState.identity_bytes ? new Uint8Array(shardedState.identity_bytes) : null,
+          };
+          this._providerRestored = true;
+          this._recordShardedCacheFromMeta(shardedState.meta);
+          this._monolithicProviderStale = true;
+          sdkLog('info', '[Encryption] Provider restored from sharded v2 storage', {
+            groups: shardedState.groups.length,
+          });
+          return;
+        } catch (shardedErr) {
+          sdkLog('warn', '[MLS] sharded_v2_restore_failed_falling_back', {
+            error: shardedErr instanceof Error ? shardedErr.message : String(shardedErr),
+          });
+        }
+      } else if (
+        shardedState.provider_bytes &&
+        typeof storage.migrateMonolithicProviderToShardedV2 === 'function'
+      ) {
+        const migration = await storage.migrateMonolithicProviderToShardedV2(userId, deviceId, wasmModule);
+        assertBase();
+        if (migration.migrated || migration.alreadySharded) {
+          const reloaded = await storage.loadShardedProviderState(userId, deviceId);
+          assertBase();
+          if (reloaded.mode === 'sharded') {
+            try {
+              const restored = wasmModule.Provider.from_sharded_bundles(
+                reloaded.account_bundle,
+                reloaded.groups.map((g) => g.bytes),
+              );
+              this.provider = restored;
+              this._providerDurableBase = { storage, userId, deviceId, revision: reloaded.revision };
+              this._initialIdentityBase = {
+                provider: this._activeProvider,
+                bytes: reloaded.identity_bytes ? new Uint8Array(reloaded.identity_bytes) : null,
+              };
+              this._providerRestored = true;
+              this._recordShardedCacheFromMeta(reloaded.meta);
+              this._monolithicProviderStale = false;
+              sdkLog('info', '[MLS] sharded_v2_migration_complete', {
+                migrated: migration.migrated,
+                groups: reloaded.groups.length,
+              });
+              return;
+            } catch (reloadErr) {
+              sdkLog('warn', '[MLS] sharded_v2_post_migration_load_failed_falling_back', {
+                error: reloadErr instanceof Error ? reloadErr.message : String(reloadErr),
+              });
+            }
+          }
+        } else if (migration.rolledBack && !migration.corruptSource) {
+          sdkLog('warn', '[MLS] sharded_v2_migration_rolled_back_using_v1', {
+            error: migration.error,
+          });
+        }
+      }
+    }
+
     const savedProvider = checkpoint.provider_bytes;
     if (savedProvider) {
       try {
         this.provider = wasmModule.Provider.from_bytes(new Uint8Array(savedProvider));
         this._initialIdentityBase = {provider: this._activeProvider, bytes: checkpoint.identity_bytes ? new Uint8Array(checkpoint.identity_bytes) : null};
         this._providerRestored = true;
+        this._shardedProviderActive = false;
+        this._shardedSyncedRevision = null;
+        this._monolithicProviderStale = false;
         sdkLog('info', '[Encryption] Provider restored from storage');
         return;
       } catch (err) {
+        // Fallback 1: check verbatim v1 backup retained prior to sharded v2 migration.
+        if (typeof storage.loadShardedProviderBackup === 'function') {
+          const backup = await storage.loadShardedProviderBackup(userId, deviceId).catch(() => null);
+          assertBase();
+          if (
+            backup?.provider_bytes instanceof Uint8Array &&
+            backup.provider_bytes.byteLength > 0 &&
+            sha256Hex(backup.provider_bytes) === backup.sha256
+          ) {
+            try {
+              this.provider = wasmModule.Provider.from_bytes(new Uint8Array(backup.provider_bytes));
+              this._initialIdentityBase = {
+                provider: this._activeProvider,
+                bytes: checkpoint.identity_bytes ? new Uint8Array(checkpoint.identity_bytes) : null,
+              };
+              this._providerRestored = true;
+              this._shardedProviderActive = false;
+              this._shardedSyncedRevision = null;
+              this._monolithicProviderStale = false;
+              sdkLog('warn', '[MLS] sharded_v1_backup_restored', {
+                bytes: backup.provider_bytes.byteLength,
+              });
+              return;
+            } catch {
+              // Fall through to LKG rollback below.
+            }
+          }
+        }
         // Attempt atomic self-heal from verified rolling LKG provider backup before failing closed.
         if (typeof storage.rollbackToLkgProviderBackup === 'function') {
           let startupSignerSha: string | null = null;
@@ -2411,7 +2787,7 @@ export class EncryptionManager<ErmisChatGenerics extends ExtendableGenerics = De
         throw recoveryControlError('key_package_upload_scope_changed');
       }
     };
-    const verify = async () => { assertCurrent(); await storage.verifyKeyPackageUploadWork!(userId, deviceId, job, owner, assertCurrent); assertCurrent(); };
+    const verify = async () => { assertCurrent(); await this._materializeMonolithicProviderIfShardedAhead(provider, assertCurrent); await storage.verifyKeyPackageUploadWork!(userId, deviceId, job, owner, assertCurrent); assertCurrent(); };
     await verify();
     if (job.disposition) throw recoveryControlError(job.disposition === 'retained_invalid_or_expired' ? 'key_package_upload_invalid_or_expired' : job.disposition === 'retained_server_rejected' ? 'key_package_upload_rejected' : 'key_package_upload_private_uncertain');
     let disposition: import('./types').PendingKeyPackageUpload['disposition'];
@@ -2776,6 +3152,7 @@ export class EncryptionManager<ErmisChatGenerics extends ExtendableGenerics = De
         const assertOriginal = () => { assertScope(); if (!isCurrent()) throw ownershipWorkError('recovery_scope_changed'); };
         this._keyPackageOwnershipWorkScope = assertOriginal; originalWorkScope = assertOriginal;
         assertOriginal();
+        await this._materializeMonolithicProviderIfShardedAhead(provider, assertOriginal);
         let expected = await storage.loadKeyPackageOwnershipWorkBase!(userId, deviceId); assertOriginal();
         if (!expected.present.provider_bytes || !expected.present.identity_bytes || !expected.present.revision ||
             !(expected.provider_bytes instanceof Uint8Array) || !(expected.identity_bytes instanceof Uint8Array) ||
@@ -3223,6 +3600,14 @@ export class EncryptionManager<ErmisChatGenerics extends ExtendableGenerics = De
     ) {
       return false;
     }
+    if (
+      reason === 'same_epoch_too_distant_in_the_past' &&
+      this._shardedProviderActive &&
+      this._monolithicProviderStale
+    ) {
+      sdkLog('warn', '[MLS] lkg_rollback_skipped', { reason, outcome: 'sharded_ahead_of_monolithic_lkg' });
+      return false;
+    }
     const ownerFence = this._buildLkgOwnerFence();
     const result = await this.storage.rollbackToLkgProviderBackup(ownerFence);
     if (!result.rolledBack || !result.provider_bytes) {
@@ -3243,6 +3628,9 @@ export class EncryptionManager<ErmisChatGenerics extends ExtendableGenerics = De
         revision: result.provider_revision ?? null,
       };
       this._providerPersistenceUncertain = false;
+      this._monolithicProviderStale = false;
+      this._shardedSyncedRevision = null;
+      this._shardedProviderActive = false;
       for (const [cid, marker] of this._groupGenerations) {
         const previous = this.groups.get(cid);
         try {
@@ -3300,20 +3688,48 @@ export class EncryptionManager<ErmisChatGenerics extends ExtendableGenerics = De
     ) {
       return false;
     }
-    const durableCp = await this.storage.loadProviderCheckpoint(this.userId, this.deviceId).catch(() => null);
-    if (!durableCp?.provider_bytes || durableCp.provider_bytes.byteLength === 0) {
-      return false;
+    let durableBytes: Uint8Array | null = null;
+    let durableRevision: string | null = null;
+    let restoredProvider: any = null;
+    if (
+      this._shardedProviderActive &&
+      typeof this.storage.loadShardedProviderState === 'function' &&
+      typeof wasmModule?.Provider?.from_sharded_bundles === 'function'
+    ) {
+      const sharded = await this.storage.loadShardedProviderState(this.userId, this.deviceId).catch(() => null);
+      if (sharded?.mode === 'sharded') {
+        try {
+          restoredProvider = wasmModule.Provider.from_sharded_bundles(
+            sharded.account_bundle,
+            sharded.groups.map((g) => g.bytes),
+          );
+          durableRevision = sharded.revision ?? null;
+          this._recordShardedCacheFromMeta(sharded.meta);
+          this._monolithicProviderStale = true;
+        } catch {
+          restoredProvider = null;
+        }
+      }
+    }
+    if (!restoredProvider) {
+      const durableCp = await this.storage.loadProviderCheckpoint(this.userId, this.deviceId).catch(() => null);
+      if (!durableCp?.provider_bytes || durableCp.provider_bytes.byteLength === 0) {
+        return false;
+      }
+      durableBytes = durableCp.provider_bytes;
+      durableRevision = durableCp.revision ?? null;
     }
     if (wasmModule?.Provider?.from_bytes) {
-      let restoredProvider: any;
-      try {
-        restoredProvider = wasmModule.Provider.from_bytes(new Uint8Array(durableCp.provider_bytes));
-      } catch (err) {
-        sdkLog('warn', '[MLS] durable_checkpoint_corrupt', {
-          reason,
-          error: (err as Error)?.message || String(err),
-        });
-        return false;
+      if (!restoredProvider) {
+        try {
+          restoredProvider = wasmModule.Provider.from_bytes(new Uint8Array(durableBytes!));
+        } catch (err) {
+          sdkLog('warn', '[MLS] durable_checkpoint_corrupt', {
+            reason,
+            error: (err as Error)?.message || String(err),
+          });
+          return false;
+        }
       }
       const oldProvider = this._activeProvider;
       this.provider = restoredProvider;
@@ -3321,9 +3737,12 @@ export class EncryptionManager<ErmisChatGenerics extends ExtendableGenerics = De
         storage: this.storage,
         userId: this.userId,
         deviceId: this.deviceId,
-        revision: durableCp.revision ?? null,
+        revision: durableRevision,
       };
       this._providerPersistenceUncertain = false;
+      this._monolithicProviderStale = false;
+      this._shardedSyncedRevision = null;
+      this._shardedProviderActive = false;
       for (const [cid, marker] of this._groupGenerations) {
         const previous = this.groups.get(cid);
         try {
@@ -3343,6 +3762,9 @@ export class EncryptionManager<ErmisChatGenerics extends ExtendableGenerics = De
         const guard = this._providerWriteGuard();
         await this.storage.saveProviderState(this.userId, this.deviceId, canonicalBytes, guard);
         if (guard) this._advanceProviderRevision(guard);
+        if (this._shardedProviderActive && typeof this.storage.syncShardedProviderDelta === 'function') {
+          await this._syncShardedFromCurrentProvider(restoredProvider, this._providerDurableBase?.revision ?? null, () => {});
+        }
       }
     } else {
       this._providerPersistenceUncertain = false;
@@ -3350,8 +3772,8 @@ export class EncryptionManager<ErmisChatGenerics extends ExtendableGenerics = De
     this._scopeSyncBlocked.clear();
     sdkLog('warn', '[MLS] durable_checkpoint_reconciled', {
       reason,
-      revision: durableCp.revision ?? null,
-      bytes: durableCp.provider_bytes.byteLength,
+      revision: durableRevision,
+      bytes: durableBytes?.byteLength ?? 0,
     });
     this._scheduleLkgBackup('session_hydration');
     for (const scopeCid of Array.from(this.groups.keys())) {
@@ -3398,6 +3820,8 @@ export class EncryptionManager<ErmisChatGenerics extends ExtendableGenerics = De
       scopeCursors?: Record<string, EventCursor>;
       pendingSnapshots?: Record<string, PendingE2eeSnapshot[]>;
       repairStates?: ChannelRepairState[];
+      /** Set only when caller guarantees no unpersisted in-RAM provider mutation exists (e.g. post-wave cursor publish). */
+      metadataOnly?: boolean;
     } = {},
   ): Promise<void> {
     // Freeze the submitted tuple before waiting for another provider writer.
@@ -3411,17 +3835,56 @@ export class EncryptionManager<ErmisChatGenerics extends ExtendableGenerics = De
           throw recoveryControlError('client_upgrade_required');
         }
         await this._flushPendingApplicationWrites(); assertCurrent();
-        const providerBytes = new Uint8Array(provider.to_bytes()), guard = this._providerWriteGuard();
-        if (storage.saveEncryptionSyncCheckpoint) {
-          const checkpoint = {user_id: userId, device_id: deviceId, provider_bytes: providerBytes, provider_write_guard: guard,
-            scope_cursors: submitted.scopeCursors, pending_snapshots: submitted.pendingSnapshots, repair_states: submitted.repairStates};
-          await storage.saveEncryptionSyncCheckpoint(structuredClone(checkpoint)); assertCurrent();
-          const verified = await storage.verifyEncryptionSyncCheckpoint!(checkpoint); assertCurrent();
+        const guard = this._providerWriteGuard();
+        let accountUnchanged = false;
+        if (submitted.metadataOnly === true && this._canUseShardedStorage(provider)) {
+          try {
+            const rawAcct = provider.export_account_bundle();
+            const acctBytes = rawAcct instanceof Uint8Array ? rawAcct : new Uint8Array(rawAcct);
+            accountUnchanged = sha256Hex(acctBytes) === this._shardedAccountSha256;
+          } catch {
+            accountUnchanged = false;
+          }
+        }
+        const canUseShardedMetadataOnly =
+          submitted.metadataOnly === true &&
+          accountUnchanged &&
+          this._shardedProviderActive &&
+          guard != null &&
+          this._shardedSyncedRevision === guard.expected_revision &&
+          typeof storage.saveShardedSyncMetadataCheckpoint === 'function' &&
+          typeof storage.verifyShardedSyncMetadataCheckpoint === 'function' &&
+          storage.saveEncryptionSyncCheckpoint === IndexedDBEncryptionStorage.prototype.saveEncryptionSyncCheckpoint &&
+          storage.verifyEncryptionSyncCheckpoint === IndexedDBEncryptionStorage.prototype.verifyEncryptionSyncCheckpoint;
+        if (canUseShardedMetadataOnly) {
+          const shardedCp: ShardedSyncMetadataCheckpoint = {
+            user_id: userId,
+            device_id: deviceId,
+            provider_write_guard: guard!,
+            scope_cursors: submitted.scopeCursors,
+            pending_snapshots: submitted.pendingSnapshots,
+            repair_states: submitted.repairStates,
+          };
+          await storage.saveShardedSyncMetadataCheckpoint!(shardedCp); assertCurrent();
+          const verified = await storage.verifyShardedSyncMetadataCheckpoint!(shardedCp); assertCurrent();
           if (verified !== true) throw recoveryControlError('provider_persistence_uncertain');
-          this._advanceProviderRevision(guard);
+          this._shardedSyncedRevision = guard!.next_revision;
+          this._advanceProviderRevision(guard, { preserveValidShardedProofs: true });
         } else {
-          await storage.saveProviderState(userId, deviceId, new Uint8Array(providerBytes), guard); assertCurrent();
-          await this._readProviderWrite(providerBytes,guard,assertCurrent);
+          const providerBytes = new Uint8Array(provider.to_bytes());
+          if (storage.saveEncryptionSyncCheckpoint) {
+            const checkpoint = {user_id: userId, device_id: deviceId, provider_bytes: providerBytes, provider_write_guard: guard,
+              scope_cursors: submitted.scopeCursors, pending_snapshots: submitted.pendingSnapshots, repair_states: submitted.repairStates};
+            await storage.saveEncryptionSyncCheckpoint(structuredClone(checkpoint)); assertCurrent();
+            const verified = await storage.verifyEncryptionSyncCheckpoint!(checkpoint); assertCurrent();
+            if (verified !== true) throw recoveryControlError('provider_persistence_uncertain');
+            this._monolithicProviderStale = false;
+            this._advanceProviderRevision(guard);
+          } else {
+            await storage.saveProviderState(userId, deviceId, new Uint8Array(providerBytes), guard); assertCurrent();
+            await this._readProviderWrite(providerBytes,guard,assertCurrent);
+            this._monolithicProviderStale = false;
+          }
         }
         if (submitted.scopeCursors) sdkLog('info', '[MLS] application_checkpoint stage=scope_cursor_saved result=verified');
       } catch (error) {
@@ -4829,12 +5292,250 @@ export class EncryptionManager<ErmisChatGenerics extends ExtendableGenerics = De
       return await withProvider(async (provider, assertQueue, replaceProvider) => {
         scope(); assertQueue();
         const group = this.groups.get(cid), marker = this._groupGenerations.get(cid), pending = this._pendingMlsMutations.get(cid), external = this._externalJoinCandidates.get(cid);
-        const bytes = new Uint8Array(provider.to_bytes()), identityBytes = new Uint8Array(this.identity.to_bytes());
         const userId = this.userId!, deviceId = this.deviceId!, identity = this.identity, revision = this._providerScopeRevision;
+        const identityBytes = new Uint8Array(this.identity.to_bytes());
         const writeGuard = this._providerWriteGuard()!,
           observation = storage.readyObservationVersion === 1 && typeof writeGuard.expected_revision === 'string',
-          guard = observation ? {...writeGuard, next_revision: writeGuard.expected_revision!} : writeGuard,
-          retentionOperation = newUuid(),
+          guard = observation ? {...writeGuard, next_revision: writeGuard.expected_revision!} : writeGuard;
+
+        // Wave 3 fast path: 20 KB per-group sharded Ready verification (account_bundle + 1 group_bundle)
+        // instead of 15 MB monolithic Provider.to_bytes() × 100 channels!
+        if (
+          observation &&
+          group &&
+          marker &&
+          marker.status === 'active' &&
+          !pending &&
+          !external &&
+          this._canUseShardedStorage(provider) &&
+          this._shardedSyncedRevision === guard.expected_revision &&
+          typeof storage.loadShardedMlsReadyBase === 'function' &&
+          typeof storage.saveShardedMlsReadyCheckpoint === 'function' &&
+          typeof storage.verifyShardedMlsReadyCheckpoint === 'function' &&
+          typeof wasmModule?.Provider?.from_sharded_bundles === 'function'
+        ) {
+          const groupIdBytes = new Uint8Array(group.group_id());
+          const groupKey = groupIdBytesToKey(groupIdBytes);
+          const rawAcct = provider.export_account_bundle();
+          const acctBytes = rawAcct instanceof Uint8Array ? rawAcct : new Uint8Array(rawAcct);
+          const rawGrp = provider.export_group_bundle(groupIdBytes);
+          const grpBytes = rawGrp instanceof Uint8Array ? rawGrp : new Uint8Array(rawGrp);
+          const assertShardedBase = () => {
+            scope(); assertQueue();
+            if (
+              this.groups.get(cid) !== group ||
+              this._groupGenerations.get(cid) !== marker ||
+              this._pendingMlsMutations.get(cid) !== pending ||
+              this._externalJoinCandidates.get(cid) !== external ||
+              !bytesEqual(provider.export_account_bundle(), acctBytes) ||
+              !bytesEqual(provider.export_group_bundle(groupIdBytes), grpBytes) ||
+              !bytesEqual(this.identity.to_bytes(), identityBytes)
+            ) {
+              throw recoveryControlError('recovery_scope_changed');
+            }
+          };
+          const shardedExpected = await storage.loadShardedMlsReadyBase(userId, deviceId, cid, groupKey);
+          assertShardedBase();
+          const readinessMeta = shardedExpected.cleanup.metadata[`external_join_readiness:${cid}`] as ExternalJoinReadinessState | null;
+          const isPendingExternalJoin = readinessMeta?.status === 'pending_external_join';
+          const isJoinedExternal = readinessMeta?.status === 'joined_external';
+          const hasValidShardedExternalWitness =
+            !isJoinedExternal || Boolean(shardedExpected.external_join_witness);
+          if (
+            !isPendingExternalJoin &&
+            hasValidShardedExternalWitness &&
+            shardedExpected.revision === guard.expected_revision &&
+            shardedExpected.sharded_revision === guard.expected_revision &&
+            shardedExpected.account_bundle &&
+            bytesEqual(shardedExpected.account_bundle, acctBytes) &&
+            shardedExpected.group_bundle &&
+            bytesEqual(shardedExpected.group_bundle, grpBytes) &&
+            shardedExpected.identity_bytes &&
+            bytesEqual(shardedExpected.identity_bytes, identityBytes)
+          ) {
+            if (shardedExpected.control) {
+              validateRecoveryControl(shardedExpected.control);
+              if (
+                shardedExpected.control.user_id !== userId ||
+                shardedExpected.control.device_id !== deviceId ||
+                shardedExpected.control.signing_identity_sha256 !== sha256Hex(identity.signature_public_key())
+              ) {
+                throw recoveryControlError('recovery_scope_changed');
+              }
+              this._recoveryControls.set(cid, selectRecoveryControl(this._recoveryControls.get(cid) || null, shardedExpected.control));
+            }
+            const control = this._recoveryControls.get(cid);
+            if (control?.recovery_action === 'manual_intervention_required') {
+              this._clearGenerationRecoveryRetry(cid);
+              return deferred('manual_intervention_required');
+            }
+            if (!this._automaticRecoveryAllowed(cid) && control?.recovery_action !== 'waiting_for_evidence') {
+              return deferred('authoritative_deadline_pending');
+            }
+            if (
+              shardedExpected.cleanup.metadata[`mls_mutation:v1:${cid}`] ||
+              shardedExpected.cleanup.metadata[`external_candidate:v1:${cid}`] ||
+              shardedExpected.cleanup.metadata[`mls_rebootstrap_candidate:v1:${cid}`]
+            ) {
+              return deferred('mls_mutation_outcome_pending');
+            }
+            if (group.has_pending_commit()) return deferred('mls_mutation_outcome_pending');
+            if ((shardedExpected.cleanup.marker as MlsGroupGenerationMarker | null)?.status !== 'active') {
+              return deferred('local_checkpoint_pending');
+            }
+            if (
+              !sameSyncCheckpointValue(marker, shardedExpected.cleanup.marker) ||
+              (marker.group_generation > 0 && !recoveryControlGroupMatches(control, marker)) ||
+              (control && control.group_generation !== marker.group_generation)
+            ) {
+              return deferred('mls_generation_binding_pending');
+            }
+            const removal = shardedExpected.cleanup.metadata[`mls_removal:v1:${cid}`] as { group_generation?: number } | null;
+            if (removal && (!Number.isSafeInteger(removal.group_generation) || removal.group_generation! >= marker.group_generation)) {
+              return deferred('mls_removal_outcome_pending');
+            }
+            const repair = shardedExpected.cleanup.metadata[`channel_repair:${cid}`] as { status?: string } | null;
+            if ((repair && repair.status !== 'healthy') || this._scopeRepairLocks.has(cid) || this._scopeSyncRequestedAfterRepair.has(cid)) {
+              return deferred('local_repair_pending');
+            }
+            if (!acceptsRecoveryEvidence(control?.recovery_action)) {
+              if (isJoinedExternal) {
+                if (
+                  storage.welcomeHistoryCheckpointVersion !== 1 ||
+                  storage.externalJoinWorkCheckpointVersion !== 1 ||
+                  storage.externalJoinReadyCheckpointVersion !== 1
+                ) {
+                  return deferred('client_upgrade_required');
+                }
+                const witness = shardedExpected.external_join_witness!;
+                const syntheticExternalBase: ExternalJoinWorkBase = {
+                  state: {
+                    provider_bytes: null,
+                    revision: shardedExpected.revision,
+                    identity_bytes: shardedExpected.identity_bytes,
+                    cleanup: shardedExpected.cleanup,
+                    control: shardedExpected.control,
+                    ack: shardedExpected.ack,
+                    admission: shardedExpected.admission,
+                    admission_pending: shardedExpected.admission_pending,
+                    admission_paused: shardedExpected.admission_paused,
+                    ready: shardedExpected.ready,
+                  },
+                  accepted: witness.accepted,
+                  rejected: witness.rejected,
+                  welcome_primary: witness.welcome_primary,
+                  welcome_pending: witness.welcome_pending,
+                  welcome_history_work: witness.welcome_history_work,
+                };
+                validateExternalJoinReadyBase(
+                  syntheticExternalBase,
+                  userId,
+                  deviceId,
+                  cid,
+                  sha256Hex(identity.signature_public_key()),
+                );
+              }
+              let candidate: any, durableGroup: any, signer: any, validation: any;
+              try {
+                candidate = wasmModule.Provider.from_sharded_bundles(acctBytes, [grpBytes]);
+                signer = wasmModule.Identity.from_bytes(candidate, identityBytes);
+                durableGroup =
+                  marker.group_generation > 0
+                    ? wasmModule.Group.load_with_group_id(candidate, marker.group_id)
+                    : wasmModule.Group.load(candidate, cid);
+                if (durableGroup.has_pending_commit()) throw recoveryControlError('mls_mutation_outcome_pending');
+                const treeHash = (g: any) => {
+                  const tree = g.export_ratchet_tree();
+                  try { return sha256Hex(tree.to_bytes()); } finally { tree.free(); }
+                };
+                const groupInfo = durableGroup.export_group_info(candidate, signer, true);
+                validation = wasmModule.Group.validate_group_info_with_policy(
+                  candidate,
+                  signer,
+                  groupInfo,
+                  this._allowExpiredJoinTreeLeaves,
+                );
+                if (
+                  Number(validation.epoch) !== marker.current_epoch ||
+                  Number(group.epoch()) !== marker.current_epoch ||
+                  !bytesEqual(validation.group_id, groupIdBytes) ||
+                  !bytesEqual(durableGroup.group_id(), groupIdBytes) ||
+                  (marker.group_generation > 0 && !bytesEqual(validation.group_id, marker.group_id!)) ||
+                  sha256Hex(new Uint8Array()) === treeHash(group) ||
+                  treeHash(group) !== treeHash(durableGroup) ||
+                  Array.from(validation.ratchet_tree_sha256 as Uint8Array, (v: number) => v.toString(16).padStart(2, '0')).join('') !== treeHash(group)
+                ) {
+                  throw recoveryControlError('local_validation_failed');
+                }
+              } catch (error) {
+                throw normalizeMlsOperationError(error);
+              } finally {
+                validation?.free?.();
+                durableGroup?.free?.();
+                signer?.free?.();
+                candidate?.free?.();
+              }
+              assertShardedBase();
+              const snapshot = {
+                ...this._commonSnapshot(cid, 'ready', 'local_checkpoint_verified'),
+                provider_revision: guard.next_revision,
+              };
+              const shardedCp: ShardedMlsReadyCheckpoint = {
+                user_id: userId,
+                device_id: deviceId,
+                cid,
+                group_key: groupKey,
+                expected: shardedExpected,
+                provider_write_guard: guard,
+                snapshot,
+                admission: null,
+                provider_observation: true,
+              };
+              await storage.saveShardedMlsReadyCheckpoint(shardedCp, assertShardedBase);
+              assertShardedBase();
+              if (!(await storage.verifyShardedMlsReadyCheckpoint(shardedCp))) {
+                throw recoveryControlError('provider_persistence_uncertain');
+              }
+              assertShardedBase();
+              const controlText = JSON.stringify(control);
+              const acctSha = sha256Hex(acctBytes);
+              const grpSha = sha256Hex(grpBytes);
+              const proof = () => {
+                scope();
+                const shardedUnchanged =
+                  this._shardedProviderActive &&
+                  this._shardedSyncedRevision === this._providerDurableBase?.revision &&
+                  this._shardedAccountSha256 === acctSha &&
+                  this._shardedGroupSha256s.get(groupKey) === grpSha;
+                if (
+                  this._providerPersistenceUncertain ||
+                  this._activeProvider !== provider ||
+                  this._providerScopeRevision !== revision ||
+                  (!shardedUnchanged && this._providerDurableBase?.revision !== guard.next_revision) ||
+                  this.groups.get(cid) !== group ||
+                  this._groupGenerations.get(cid) !== marker ||
+                  this._pendingMlsMutations.has(cid) ||
+                  this._externalJoinCandidates.has(cid) ||
+                  JSON.stringify(this._recoveryControls.get(cid)) !== controlText ||
+                  !bytesEqual(provider.export_group_bundle(groupIdBytes), grpBytes) ||
+                  !bytesEqual(provider.export_account_bundle(), acctBytes)
+                ) {
+                  throw recoveryControlError('local_checkpoint_pending');
+                }
+              };
+              const admitted = this._publishCommonState(snapshot, scope, proof);
+              if (admitted.state === 'ready' && onReady) {
+                try { await onReady(provider, assertQueue, replaceProvider); }
+                catch (error) { readyContinuationFailed = true; throw error; }
+              }
+              return admitted;
+            }
+          }
+        }
+
+        await this._materializeMonolithicProviderIfShardedAhead(provider, assertQueue);
+        const bytes = new Uint8Array(provider.to_bytes());
+        const retentionOperation = newUuid(),
           retentionControl = structuredClone(this._recoveryControls.get(cid) || null), retentionArtifact = this._wasmArtifactSha256 || '',
           retentionMarker = structuredClone(marker || null), retentionPending = structuredClone(pending || null), retentionExternal = structuredClone(external || null);
         const assertBase = () => { scope(); assertQueue(); if (this.groups.get(cid) !== group || this._groupGenerations.get(cid) !== marker ||
@@ -5055,7 +5756,7 @@ export class EncryptionManager<ErmisChatGenerics extends ExtendableGenerics = De
     const assertOwner=()=>{assertSameOwner();if(this._providerPersistenceUncertain)throw recoveryControlError('provider_persistence_uncertain');};
     let proved:MlsReadyBase,writing=false;
     try{proved=await this._withProviderMutation(async(_provider,assertQueue)=>{
-      assertOwner();assertQueue();const expected=await storage.loadMlsReadyBase!(user,device,cid);assertOwner();assertQueue();
+      assertOwner();assertQueue();await this._materializeMonolithicProviderIfShardedAhead(_provider,assertQueue);const expected=await storage.loadMlsReadyBase!(user,device,cid);assertOwner();assertQueue();
       if(expected.revision!==revision || !sameSyncCheckpointValue(expected.provider_bytes,bytes) || !sameSyncCheckpointValue(expected.identity_bytes,identityBytes))
         throw Object.assign(recoveryControlError('recovery_checkpoint_conflict'),{recovery_owner_conflict:'provider'});
       if(!sameSyncCheckpointValue(expected.cleanup.marker,markerValue))throw Object.assign(recoveryControlError('recovery_checkpoint_conflict'),{recovery_owner_conflict:'scope'});
@@ -5098,7 +5799,7 @@ export class EncryptionManager<ErmisChatGenerics extends ExtendableGenerics = De
     const fail=(error:unknown)=>this._invalidateRecoveryOwnerProof(error,assertSameOwner,provider,revision,[cid]);
     let expected:ValidationAckWorkBase;
     try{expected=await this._withProviderMutation(async(owned,assertQueue)=>{
-      assertOwner();assertQueue();const value=await storage.loadValidationAckWorkBase!(user,device,cid);assertOwner();assertQueue();
+      assertOwner();assertQueue();await this._materializeMonolithicProviderIfShardedAhead(owned,assertQueue);const value=await storage.loadValidationAckWorkBase!(user,device,cid);assertOwner();assertQueue();
       if(value.state.revision!==revision || !value.state.provider_bytes || !bytesEqual(value.state.provider_bytes,owned.to_bytes()) ||
         !value.state.identity_bytes || !bytesEqual(value.state.identity_bytes,identity.to_bytes()))throw Object.assign(recoveryControlError('recovery_checkpoint_conflict'),{recovery_owner_conflict:'provider'});
       if(JSON.stringify(value.state.cleanup.marker)!==JSON.stringify(marker||null) || JSON.stringify(value.state.control)!==JSON.stringify(control||null))
@@ -5318,17 +6019,28 @@ export class EncryptionManager<ErmisChatGenerics extends ExtendableGenerics = De
     if(!provider || !identity || revision===undefined || !this._wasmArtifactSha256)throw recoveryControlError('local_checkpoint_pending');
     const cids=[...new Set([...this.groups.keys(),...this._groupGenerations.keys(),...this._recoveryControls.keys()])];
     const refs=cids.map(cid=>({cid,group:this.groups.get(cid),marker:this._groupGenerations.get(cid),control:this._recoveryControls.get(cid),guard:this._captureCleanupRevisionGuard(cid)}));
-    const owner:RecoveryWorkOwner={provider_bytes:provider.to_bytes(),identity_bytes:identity.to_bytes(),revision:revision??null,
+    const owner:RecoveryWorkOwner={
+      provider_bytes: this._shardedProviderActive ? new Uint8Array(0) : provider.to_bytes(),
+      identity_bytes:identity.to_bytes(),
+      revision:revision??null,
+      ...(this._shardedProviderActive && this._shardedAccountSha256 ? { account_sha256: this._shardedAccountSha256 } : {}),
       signer:sha256Hex(identity.signature_public_key()),artifact:this._wasmArtifactSha256,
       controls:Object.fromEntries(cids.map(cid=>[cid,structuredClone(this._recoveryControls.get(cid)||null)])),
       markers:Object.fromEntries(cids.map(cid=>[cid,structuredClone(this._groupGenerations.get(cid)||null)]))};
     const assertOwner=()=>{scope();if(this._activeProvider!==provider || this.identity!==identity || this._providerDurableBase!==base || base.revision!==revision ||
       this._providerPersistenceUncertain)throw recoveryControlError('recovery_scope_changed');
       for(const row of refs){row.guard();if(this.groups.get(row.cid)!==row.group || this._groupGenerations.get(row.cid)!==row.marker || this._recoveryControls.get(row.cid)!==row.control)throw recoveryControlError('recovery_scope_changed');}};
+    const assertProviderUnchanged = () => {
+      if (this._shardedProviderActive) {
+        if (this._shardedSyncedRevision !== (revision ?? null)) throw recoveryControlError('recovery_scope_changed');
+        return;
+      }
+      if (!bytesEqual(provider.to_bytes(), owner.provider_bytes)) throw recoveryControlError('recovery_scope_changed');
+    };
     try{const result=await this._withProviderMutation(async(_provider,assertQueue)=>{
-        assertOwner();assertQueue();if(!bytesEqual(provider.to_bytes(),owner.provider_bytes))throw recoveryControlError('recovery_scope_changed');
+        assertOwner();assertQueue();assertProviderUnchanged();
         const result=await operation(storage,user,device,owner,()=>{assertOwner();assertQueue();});assertOwner();assertQueue();
-        if(!bytesEqual(provider.to_bytes(),owner.provider_bytes))throw recoveryControlError('recovery_scope_changed');return result;
+        assertProviderUnchanged();return result;
       });assertOwner();return result;}
     catch(error){await this._invalidateRecoveryOwnerProof(error,assertOwner,provider,revision,cids);throw error;}
   }
@@ -5352,7 +6064,7 @@ export class EncryptionManager<ErmisChatGenerics extends ExtendableGenerics = De
     const assertOwner=()=>{scope();if(this._activeProvider!==provider || this.identity!==identity || this._providerDurableBase?.revision!==revision ||
       this.groups.get(cid)!==group || this._groupGenerations.get(cid)!==marker || this._recoveryControls.get(cid)!==control || !bytesEqual(bytes,provider.to_bytes()))throw recoveryControlError('recovery_scope_changed');};
     try{await this._withProviderMutation(async(_provider,assertQueue)=>{
-      assertOwner();const base=await storage.loadMlsReadyBase!(user,device,cid);assertOwner();assertQueue();
+      assertOwner();await this._materializeMonolithicProviderIfShardedAhead(_provider,assertQueue);const base=await storage.loadMlsReadyBase!(user,device,cid);assertOwner();assertQueue();
       if(base.revision!==revision || !base.provider_bytes || !bytesEqual(base.provider_bytes,bytes) || !base.identity_bytes || !bytesEqual(base.identity_bytes,identityBytes))
         throw Object.assign(recoveryControlError('recovery_checkpoint_conflict'),{recovery_owner_conflict:'provider'});
       const restored=base.cleanup.marker as MlsGroupGenerationMarker|null;
@@ -6857,6 +7569,7 @@ export class EncryptionManager<ErmisChatGenerics extends ExtendableGenerics = De
   }
 
   private async _clearRepairIssue(cid: string, message: Record<string, unknown>): Promise<void> {
+    await this._clearTerminalUnavailable(cid, message);
     if (!this.userId || !this.deviceId) return;
     const channel = this._getActiveChannel(cid);
     const parts = channel
@@ -7627,7 +8340,7 @@ export class EncryptionManager<ErmisChatGenerics extends ExtendableGenerics = De
         max_observed_epoch: existingState?.max_observed_epoch,
         last_error: getApiErrorMessage(err),
       });
-      await this._saveEncryptionSyncCheckpoint({ repairStates: [failedState] });
+      await this._saveEncryptionSyncCheckpoint({ repairStates: [failedState], metadataOnly: true });
       assertRepairScope();
       return this._encryptedRepairResultFromParts({
         cid: requestedCid,
@@ -9125,13 +9838,19 @@ export class EncryptionManager<ErmisChatGenerics extends ExtendableGenerics = De
       const decryptedById = new Map(messages.map((message) => [message.id, message]));
       for (const targetChannel of targets) {
         if (!targetChannel?.state?.messageSets) continue;
-        if (typeof targetChannel.state.addMessagesSorted === 'function') {
-          targetChannel.state.addMessagesSorted(messagesForState, false, true, true, 'latest');
+        const isDeletedTombstone = (m: any) => m && (m.type === 'deleted' || m.display_type === 'deleted');
+        const filteredForState = messagesForState.filter((m) => {
+          const existing = typeof targetChannel.state.findMessage === 'function' ? targetChannel.state.findMessage(m.id) : null;
+          return !isDeletedTombstone(existing);
+        });
+        if (filteredForState.length > 0 && typeof targetChannel.state.addMessagesSorted === 'function') {
+          targetChannel.state.addMessagesSorted(filteredForState, false, true, true, 'latest');
         }
         // eslint-disable-next-line @typescript-eslint/no-explicit-any
         targetChannel.state.messageSets.forEach((messageSet: any) => {
           for (let i = 0; i < messageSet.messages.length; i++) {
             const msg = messageSet.messages[i];
+            if (isDeletedTombstone(msg)) continue;
             const dec = decryptedById.get(msg.id);
             if (!dec) continue;
             messageSet.messages[i] = {
@@ -9159,6 +9878,264 @@ export class EncryptionManager<ErmisChatGenerics extends ExtendableGenerics = De
         messages: publishedMessages,
       } as any);
     }
+  }
+
+  private async _recordTerminalUnavailableBatch(
+    routeCid: string,
+    messages: Array<Record<string, unknown>>,
+  ): Promise<void> {
+    if (!routeCid || messages.length === 0) return;
+    if (!this._terminalUnavailableByRouteCid) this._terminalUnavailableByRouteCid = new Map();
+    let set = this._terminalUnavailableByRouteCid.get(routeCid);
+    if (!set) {
+      set = new Set<string>();
+      this._terminalUnavailableByRouteCid.set(routeCid, set);
+    }
+    const beforeSize = set.size;
+    for (const message of messages) {
+      const messageId = typeof message?.id === 'string' ? message.id : '';
+      if (!messageId) continue;
+      const versionKey = this._messageVersionKey(message as any);
+      set.add(messageId);
+      if (versionKey) set.add(versionKey);
+    }
+    if (set.size !== beforeSize && typeof this.storage?.saveTerminalUnavailableMessages === 'function') {
+      await this.storage.saveTerminalUnavailableMessages(routeCid, Array.from(set)).catch(() => undefined);
+    }
+  }
+
+  private async _recordTerminalUnavailable(
+    routeCid: string,
+    message: Record<string, unknown>,
+  ): Promise<void> {
+    const messageId = typeof message?.id === 'string' ? message.id : '';
+    if (!routeCid || !messageId) return;
+    if (!this._terminalUnavailableByRouteCid) this._terminalUnavailableByRouteCid = new Map();
+    let set = this._terminalUnavailableByRouteCid.get(routeCid);
+    if (!set) {
+      set = new Set<string>();
+      this._terminalUnavailableByRouteCid.set(routeCid, set);
+    }
+    const versionKey = this._messageVersionKey(message as any);
+    const beforeSize = set.size;
+    set.add(messageId);
+    if (versionKey) set.add(versionKey);
+    if (set.size !== beforeSize && typeof this.storage?.saveTerminalUnavailableMessages === 'function') {
+      await this.storage.saveTerminalUnavailableMessages(routeCid, Array.from(set)).catch(() => undefined);
+    }
+  }
+
+  private async _clearTerminalUnavailable(
+    routeCid: string,
+    message: Record<string, unknown>,
+  ): Promise<void> {
+    const messageId = typeof message?.id === 'string' ? message.id : '';
+    if (!routeCid || !messageId || !this._terminalUnavailableByRouteCid) return;
+    const set = this._terminalUnavailableByRouteCid.get(routeCid);
+    if (!set || set.size === 0) return;
+    const versionKey = this._messageVersionKey(message as any);
+    const removedId = set.delete(messageId);
+    const removedVersion = versionKey ? set.delete(versionKey) : false;
+    if ((removedId || removedVersion) && typeof this.storage?.saveTerminalUnavailableMessages === 'function') {
+      await this.storage.saveTerminalUnavailableMessages(routeCid, Array.from(set)).catch(() => undefined);
+    }
+  }
+
+  public async warmEncryptedMessageClassification(
+    routeCid: string,
+    channelData?: Record<string, unknown>,
+  ): Promise<void> {
+    if (!routeCid) return;
+    if (!this._terminalUnavailableByRouteCid) this._terminalUnavailableByRouteCid = new Map();
+    if (!this._terminalUnavailableLoaded) this._terminalUnavailableLoaded = new Set();
+    const activeChannel = this._getActiveChannel(routeCid);
+    const effectiveData = (channelData || activeChannel?.data || activeChannel?._data) as any;
+    const groupCid =
+      (typeof effectiveData?.e2ee_group_id === 'string' && effectiveData.e2ee_group_id) ||
+      (effectiveData?.gate !== true && typeof effectiveData?.parent_cid === 'string' && effectiveData.parent_cid) ||
+      this._resolveChannelE2eeGroupId(routeCid, activeChannel);
+
+    if (groupCid && this.storage) {
+      if (!this._partialWelcomeJoin && typeof this.storage.loadExternalJoinReadiness === 'function') {
+        this._partialWelcomeJoin = new PartialWelcomeJoinCoordinator(this.storage);
+      }
+      if (this._partialWelcomeJoin && !this._partialWelcomeJoin.getCachedState(groupCid)) {
+        await this._partialWelcomeJoin.getState(groupCid).catch(() => null);
+      }
+    }
+
+    if (!this._terminalUnavailableLoaded.has(routeCid) && this.storage) {
+      let set = this._terminalUnavailableByRouteCid.get(routeCid);
+      let loadedSuccessfully = false;
+      if (typeof this.storage.loadTerminalUnavailableMessages === 'function') {
+        try {
+          const persisted = await this.storage.loadTerminalUnavailableMessages(routeCid);
+          if (persisted.length > 0) {
+            if (!set) {
+              set = new Set<string>();
+              this._terminalUnavailableByRouteCid.set(routeCid, set);
+            }
+            for (const key of persisted) set.add(key);
+          }
+          loadedSuccessfully = true;
+        } catch {
+          loadedSuccessfully = false;
+        }
+      } else {
+        loadedSuccessfully = true;
+      }
+      if (this.userId && this.deviceId && typeof this.storage.loadRestoreProgress === 'function') {
+        const activeGen = this._groupGenerations?.get(groupCid)?.group_generation ?? 0;
+        const progress = await this.storage.loadRestoreProgress(this.userId, this.deviceId, routeCid, activeGen).catch(() => null);
+        const archiveRepairAvailable = this.isRecoveryVaultUnlocked() || this.hasRecoveryKey();
+        for (const issue of progress?.repair_issues || []) {
+          const isDefinitivelyTerminal =
+            issue.status === 'terminal' ||
+            (!archiveRepairAvailable && issue.reason === 'forward_secrecy_consumed');
+          if (isDefinitivelyTerminal) {
+            if (!set) {
+              set = new Set<string>();
+              this._terminalUnavailableByRouteCid.set(routeCid, set);
+            }
+            if (issue.message_id) set.add(issue.message_id);
+            if (issue.message_version) set.add(issue.message_version);
+          }
+        }
+      }
+      if (loadedSuccessfully) {
+        this._terminalUnavailableLoaded.add(routeCid);
+      }
+    }
+  }
+
+  /**
+   * Option A deterministic classification for undecrypted E2EE envelopes:
+   * - `'terminal_unavailable'`: confirmed irrecoverable (persisted `forward_secrecy_consumed` / terminal repair issue,
+   *   pre-join historical epoch after External Join, or `localEpoch - mls_epoch > 16` without retained provider).
+   * - `'pending'`: may still be decrypted by live realtime/Gap Gate/`scope_sync` (must stay hidden from UI).
+   */
+  public classifyEncryptedMessageState(
+    routeCid: string,
+    message: Record<string, unknown>,
+    channelData?: Record<string, unknown>,
+  ): 'pending' | 'terminal_unavailable' {
+    if (!message || typeof message !== 'object') return 'pending';
+    if ((message as any).e2ee_status === 'unavailable') return 'terminal_unavailable';
+
+    const messageId = typeof message.id === 'string' ? message.id : '';
+    const terminalSet = this._terminalUnavailableByRouteCid?.get(routeCid);
+    if (terminalSet && terminalSet.size > 0 && messageId) {
+      if (terminalSet.has(messageId)) return 'terminal_unavailable';
+      const versionKey = this._messageVersionKey(message as any);
+      if (versionKey && terminalSet.has(versionKey)) return 'terminal_unavailable';
+    }
+
+    const activeChannel = this._getActiveChannel?.(routeCid);
+    const effectiveData = (channelData || activeChannel?.data || activeChannel?._data) as any;
+    const explicitGroupCid =
+      (typeof message.e2ee_group_id === 'string' && message.e2ee_group_id) ||
+      (typeof effectiveData?.e2ee_group_id === 'string' && effectiveData.e2ee_group_id) ||
+      (effectiveData?.gate !== true && typeof effectiveData?.parent_cid === 'string' && effectiveData.parent_cid) ||
+      undefined;
+    const groupCid = explicitGroupCid || this._resolveMessageE2eeGroupId?.(message as any, routeCid) || routeCid;
+
+    const marker = this._groupGenerations?.get(groupCid);
+    const activeGen = marker?.group_generation || 0;
+    const incomingGen = Number(message.group_generation || 0);
+    const incomingEpoch = typeof message.mls_epoch === 'number' && Number.isFinite(message.mls_epoch)
+      ? message.mls_epoch
+      : undefined;
+
+    const archiveRepairAvailable = this.isRecoveryVaultUnlocked() || this.hasRecoveryKey();
+    if (!archiveRepairAvailable) {
+      if (incomingGen === activeGen && incomingEpoch !== undefined) {
+        if (this._partialWelcomeJoin?.isPreJoinHistoricalSync(groupCid, incomingEpoch)) {
+          return 'terminal_unavailable';
+        }
+        const group = this.groups?.get(groupCid);
+        const localEpoch = group
+          ? this._safeGroupEpoch(group)
+          : marker?.status === 'active' && typeof marker.current_epoch === 'number'
+          ? marker.current_epoch
+          : undefined;
+        if (
+          marker?.status === 'active' &&
+          typeof marker.welcome_created_at === 'string' &&
+          typeof message.created_at === 'string' &&
+          localEpoch !== undefined &&
+          incomingEpoch >= 0 &&
+          incomingEpoch < localEpoch &&
+          compareRfc3339Cursor(message.created_at, marker.welcome_created_at) < 0
+        ) {
+          return 'terminal_unavailable';
+        }
+        if (
+          localEpoch !== undefined &&
+          incomingEpoch >= 0 &&
+          localEpoch - incomingEpoch > EncryptionManager._MAX_PAST_EPOCHS_RETENTION
+        ) {
+          return 'terminal_unavailable';
+        }
+      } else if (incomingGen > 0 && incomingGen < activeGen) {
+        return 'terminal_unavailable';
+      }
+    }
+
+    return 'pending';
+  }
+
+  private _publishTerminalUnavailableMessages(
+    routeCid: string,
+    rawMessages: Array<Record<string, unknown>>,
+  ): void {
+    if (!routeCid || rawMessages.length === 0) return;
+    const stateUsers = Object.values((this.client as any)?.state?.users || {});
+    const annotated = rawMessages.map((msg) => {
+      const userId = String((msg as any).user_id || (msg as any).user?.id || '');
+      const stateUser = userId ? (this.client as any)?.state?.users?.[userId] : undefined;
+      const user = userId
+        ? pickUserWithDisplayName(
+            userId,
+            stateUser,
+            (msg as any).user,
+            getUserInfo(userId, stateUsers),
+            userId === this.userId ? this.client?.user : undefined,
+          )
+        : (msg as any).user;
+      return {
+        ...msg,
+        cid: routeCid,
+        content_type: 'mls',
+        e2ee_status: 'unavailable',
+        text: '',
+        ...(user ? { user } : {}),
+        status: (msg as any).status || 'received',
+      };
+    });
+
+    const targets: any[] = [];
+    const activeChannel = this._getActiveChannel?.(routeCid);
+    if (activeChannel) targets.push(activeChannel);
+    const parentCid = (activeChannel?.data as any)?.parent_cid || (rawMessages[0] as any)?.parent_cid;
+    if (typeof parentCid === 'string' && parentCid) {
+      const parentTopics = (this.client as any)?.activeChannels?.[parentCid]?.state?.topics;
+      if (Array.isArray(parentTopics)) {
+        const nested = parentTopics.find((t: any) => t?.cid === routeCid);
+        if (nested && !targets.includes(nested)) targets.push(nested);
+      }
+    }
+    for (const targetChannel of targets) {
+      if (typeof targetChannel?.state?.addMessagesSorted === 'function') {
+        targetChannel.state.addMessagesSorted(annotated, false, false, true, 'latest');
+      }
+    }
+
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    (this.client as any)?.dispatchEvent?.({
+      type: 'e2ee.message_terminal_unavailable' as any,
+      cid: routeCid,
+      messages: annotated,
+    } as any);
   }
 
   private async _flushPendingSnapshotsForScope(
@@ -9242,7 +10219,7 @@ export class EncryptionManager<ErmisChatGenerics extends ExtendableGenerics = De
         ...(snapshot.message as any),
         cid: snapshot.cid || (snapshot.message as any)?.cid || scopeCid,
       }));
-      const { decrypted, buffered } = await this.decryptApplicationMessages(scopeCid, retryMessages);
+      const { decrypted, buffered } = await this.decryptApplicationMessages(scopeCid, retryMessages, undefined, { allowLkgSelfRescue: false });
       const bufferedSet = new Set<unknown>(buffered);
       const bufferedVersions = new Set(buffered.map((message: any) => this._pendingSnapshotVersion(message)));
       const stillPendingEligible = eligibleBatch.filter((snapshot, idx) =>
@@ -9516,6 +10493,7 @@ export class EncryptionManager<ErmisChatGenerics extends ExtendableGenerics = De
     if (!cid) return;
     const resolved = this._resolveChannelE2eeGroupId(cid, this._getActiveChannel(cid));
     this._activeHistoryScope = resolved;
+    this._workerPool?.setActiveScope(resolved);
   }
 
   /**
@@ -9540,7 +10518,11 @@ export class EncryptionManager<ErmisChatGenerics extends ExtendableGenerics = De
     const targetSet = targetCids && new Set(targetCids);
     const semanticScope = this._captureMlsCleanupScope(), provider = this._activeProvider, identity = this.identity,
       privateBase = this._providerDurableBase, privateRevision = privateBase?.revision,
-      privateBytes = new Uint8Array(provider.to_bytes()), identityBytes = new Uint8Array(identity.to_bytes());
+      privateScopeRevision = this._providerScopeRevision,
+      privateShardedActive = this._shardedProviderActive,
+      privateShardedRev = this._shardedSyncedRevision,
+      privateBytes = privateShardedActive ? null : new Uint8Array(provider.to_bytes()),
+      identityBytes = new Uint8Array(identity.to_bytes());
     const targetText = (row: {marker: unknown; control: unknown; pending: unknown; evictions?: Set<string>; external: unknown;
       issue?: {reason: unknown; sourceProof?: unknown}}) => ({marker: JSON.stringify(row.marker), control: JSON.stringify(row.control),
       pending: JSON.stringify(row.pending), evictions: JSON.stringify([...(row.evictions || [])].sort()), external: JSON.stringify(row.external),
@@ -9555,7 +10537,11 @@ export class EncryptionManager<ErmisChatGenerics extends ExtendableGenerics = De
     const targets = new Map(Array.from(keys(), cid => [cid, target(cid)]));
     const assertPrivate = () => { semanticScope(); if (this._activeProvider !== provider || this.identity !== identity ||
       this._providerDurableBase !== privateBase || privateBase?.revision !== privateRevision ||
-      !bytesEqual(provider.to_bytes(), privateBytes) || !bytesEqual(identity.to_bytes(), identityBytes)) throw recoveryControlError('recovery_scope_changed'); };
+      this._providerScopeRevision !== privateScopeRevision ||
+      this._shardedProviderActive !== privateShardedActive ||
+      this._shardedSyncedRevision !== privateShardedRev ||
+      (privateBytes !== null && !bytesEqual(provider.to_bytes(), privateBytes)) ||
+      !bytesEqual(identity.to_bytes(), identityBytes)) throw recoveryControlError('recovery_scope_changed'); };
     const assertTargetMetadata = (cid: string) => { const before = targets.get(cid), current = target(cid);
       if (current.group !== before?.group || current.marker !== before?.marker || current.control !== before?.control ||
           current.pending !== before?.pending || current.cleanup !== before?.cleanup || current.evictions !== before?.evictions ||
@@ -9582,8 +10568,8 @@ export class EncryptionManager<ErmisChatGenerics extends ExtendableGenerics = De
       sdkLog('info', `[Encryption] Restoring ${savedCids.length} group(s) from Provider...`);
       for (const cid of savedCids) {
         if (targetSet && !targetSet.has(cid)) continue;
-        assertTarget(cid);
         if (this.groups.has(cid)) continue;
+        assertTarget(cid);
         try {
           const storedMarker = await this.storage.loadGroupState(cid); assertTarget(cid);
           if (this.groups.has(cid)) throw recoveryControlError('recovery_scope_changed');
@@ -9735,18 +10721,47 @@ export class EncryptionManager<ErmisChatGenerics extends ExtendableGenerics = De
         const entries = completed
           ? Array.from(completed, cid => [cid, syncCursors[cid]] as const)
           : Object.entries(syncCursors);
-        await this._saveEncryptionSyncCheckpoint({ scopeCursors: Object.fromEntries(
-          entries.flatMap(([cid, cursor]) => blockedScopes.has(cid)
-            ? savedCursors[cid] ? [[cid, savedCursors[cid]]] : [] : [[cid, cursor]]),
-        ) }); assertSyncScope();
+        await this._saveEncryptionSyncCheckpoint({
+          scopeCursors: Object.fromEntries(
+            entries.flatMap(([cid, cursor]) => blockedScopes.has(cid)
+              ? savedCursors[cid] ? [[cid, savedCursors[cid]]] : [] : [[cid, cursor]]),
+          ),
+          metadataOnly: true,
+        }); assertSyncScope();
       };
       const isForeground = (cid: string) => cid === this._activeHistoryScope || this._foregroundReadiness.has(cid);
-      const publishCompletedScopes = async (completed = [...unpublishedCompletedScopes]) => {
-        if (!completed.length) return;
+      const publishCompletedScopes = async (
+        completed = [...unpublishedCompletedScopes],
+        includeBackgroundDowngraded = false,
+      ) => {
+        if (!completed.length && !includeBackgroundDowngraded) return;
         // Commit the active scope ahead of unrelated work. Other completed
         // scopes still share one checkpoint for the response.
-        await checkpoint(completed);
-        const ordered = [...completed.filter(isForeground), ...completed.filter(cid => !isForeground(cid))];
+        if (completed.length) {
+          await checkpoint(completed);
+        }
+        // In sharded v2 mode (using native sharded checkpoints), per-group Ready proofs remain
+        // valid across unrelated scopes' commits, so previouslyPublishedDowngraded is empty; if a
+        // rare monolithic protocol commit occurs mid-sync, defer background re-proofs to ONE final
+        // O(N) pass at sync drain. When running on monolithic checkpointing, re-prove immediately
+        // so already-drained scopes stay Ready while a slow tail page is held.
+        const deferBackgroundReproof =
+          this._shardedProviderActive &&
+          this.storage.saveEncryptionSyncCheckpoint === IndexedDBEncryptionStorage.prototype.saveEncryptionSyncCheckpoint;
+        const completedSet = new Set(completed);
+        const previouslyPublishedDowngraded = Array.from(scopeSyncCompletedCids).filter((cid) => {
+          if (completedSet.has(cid) || unpublishedCompletedScopes.has(cid)) return false;
+          if (deferBackgroundReproof && !includeBackgroundDowngraded && !isForeground(cid)) return false;
+          const snap = this.getE2eeState(cid);
+          return snap?.state === 'repairing' && snap?.reason === 'local_checkpoint_pending';
+        });
+        const ordered = [
+          ...completed.filter(isForeground),
+          ...completed.filter(cid => !isForeground(cid)),
+          ...previouslyPublishedDowngraded.filter(isForeground),
+          ...previouslyPublishedDowngraded.filter(cid => !isForeground(cid)),
+        ];
+        if (!ordered.length) return;
         for (const cid of ordered) {
           assertSyncScope();
           const state = checkpointStates.get(cid);
@@ -9765,6 +10780,58 @@ export class EncryptionManager<ErmisChatGenerics extends ExtendableGenerics = De
         }
       };
       let waitingForRemovalTail = false;
+      const chunkSize = EncryptionManager._SCOPE_SYNC_CHUNK_SIZE;
+      const maxWaveMessages = EncryptionManager._WAVE_MAX_APPLICATION_MESSAGES;
+      type ScopeSyncPageResponse = Awaited<ReturnType<E2eeClient['scopeSync']>>;
+      let prefetchedChunk: {
+        requestedCursors: Record<string, EventCursor>;
+        removedCursor: RemovedSyncCursor | null;
+        promise: Promise<ScopeSyncPageResponse>;
+      } | null = null;
+      const sameRemovedCursor = (a: RemovedSyncCursor | null, b: RemovedSyncCursor | null): boolean => {
+        if (a === b) return true;
+        if (!a || !b) return false;
+        return a.removed_at === b.removed_at && a.event_id === b.event_id;
+      };
+      const discardPrefetchedChunk = () => {
+        if (!prefetchedChunk) return;
+        const stale = prefetchedChunk;
+        prefetchedChunk = null;
+        stale.promise.catch(() => undefined);
+      };
+      const canReusePrefetchedChunk = (
+        priorityForeground: string | undefined,
+        currentRemovedCursor: RemovedSyncCursor | null,
+      ): boolean => {
+        if (!prefetchedChunk || priorityForeground || waitingForRemovalTail) return false;
+        if (!sameRemovedCursor(prefetchedChunk.removedCursor, currentRemovedCursor)) return false;
+        if (
+          this._activeHistoryScope &&
+          this._activeHistoryScope in syncCursors &&
+          !blockedScopes.has(this._activeHistoryScope) &&
+          !scopeSyncCompletedCids.has(this._activeHistoryScope) &&
+          !Object.hasOwn(prefetchedChunk.requestedCursors, this._activeHistoryScope)
+        ) {
+          return false;
+        }
+        for (const [cid, expectedCursor] of Object.entries(prefetchedChunk.requestedCursors)) {
+          if (blockedScopes.has(cid) || scopeSyncCompletedCids.has(cid)) return false;
+          const liveCursor = syncCursors[cid];
+          if (!liveCursor || compareEventCursor(liveCursor, expectedCursor) !== 0) return false;
+        }
+        return true;
+      };
+      const canUseWaveCoalesce =
+        !Object.prototype.hasOwnProperty.call(this, '_processChannelEvents') &&
+        !Object.prototype.hasOwnProperty.call(this, 'decryptApplicationMessages') &&
+        !Object.prototype.hasOwnProperty.call(this.storage, 'saveApplicationReceiveCheckpoint') &&
+        !Object.prototype.hasOwnProperty.call(this.storage, 'verifyApplicationReceiveCheckpoint') &&
+        this.storage.applicationReceiveCheckpointVersion === 1 &&
+        this.storage.providerCheckpointCASVersion === 1 &&
+        typeof this.storage.saveApplicationReceiveBatchCheckpoint === 'function' &&
+        typeof this.storage.verifyApplicationReceiveBatchCheckpoint === 'function';
+
+      try {
       while (hasMore) {
         hasMore = false;
         let pageProgressed = false;
@@ -9827,13 +10894,22 @@ export class EncryptionManager<ErmisChatGenerics extends ExtendableGenerics = De
           break;
         }
         let requestedCursors: Record<string, EventCursor>;
-        if (priorityForeground && priorityForeground in syncCursors) {
-          requestedCursors = { [priorityForeground]: syncCursors[priorityForeground] };
+        let response: ScopeSyncPageResponse;
+        if (canReusePrefetchedChunk(priorityForeground, removedCursor ?? null)) {
+          requestedCursors = prefetchedChunk!.requestedCursors;
+          const inFlight = prefetchedChunk!.promise;
+          prefetchedChunk = null;
+          response = await inFlight; assertSyncScope();
         } else {
-          pendingEntries.sort(([a], [b]) => (isForeground(a) ? 0 : 1) - (isForeground(b) ? 0 : 1));
-          requestedCursors = Object.fromEntries(pendingEntries.slice(0, 50));
+          discardPrefetchedChunk();
+          if (priorityForeground && priorityForeground in syncCursors) {
+            requestedCursors = { [priorityForeground]: syncCursors[priorityForeground] };
+          } else {
+            pendingEntries.sort(([a], [b]) => (isForeground(a) ? 0 : 1) - (isForeground(b) ? 0 : 1));
+            requestedCursors = Object.fromEntries(pendingEntries.slice(0, chunkSize));
+          }
+          response = await this.e2eeClient!.scopeSync(requestedCursors, 100, removedCursor ?? null); assertSyncScope();
         }
-        const response = await this.e2eeClient!.scopeSync(requestedCursors, 100, removedCursor ?? null); assertSyncScope();
         hasPendingRemovalPoll = false;
 
         const removedChannels = response.removed_channels;
@@ -9868,7 +10944,7 @@ export class EncryptionManager<ErmisChatGenerics extends ExtendableGenerics = De
           }
         }
         if (
-          removedChannels?.next_cursor !== undefined &&
+          removedChannels?.next_cursor != null &&
           isRemovedCursorAfter(removedChannels.next_cursor, removedCursor)
         ) {
           removedCursor = removedChannels.next_cursor;
@@ -9880,6 +10956,7 @@ export class EncryptionManager<ErmisChatGenerics extends ExtendableGenerics = De
           // A subsequent removal page can retire a group referenced by the
           // prefetched timeline. Leave its cursors untouched and fetch again
           // after the removal stream reaches its durable tail.
+          discardPrefetchedChunk();
           if (!pageProgressed) throw recoveryControlError('scope_sync_removed_cursor_no_progress');
           hasMore = true;
           continue;
@@ -9895,6 +10972,32 @@ export class EncryptionManager<ErmisChatGenerics extends ExtendableGenerics = De
         if (results.some(([cid]) => !Object.hasOwn(requestedCursors, cid))) {
           throw recoveryControlError('scope_sync_unrequested_scope');
         }
+
+        // Pipelined scope_sync prefetch (max 2 chunks in-flight: current processing + 1 next HTTP chunk).
+        // Only prefetch when current chunk has events to decrypt/commit (overlapping network with WASM/IDB),
+        // removal tail is clear, no foreground preemption is active, and disjoint scopes remain.
+        const chunkEventCount = results.reduce(
+          (sum, [, channelResult]) => sum + (Array.isArray(channelResult?.events) ? channelResult.events.length : 0),
+          0,
+        );
+        if (!prefetchedChunk && !priorityForeground && !removedChannels?.has_more && chunkEventCount > 0) {
+          const nextPendingEntries = Object.entries(syncCursors).filter(
+            ([cid]) => !blockedScopes.has(cid) && !scopeSyncCompletedCids.has(cid) && !Object.hasOwn(requestedCursors, cid),
+          );
+          if (nextPendingEntries.length > 0) {
+            nextPendingEntries.sort(([a], [b]) => (isForeground(a) ? 0 : 1) - (isForeground(b) ? 0 : 1));
+            const nextRequestedCursors = Object.fromEntries(nextPendingEntries.slice(0, chunkSize));
+            const nextRemovedCursor = removedCursor ? { ...removedCursor } : null;
+            const nextPromise = this.e2eeClient!.scopeSync(nextRequestedCursors, 100, nextRemovedCursor);
+            nextPromise.catch(() => undefined);
+            prefetchedChunk = {
+              requestedCursors: nextRequestedCursors,
+              removedCursor: nextRemovedCursor,
+              promise: nextPromise,
+            };
+          }
+        }
+
         const remainingResults = new Map(results);
         let preemptedForForeground = false;
         const finishScope = async (cid: string) => {
@@ -9902,7 +11005,324 @@ export class EncryptionManager<ErmisChatGenerics extends ExtendableGenerics = De
           unpublishedCompletedScopes.add(cid);
           if (isForeground(cid) && !removedChannels?.has_more) await publishCompletedScopes([cid]);
         };
-        while (remainingResults.size > 0) {
+        const applyProcessedScopeResult = async (
+          scopeCid: string,
+          channelResult: any,
+          startedCursor: EventCursor,
+          processResult: ChannelProcessResult,
+        ) => {
+          const fallbackNextCursor = this._eventCursorFromEnvelope(
+            channelResult.events[channelResult.events.length - 1],
+            startedCursor.created_at,
+          );
+          const serverNextCursor = channelResult.next_cursor ?? fallbackNextCursor;
+          const { processedEventCursor, cursorLagged, durableCursor } = this._resolveProcessedEventCursor(
+            processResult,
+            startedCursor,
+            serverNextCursor,
+          );
+          const retryNeeded = channelResult.has_more || cursorLagged;
+
+          if (compareEventCursor(durableCursor, startedCursor) > 0) {
+            syncCursors[scopeCid] = durableCursor;
+            pageProgressed = true;
+          }
+
+          queueState(
+            this._makeSyncState(
+              scopeCid,
+              cursorLagged ? 'needs_retry' : channelResult.has_more ? 'syncing' : 'ready',
+              startedCursor,
+              processedEventCursor,
+              {
+                server_next_cursor: serverNextCursor.created_at,
+                server_next_event_cursor: serverNextCursor,
+                has_more: channelResult.has_more,
+                needs_retry: retryNeeded,
+                processed_events: processResult.processedEvents,
+                buffered_messages: processResult.bufferedMessages,
+                max_observed_epoch: processResult.maxObservedEpoch,
+              },
+            ),
+          );
+
+          if (channelResult.has_more && !cursorLagged) {
+            hasMore = true;
+          }
+          if (cursorLagged || (channelResult.has_more && compareEventCursor(durableCursor, startedCursor) <= 0)) {
+            scopeSyncCompletedCids.delete(scopeCid); blockedScopes.add(scopeCid);
+          } else if (channelResult.has_more) {
+            scopeSyncCompletedCids.delete(scopeCid);
+          } else {
+            await finishScope(scopeCid);
+          }
+        };
+
+        // Wave 3 (sharded v2 + K=2..4 Worker Pool) OR Wave 1 (monolithic wave coalesce):
+        const canUseShardedWorkerWave =
+          canUseWaveCoalesce &&
+          this._shardedProviderActive &&
+          this.storage.providerShardingVersion === 2 &&
+          typeof this.storage.saveShardedGroupBatchCheckpoint === 'function' &&
+          typeof this.storage.verifyShardedGroupBatchCheckpoint === 'function' &&
+          !Object.prototype.hasOwnProperty.call(this.storage, 'saveApplicationReceiveBatchCheckpoint') &&
+          !Object.prototype.hasOwnProperty.call(this.storage, 'verifyApplicationReceiveBatchCheckpoint');
+        const minWaveScopes = canUseShardedWorkerWave ? 1 : 2;
+        if (canUseWaveCoalesce && remainingResults.size >= minWaveScopes) {
+          const waveAttemptedScopes = new Set<string>();
+          while (remainingResults.size >= minWaveScopes) {
+            const urgentScope = this._nextForegroundReadinessScope(
+              (cid) => !blockedScopes.has(cid) && !scopeSyncCompletedCids.has(cid),
+            );
+            if (urgentScope && !remainingResults.has(urgentScope)) {
+              preemptedForForeground = true;
+              break;
+            }
+            const orderedCandidates = Array.from(remainingResults.keys())
+              .filter((cid) => !waveAttemptedScopes.has(cid))
+              .sort((a, b) => (isForeground(a) ? 0 : 1) - (isForeground(b) ? 0 : 1));
+            const waveScopes: Array<{
+              scopeCid: string;
+              channelResult: any;
+              startedCursor: EventCursor;
+              lastEventCursor: EventCursor;
+              maxObservedEpoch: number | undefined;
+              isForegroundScope: boolean;
+              entries: Array<{
+                routeCid: string;
+                groupCid: string;
+                eventCursor: EventCursor;
+                rawEventIndex: number;
+                envelope: { id: string; mls_ciphertext: Uint8Array; [key: string]: unknown };
+              }>;
+            }> = [];
+            const seenWaveIds = new Set<string>();
+            let waveMsgCount = 0;
+
+            for (const candidateCid of orderedCandidates) {
+              const candidateResult = remainingResults.get(candidateCid);
+              if (!Array.isArray(candidateResult?.events) || candidateResult.events.length === 0 || typeof candidateResult.has_more !== 'boolean') {
+                continue;
+              }
+              if (waveMsgCount > 0 && waveMsgCount + candidateResult.events.length > maxWaveMessages) {
+                continue;
+              }
+              if (candidateResult.events.length > maxWaveMessages) {
+                continue;
+              }
+              const pendingRouteCids = this._pendingRouteCidsForScope(candidateCid);
+              const hasActionablePending = await this._hasActionablePendingSnapshotsForWave(
+                candidateCid,
+                pendingRouteCids,
+                assertSyncScope,
+              );
+              if (hasActionablePending) continue;
+
+              const startedCursor = syncCursors[candidateCid] ?? this._nowEventCursor();
+              let runningCursor = startedCursor;
+              let maxObservedEpoch: number | undefined;
+              let scopeEligible = true;
+              const scopeEntries: Array<{
+                routeCid: string;
+                groupCid: string;
+                eventCursor: EventCursor;
+                rawEventIndex: number;
+                envelope: { id: string; mls_ciphertext: Uint8Array; [key: string]: unknown };
+              }> = [];
+              const scopeLocalIds = new Set<string>();
+
+              for (let rawIdx = 0; rawIdx < candidateResult.events.length; rawIdx += 1) {
+                const ev = candidateResult.events[rawIdx];
+                if (ev?.type !== 'application') { scopeEligible = false; break; }
+                const rawMsg = ((ev as any).data || (ev as any).message) as Record<string, any> | undefined;
+                if (!rawMsg || rawMsg.content_type !== 'mls' || !rawMsg.mls_ciphertext || typeof rawMsg.id !== 'string' || !rawMsg.id) {
+                  scopeEligible = false;
+                  break;
+                }
+                if (seenWaveIds.has(rawMsg.id) || scopeLocalIds.has(rawMsg.id)) {
+                  scopeEligible = false;
+                  break;
+                }
+                let normalizedCiphertext: Uint8Array;
+                try {
+                  normalizedCiphertext = normalizeRequiredBytes(rawMsg.mls_ciphertext, 'mls_ciphertext');
+                } catch {
+                  scopeEligible = false;
+                  break;
+                }
+                const routeCid = this._eventRouteCid(ev, candidateCid);
+                const msgWithCid: { id: string; cid: string; mls_ciphertext: Uint8Array; [key: string]: any } = {
+                  ...rawMsg,
+                  id: rawMsg.id,
+                  cid: routeCid,
+                  mls_ciphertext: normalizedCiphertext,
+                };
+                const groupCid = this._resolveMessageE2eeGroupId(msgWithCid, candidateCid);
+                if (this._isEncryptionProcessingBlockedForRoute(routeCid, groupCid)) {
+                  scopeEligible = false;
+                  break;
+                }
+                await this._restoreInstalledGroupOnDemand(groupCid); assertSyncScope();
+                const group = this.groups.get(groupCid);
+                const activeGen = this._groupGenerations.get(groupCid)?.group_generation || 0;
+                if (!group || this._pendingMlsMutations.has(groupCid) || Number(msgWithCid.group_generation || 0) !== activeGen) {
+                  scopeEligible = false;
+                  break;
+                }
+                if (await this._partialWelcomeJoin?.isPreJoinHistorical(groupCid, msgWithCid.mls_epoch)) {
+                  scopeEligible = false;
+                  break;
+                }
+                assertSyncScope();
+                if (typeof msgWithCid.mls_epoch === 'number') {
+                  maxObservedEpoch = maxObservedEpoch === undefined ? msgWithCid.mls_epoch : Math.max(maxObservedEpoch, msgWithCid.mls_epoch);
+                }
+                runningCursor = this._eventCursorFromEnvelope(ev, runningCursor.created_at);
+                scopeLocalIds.add(rawMsg.id);
+                scopeEntries.push({
+                  routeCid,
+                  groupCid,
+                  eventCursor: runningCursor,
+                  rawEventIndex: rawIdx,
+                  envelope: msgWithCid,
+                });
+              }
+
+              if (!scopeEligible || scopeEntries.length === 0) continue;
+              // Match decryptApplicationMessages per-scope canonical ordering
+              scopeEntries.sort((a, b) => {
+                if (a.routeCid === b.routeCid) {
+                  const seqA = extractCanonicalMsgSeq(a.envelope);
+                  const seqB = extractCanonicalMsgSeq(b.envelope);
+                  if (seqA !== null && seqB !== null && seqA !== seqB) return seqA - seqB;
+                }
+                return new Date(String(a.envelope.created_at || 0)).getTime() - new Date(String(b.envelope.created_at || 0)).getTime();
+              });
+              for (const id of scopeLocalIds) seenWaveIds.add(id);
+              waveMsgCount += scopeEntries.length;
+              waveScopes.push({
+                scopeCid: candidateCid,
+                channelResult: candidateResult,
+                startedCursor,
+                lastEventCursor: runningCursor,
+                maxObservedEpoch,
+                isForegroundScope: isForeground(candidateCid),
+                entries: scopeEntries,
+              });
+              if (waveMsgCount >= maxWaveMessages) break;
+            }
+
+            if (waveScopes.length < minWaveScopes) break;
+            for (const ws of waveScopes) waveAttemptedScopes.add(ws.scopeCid);
+
+            if (canUseShardedWorkerWave) {
+              const shardedResult = await this._receiveShardedMultiScopeWaveCheckpoint(
+                waveScopes.map((ws) => ({
+                  scopeCid: ws.scopeCid,
+                  startedCursor: ws.startedCursor,
+                  isForegroundScope: ws.isForegroundScope,
+                  entries: ws.entries,
+                })),
+              );
+              assertSyncScope();
+              if (!shardedResult || shardedResult.size === 0) break;
+
+              for (const ws of waveScopes) {
+                const outcome = shardedResult.get(ws.scopeCid);
+                if (!outcome) continue;
+
+                const terminalFailed = outcome.terminalFailed || [];
+                const terminalByRoute = new Map<string, Array<Record<string, unknown>>>();
+                for (const tf of terminalFailed) {
+                  const list = terminalByRoute.get(tf.routeCid) || [];
+                  list.push(tf.envelope);
+                  terminalByRoute.set(tf.routeCid, list);
+                }
+                for (const [tRouteCid, tMsgs] of terminalByRoute) {
+                  await this._recordTerminalUnavailableBatch(tRouteCid, tMsgs); assertSyncScope();
+                  for (const tMsg of tMsgs) {
+                    await this._recordRepairIssue(tRouteCid, tMsg, 'forward_secrecy_consumed', false);
+                    assertSyncScope();
+                  }
+                  this._publishTerminalUnavailableMessages(tRouteCid, tMsgs);
+                }
+
+                const terminalIndexSet = new Set(terminalFailed.map((tf) => tf.originalIndex));
+                const committedEntries = ws.entries.slice(0, outcome.committedCount);
+                for (let ci = 0; ci < committedEntries.length; ci += 1) {
+                  const entry = committedEntries[ci];
+                  if (terminalIndexSet.has(ci)) continue;
+                  this._decryptedMsgIds.add(this._messageVersionKey(entry.envelope));
+                  this._getRealtimeGapGate().recordContiguousSeq(
+                    entry.routeCid,
+                    entry.groupCid,
+                    extractCanonicalMsgSeq(entry.envelope),
+                  );
+                  await this._clearRepairIssue(entry.routeCid, entry.envelope); assertSyncScope();
+                }
+                if (outcome.decrypted.length > 0) {
+                  this._publishDecryptedMessages(outcome.decrypted);
+                }
+
+                if (outcome.committedCount === ws.entries.length) {
+                  remainingResults.delete(ws.scopeCid);
+                  await applyProcessedScopeResult(ws.scopeCid, ws.channelResult, ws.startedCursor, {
+                    processedEventCursor: ws.lastEventCursor,
+                    processedEvents: ws.channelResult.events.length,
+                    bufferedMessages: terminalFailed.length,
+                    decrypted: outcome.decrypted,
+                    maxObservedEpoch: ws.maxObservedEpoch,
+                  });
+                } else {
+                  // Partial-error prefix committed durably: keep ONLY uncommitted tail events for per-scope
+                  // fallback (which classifies corrupt item as Option A terminal unavailable and decrypts tail).
+                  const committedEventIndices = new Set(committedEntries.map((e) => e.rawEventIndex));
+                  const remainingEvents = ws.channelResult.events.filter((_: unknown, idx: number) => !committedEventIndices.has(idx));
+                  if (outcome.lastCommittedCursor && compareEventCursor(outcome.lastCommittedCursor, ws.startedCursor) > 0) {
+                    syncCursors[ws.scopeCid] = outcome.lastCommittedCursor;
+                    pageProgressed = true;
+                  }
+                  remainingResults.set(ws.scopeCid, {
+                    ...ws.channelResult,
+                    events: remainingEvents,
+                  });
+                }
+              }
+            } else {
+              const waveResult = await this._receiveMultiScopeApplicationWaveCheckpoint(
+                waveScopes.map((ws) => ({ scopeCid: ws.scopeCid, entries: ws.entries })),
+              );
+              assertSyncScope();
+              if (!waveResult || waveResult.size === 0) break;
+
+              for (const ws of waveScopes) {
+                const scopeDecrypted = waveResult.get(ws.scopeCid);
+                if (!scopeDecrypted) continue;
+                remainingResults.delete(ws.scopeCid);
+                for (let i = 0; i < ws.entries.length; i++) {
+                  const entry = ws.entries[i];
+                  this._decryptedMsgIds.add(this._messageVersionKey(entry.envelope));
+                  this._getRealtimeGapGate().recordContiguousSeq(
+                    entry.routeCid,
+                    entry.groupCid,
+                    extractCanonicalMsgSeq(entry.envelope),
+                  );
+                  await this._clearRepairIssue(entry.routeCid, entry.envelope); assertSyncScope();
+                }
+                this._publishDecryptedMessages(scopeDecrypted);
+                await applyProcessedScopeResult(ws.scopeCid, ws.channelResult, ws.startedCursor, {
+                  processedEventCursor: ws.lastEventCursor,
+                  processedEvents: ws.channelResult.events.length,
+                  bufferedMessages: 0,
+                  decrypted: scopeDecrypted,
+                  maxObservedEpoch: ws.maxObservedEpoch,
+                });
+              }
+            }
+          }
+        }
+
+        while (remainingResults.size > 0 && !preemptedForForeground) {
           const urgentScope = this._nextForegroundReadinessScope(
             (cid) => !blockedScopes.has(cid) && !scopeSyncCompletedCids.has(cid),
           );
@@ -10017,52 +11437,7 @@ export class EncryptionManager<ErmisChatGenerics extends ExtendableGenerics = De
             }));
             continue;
           }
-          const fallbackNextCursor = this._eventCursorFromEnvelope(
-            channelResult.events[channelResult.events.length - 1],
-            startedCursor.created_at,
-          );
-          const serverNextCursor = channelResult.next_cursor ?? fallbackNextCursor;
-          const { processedEventCursor, cursorLagged, durableCursor } = this._resolveProcessedEventCursor(
-            processResult,
-            startedCursor,
-            serverNextCursor,
-          );
-          const processedCursor = processedEventCursor.created_at;
-          const retryNeeded = channelResult.has_more || cursorLagged;
-
-          if (compareEventCursor(durableCursor, startedCursor) > 0) {
-            syncCursors[scopeCid] = durableCursor;
-            pageProgressed = true;
-          }
-
-          queueState(
-            this._makeSyncState(
-              scopeCid,
-              cursorLagged ? 'needs_retry' : channelResult.has_more ? 'syncing' : 'ready',
-              startedCursor,
-              processedEventCursor,
-              {
-                server_next_cursor: serverNextCursor.created_at,
-                server_next_event_cursor: serverNextCursor,
-                has_more: channelResult.has_more,
-                needs_retry: retryNeeded,
-                processed_events: processResult.processedEvents,
-                buffered_messages: processResult.bufferedMessages,
-                max_observed_epoch: processResult.maxObservedEpoch,
-              },
-            ),
-          );
-
-          if (channelResult.has_more && !cursorLagged) {
-            hasMore = true;
-          }
-          if (cursorLagged || (channelResult.has_more && compareEventCursor(durableCursor, startedCursor) <= 0)) {
-            scopeSyncCompletedCids.delete(scopeCid); blockedScopes.add(scopeCid);
-          } else if (channelResult.has_more) {
-            scopeSyncCompletedCids.delete(scopeCid);
-          } else {
-            await finishScope(scopeCid);
-          }
+          await applyProcessedScopeResult(scopeCid, channelResult, startedCursor, processResult);
         }
         // A slow independent scope/page must not hold an already drained scope
         // behind the account-wide loop. Removal pages still precede publication.
@@ -10078,9 +11453,13 @@ export class EncryptionManager<ErmisChatGenerics extends ExtendableGenerics = De
           break;
         }
       }
+      } finally {
+        discardPrefetchedChunk();
+      }
 
       assertSyncScope();
       await checkpoint();
+      await publishCompletedScopes([], true);
       for (const state of checkpointStates.values()) { assertSyncScope(); this._emitSyncState(state); }
       assertSyncScope();
 
@@ -10326,6 +11705,16 @@ export class EncryptionManager<ErmisChatGenerics extends ExtendableGenerics = De
         if (!scopeSyncCompletedCids.has(cid) || !this.groups.has(cid)) {
           (this.client as any)?._recordSessionReadiness?.(cid, 'blocked'); continue;
         }
+        // If this scope was already proved Ready during chunk publication and its live
+        // cryptographic proof is still intact (sharded v2 preserves untouched scopes across
+        // sibling chunks), skip redundant second ensureChannelReady verification.
+        if (
+          this._cycleSyncedScopes.has(cid) &&
+          !this._foregroundReadiness.has(cid) &&
+          this.getE2eeState(cid)?.state === 'ready'
+        ) {
+          continue;
+        }
         const parts = channelPartsFromCid(cid); if (!parts) continue;
         const result = await this.ensureChannelReady(parts.channelType, parts.channelId, cid,
           {source:'batch_finalization', initialScopeSyncCompleted:true, batchSyncOnly:true});
@@ -10548,6 +11937,88 @@ export class EncryptionManager<ErmisChatGenerics extends ExtendableGenerics = De
     return hadInstalledGroup;
   }
 
+  /**
+   * Determines whether a scope holds any LIVE, actionable `pending_e2ee_snapshots` that must
+   * serialize ahead of Wave 3 parallel Worker Pool decryption.
+   *
+   * Retained terminal-unavailable snapshots (pre-join historical when epoch archive is disabled,
+   * past-epoch > 16, `forward_secrecy_consumed`, retired generation, or already-decrypted messages)
+   * can never decrypt with live group keys and MUST NOT lock the scope out of `WasmWorkerPool`.
+   */
+  private async _hasActionablePendingSnapshotsForWave(
+    scopeCid: string,
+    routeCids: string[],
+    assertSyncScope: () => void,
+  ): Promise<boolean> {
+    if (typeof (this.storage as any)?.loadPendingE2eeSnapshots !== 'function') {
+      return false;
+    }
+    let restoredGroupChecked = false;
+    let activeGen = 0;
+    for (const pCid of routeCids) {
+      const existingPending = await (this.storage as any).loadPendingE2eeSnapshots(pCid).catch(() => []);
+      assertSyncScope();
+      if (!Array.isArray(existingPending) || existingPending.length === 0) continue;
+
+      if (!restoredGroupChecked) {
+        restoredGroupChecked = true;
+        await this._restoreInstalledGroupOnDemand(scopeCid);
+        assertSyncScope();
+        activeGen = this._groupGenerations.get(scopeCid)?.group_generation || 0;
+      }
+
+      await this.warmEncryptedMessageClassification(pCid);
+      assertSyncScope();
+      const terminalIssueIds = new Set<string>();
+      if (this.userId && this.deviceId && typeof this.storage.loadRestoreProgress === 'function') {
+        const progress = await this.storage
+          .loadRestoreProgress(this.userId, this.deviceId, pCid, activeGen)
+          .catch(() => null);
+        assertSyncScope();
+        const issues = progress?.repair_issues;
+        if (Array.isArray(issues)) {
+          for (const issue of issues) {
+            if (
+              issue &&
+              typeof issue.message_id === 'string' &&
+              (issue.status === 'terminal' || issue.reason === 'forward_secrecy_consumed')
+            ) {
+              terminalIssueIds.add(issue.message_id);
+            }
+          }
+        }
+      }
+
+      const candidateLiveSnaps: Array<{ id: string; [key: string]: any }> = [];
+      for (const snap of existingPending) {
+        const raw = (snap as PendingE2eeSnapshot)?.message as Record<string, any> | undefined;
+        if (!raw || typeof raw.id !== 'string' || !raw.id) continue;
+        const msg: { id: string; [key: string]: any } = raw as { id: string; [key: string]: any };
+        if (this._decryptedMsgIds.has(this._messageVersionKey(msg))) continue;
+        if (terminalIssueIds.has(msg.id)) continue;
+        const incomingGen = Number(msg.group_generation || 0);
+        if (incomingGen !== activeGen && !(incomingGen === 0 && activeGen > 0)) continue;
+        if (this.classifyEncryptedMessageState(pCid, msg) === 'terminal_unavailable') continue;
+        if (!(this.isRecoveryVaultUnlocked() || this.hasRecoveryKey()) && (await this._partialWelcomeJoin?.isPreJoinHistorical(scopeCid, msg.mls_epoch))) {
+          assertSyncScope();
+          continue;
+        }
+        assertSyncScope();
+        candidateLiveSnaps.push(msg);
+      }
+      if (candidateLiveSnaps.length === 0) continue;
+      if (typeof this.storage.loadMessages === 'function') {
+        const storedMap = await this.storage.loadMessages(candidateLiveSnaps.map((m) => m.id));
+        assertSyncScope();
+        const stillLive = candidateLiveSnaps.some((m) => !storedMap.has(m.id));
+        if (!stillLive) continue;
+      }
+      // Found a live, potentially decryptable pending snapshot -> keep scope on serial _processChannelEvents.
+      return true;
+    }
+    return false;
+  }
+
   private async _processChannelEvents(
     cid: string,
     events: any[],
@@ -10583,7 +12054,7 @@ export class EncryptionManager<ErmisChatGenerics extends ExtendableGenerics = De
         ...(snapshot.message as any),
         cid: snapshot.cid || (snapshot.message as any)?.cid || scopeCid,
       }));
-      const { decrypted, buffered } = await this.decryptApplicationMessages(scopeCid, retryMessages);
+      const { decrypted, buffered } = await this.decryptApplicationMessages(scopeCid, retryMessages, undefined, { allowLkgSelfRescue: false });
       decryptedMessages.push(...decrypted);
       const bufferedVersions = new Set(buffered.map((message: any) => this._pendingSnapshotVersion(message)));
       pendingEncryptionMessages.push(...retryBatch.filter((snapshot) => bufferedVersions.has(snapshot.version)));
@@ -10779,6 +12250,7 @@ export class EncryptionManager<ErmisChatGenerics extends ExtendableGenerics = De
               routeCid,
               batchEntries.map((entry) => entry.msg),
               groupCid,
+              { allowLkgSelfRescue: false },
             );
             decryptedMessages.push(...decrypted);
             if (buffered.length > 0) {
@@ -11376,7 +12848,7 @@ export class EncryptionManager<ErmisChatGenerics extends ExtendableGenerics = De
             buffered_messages: flushed.pending.length,
           },
         );
-        await this._saveEncryptionSyncCheckpoint({ scopeCursors: { [cid]: nextDurable } }); assertSyncScope();
+        await this._saveEncryptionSyncCheckpoint({ scopeCursors: { [cid]: nextDurable }, metadataOnly: true }); assertSyncScope();
         if (finalState.status === 'ready' && !flushed.gapBlocked) {
           this._realtimeGapGate?.unlockScope(cid);
         }
@@ -11433,7 +12905,7 @@ export class EncryptionManager<ErmisChatGenerics extends ExtendableGenerics = De
         },
       );
       if (compareEventCursor(durableCursor, startedCursor) > 0) cursor = durableCursor;
-      await this._saveEncryptionSyncCheckpoint({ scopeCursors: { [cid]: durableCursor } });
+      await this._saveEncryptionSyncCheckpoint({ scopeCursors: { [cid]: durableCursor }, metadataOnly: true });
 
       assertSyncScope();
       if (finalState.status === 'ready') {
@@ -12404,6 +13876,11 @@ export class EncryptionManager<ErmisChatGenerics extends ExtendableGenerics = De
 
   /** Shared live/history boundary. A pending failure never authorizes cursor advancement. */
   async processMlsWelcome(cid: string, protocol: any, options: MlsProtocolProcessingOptions,
+    eventCursor?: EventCursor): Promise<'applied' | 'superseded_by_recovery' | 'superseded_by_generation' | 'not_targeted' | 'pending_external_join' | 'pending_membership' | 'obsolete_welcome'> {
+    return this._scopeLease.withScopeLease(cid, () => this._processMlsWelcomeLeased(cid, protocol, options, eventCursor));
+  }
+
+  private async _processMlsWelcomeLeased(cid: string, protocol: any, options: MlsProtocolProcessingOptions,
     eventCursor?: EventCursor): Promise<'applied' | 'superseded_by_recovery' | 'superseded_by_generation' | 'not_targeted' | 'pending_external_join' | 'pending_membership' | 'obsolete_welcome'> {
     const initialOwner = this._captureExternalJoinOwner(cid);
     const assertScope = initialOwner.assertCurrent;
@@ -15667,6 +17144,7 @@ export class EncryptionManager<ErmisChatGenerics extends ExtendableGenerics = De
         base.revision !== revision || !bytesEqual(bytes, provider.to_bytes()) || !bytesEqual(identityBytes, this.identity.to_bytes())) throw recoveryControlError('recovery_scope_changed'); };
       try { await this._withProviderMutation(async (_provider, assertQueue) => {
         const assertCurrent = () => { assertOwned(); assertQueue(); }; assertCurrent();
+        await this._materializeMonolithicProviderIfShardedAhead(_provider, assertCurrent);
         const expected = await storage.loadMlsReadyBase!(user, device, job.cid); assertCurrent();
         if (expected.revision !== revision || !expected.provider_bytes || !bytesEqual(expected.provider_bytes, bytes) ||
             !expected.identity_bytes || !bytesEqual(expected.identity_bytes, identityBytes)) throw Object.assign(recoveryControlError('recovery_checkpoint_conflict'), {recovery_owner_conflict: 'provider'});
@@ -15708,6 +17186,7 @@ export class EncryptionManager<ErmisChatGenerics extends ExtendableGenerics = De
     this._ensureWelcomeHistorySubscription();
     try { return await this._withProviderMutation(async (_provider, assertQueue, replaceProvider) => {
       const assertCurrent = () => { owner.assertCurrent(); assertPrivate(); assertQueue(); }; assertCurrent();
+      await this._materializeMonolithicProviderIfShardedAhead(_provider, assertCurrent);
       const expected = await storage.loadExternalJoinWorkBase!(user, device, cid, operation, eventId, {
         owner: {provider_bytes: bytes, identity_bytes: identityBytes, revision: revision!, marker, control, pending, external, signer, artifact},
         operation_id: operationId, intent_key: eventId || operation || '', assertOwner: assertCurrent}); assertCurrent();
@@ -16617,8 +18096,10 @@ export class EncryptionManager<ErmisChatGenerics extends ExtendableGenerics = De
   }
 
   private async _prepareApplicationSend(record: PendingE2eeSendRecord, aad?: Uint8Array, rejectedCiphertext?: Uint8Array): Promise<PendingE2eeSendRecord> {
-    return this._withApplicationReadSetRetry(record.cid, record.e2ee_group_id, () =>
-      this._prepareApplicationSendOnce(record, aad, rejectedCiphertext),
+    return this._scopeLease.withScopeLease(record.e2ee_group_id, () =>
+      this._withApplicationReadSetRetry(record.cid, record.e2ee_group_id, () =>
+        this._prepareApplicationSendOnce(record, aad, rejectedCiphertext),
+      ),
     );
   }
 
@@ -16810,11 +18291,28 @@ export class EncryptionManager<ErmisChatGenerics extends ExtendableGenerics = De
         (incomingEpoch as number) >= 0 && (incomingEpoch as number) <= (localEpoch as number);
       // Only an atomic, context-bound proof permits skipping today's receiver mutation.
       if (installedCache && existing!.mls_application_checkpoint_version === 1) return existing!;
-      let candidateProvider = wasmModule.Provider.from_bytes(provider.to_bytes());
+
+      // Wave 3 sharded fast path (~15 KB per group instead of 15 MB monolithic provider rewrite).
+      const canUseShardedSingle =
+        !retained &&
+        this._canUseShardedStorage(provider) &&
+        this._shardedSyncedRevision === this._providerDurableBase?.revision &&
+        typeof storage.saveShardedGroupBatchCheckpoint === 'function' &&
+        typeof storage.verifyShardedGroupBatchCheckpoint === 'function' &&
+        !Object.prototype.hasOwnProperty.call(storage, 'saveApplicationReceiveCheckpoint') &&
+        !Object.prototype.hasOwnProperty.call(storage, 'verifyApplicationReceiveCheckpoint');
+      const shardedGroupIdBytes = canUseShardedSingle ? new Uint8Array(prior.group_id()) : null;
+      const shardedGroupKey = shardedGroupIdBytes ? groupIdBytesToKey(shardedGroupIdBytes) : null;
+
+      let candidateProvider = canUseShardedSingle
+        ? wasmModule.Provider.from_bytes(new Uint8Array(provider.export_group_bundle(shardedGroupIdBytes)))
+        : wasmModule.Provider.from_bytes(provider.to_bytes());
       let candidateGroup: any = null, committed = false, published = false;
-      const loadCandidate = () => !retained && marker?.group_generation && marker.group_id
-        ? wasmModule.Group.load_with_group_id(candidateProvider, marker.group_id)
-        : wasmModule.Group.load(candidateProvider, groupCid);
+      const loadCandidate = () => canUseShardedSingle && shardedGroupIdBytes
+        ? wasmModule.Group.load_with_group_id(candidateProvider, shardedGroupIdBytes)
+        : (!retained && marker?.group_generation && marker.group_id
+          ? wasmModule.Group.load_with_group_id(candidateProvider, marker.group_id)
+          : wasmModule.Group.load(candidateProvider, groupCid));
       try {
         candidateGroup = loadCandidate();
         if (typeof candidateGroup.process_application_message !== 'function') throw recoveryControlError('client_upgrade_required');
@@ -16839,7 +18337,10 @@ export class EncryptionManager<ErmisChatGenerics extends ExtendableGenerics = De
             if (!legacyProof || !this._isForwardSecrecyConsumedError((error as Error).message || '')) throw error;
             // Never persist a candidate after failed crypto, even with an exact legacy proof.
             candidateGroup.free?.(); candidateProvider.free();
-            candidateProvider = wasmModule.Provider.from_bytes(provider.to_bytes()); candidateGroup = loadCandidate();
+            candidateProvider = canUseShardedSingle
+              ? wasmModule.Provider.from_bytes(new Uint8Array(provider.export_group_bundle(shardedGroupIdBytes)))
+              : wasmModule.Provider.from_bytes(provider.to_bytes());
+            candidateGroup = loadCandidate();
             stored = {...existing!};
           }
         }
@@ -16847,6 +18348,43 @@ export class EncryptionManager<ErmisChatGenerics extends ExtendableGenerics = De
         candidateGroup.save_state(candidateProvider);
         await this._flushPendingApplicationWrites(); assertScope(); assertCurrent();
         const guard = this._providerWriteGuard();
+        if (canUseShardedSingle && shardedGroupIdBytes && shardedGroupKey) {
+          const rawUpdated = candidateProvider.export_group_bundle(shardedGroupIdBytes);
+          const updatedBytes = rawUpdated instanceof Uint8Array ? rawUpdated : new Uint8Array(rawUpdated);
+          const updatedSha = sha256Hex(updatedBytes);
+          const shardedCp: ShardedGroupBatchCheckpoint = {
+            user_id: userId,
+            device_id: deviceId,
+            provider_write_guard: guard!,
+            group_updates: [{
+              group_key: shardedGroupKey,
+              group_id: shardedGroupIdBytes,
+              cid: groupCid,
+              bytes: updatedBytes,
+              sha256: updatedSha,
+            }],
+            messages: [stored],
+          };
+          await storage.saveShardedGroupBatchCheckpoint!(shardedCp); committed = true; assertScope(); assertCurrent();
+          if (await storage.verifyShardedGroupBatchCheckpoint!(shardedCp) !== true) {
+            throw recoveryControlError('provider_persistence_uncertain');
+          }
+          assertScope(); assertCurrent();
+          this._shardedSyncedRevision = guard!.next_revision;
+          this._monolithicProviderStale = true;
+          this._shardedGroupSha256s.set(shardedGroupKey, updatedSha);
+          provider.import_group_bundle(shardedGroupIdBytes, updatedBytes);
+          const reloaded = marker?.group_generation && marker.group_id
+            ? wasmModule.Group.load_with_group_id(provider, marker.group_id)
+            : wasmModule.Group.load_with_group_id(provider, shardedGroupIdBytes);
+          this.groups.set(groupCid, reloaded);
+          prior.free?.();
+          candidateGroup.free?.(); candidateGroup = null;
+          candidateProvider.free();
+          this._advanceProviderRevision(guard, { preserveValidShardedProofs: true });
+          published = true;
+          return stored;
+        }
         const checkpoint = {user_id: userId, device_id: deviceId, provider_bytes: new Uint8Array(candidateProvider.to_bytes()),
           provider_write_guard: guard!, message: stored};
         await storage.saveApplicationReceiveCheckpoint!(structuredClone(checkpoint)); committed = true; assertScope(); assertCurrent();
@@ -16899,12 +18437,26 @@ export class EncryptionManager<ErmisChatGenerics extends ExtendableGenerics = De
         if (Number(message.group_generation || 0) !== activeGen) return null;
       }
 
-      let candidateProvider = wasmModule.Provider.from_bytes(provider.to_bytes());
+      const canUseShardedBatch =
+        this._canUseShardedStorage(provider) &&
+        this._shardedSyncedRevision === this._providerDurableBase?.revision &&
+        typeof storage.saveShardedGroupBatchCheckpoint === 'function' &&
+        typeof storage.verifyShardedGroupBatchCheckpoint === 'function' &&
+        !Object.prototype.hasOwnProperty.call(storage, 'saveApplicationReceiveBatchCheckpoint') &&
+        !Object.prototype.hasOwnProperty.call(storage, 'verifyApplicationReceiveBatchCheckpoint');
+      const shardedGroupIdBytes = canUseShardedBatch ? new Uint8Array(prior.group_id()) : null;
+      const shardedGroupKey = shardedGroupIdBytes ? groupIdBytesToKey(shardedGroupIdBytes) : null;
+
+      let candidateProvider = canUseShardedBatch
+        ? wasmModule.Provider.from_bytes(new Uint8Array(provider.export_group_bundle(shardedGroupIdBytes)))
+        : wasmModule.Provider.from_bytes(provider.to_bytes());
       let candidateGroup: any = null, committed = false, published = false;
       try {
-        candidateGroup = marker?.group_generation && marker.group_id
-          ? wasmModule.Group.load_with_group_id(candidateProvider, marker.group_id)
-          : wasmModule.Group.load(candidateProvider, groupCid);
+        candidateGroup = canUseShardedBatch && shardedGroupIdBytes
+          ? wasmModule.Group.load_with_group_id(candidateProvider, shardedGroupIdBytes)
+          : (marker?.group_generation && marker.group_id
+            ? wasmModule.Group.load_with_group_id(candidateProvider, marker.group_id)
+            : wasmModule.Group.load(candidateProvider, groupCid));
         if (typeof candidateGroup.process_application_message !== 'function') return null;
 
         const results: StoredMessage[] = [];
@@ -16947,14 +18499,52 @@ export class EncryptionManager<ErmisChatGenerics extends ExtendableGenerics = De
         candidateGroup.save_state(candidateProvider);
         await this._flushPendingApplicationWrites(); assertScope(); assertCurrent();
         const guard = this._providerWriteGuard();
+        if (canUseShardedBatch && shardedGroupIdBytes && shardedGroupKey) {
+          const rawUpdated = candidateProvider.export_group_bundle(shardedGroupIdBytes);
+          const updatedBytes = rawUpdated instanceof Uint8Array ? rawUpdated : new Uint8Array(rawUpdated);
+          const updatedSha = sha256Hex(updatedBytes);
+          const shardedCp: ShardedGroupBatchCheckpoint = {
+            user_id: userId,
+            device_id: deviceId,
+            provider_write_guard: guard!,
+            group_updates: [{
+              group_key: shardedGroupKey,
+              group_id: shardedGroupIdBytes,
+              cid: groupCid,
+              bytes: updatedBytes,
+              sha256: updatedSha,
+            }],
+            messages: toPersist,
+          };
+          await storage.saveShardedGroupBatchCheckpoint!(shardedCp); committed = true; assertScope(); assertCurrent();
+          if (await storage.verifyShardedGroupBatchCheckpoint!(shardedCp) !== true) {
+            throw recoveryControlError('provider_persistence_uncertain');
+          }
+          assertScope(); assertCurrent();
+          this._shardedSyncedRevision = guard!.next_revision;
+          this._monolithicProviderStale = true;
+          this._shardedGroupSha256s.set(shardedGroupKey, updatedSha);
+          provider.import_group_bundle(shardedGroupIdBytes, updatedBytes);
+          const reloaded = marker?.group_generation && marker.group_id
+            ? wasmModule.Group.load_with_group_id(provider, marker.group_id)
+            : wasmModule.Group.load_with_group_id(provider, shardedGroupIdBytes);
+          this.groups.set(groupCid, reloaded); prior.free?.();
+          candidateGroup.free?.(); candidateGroup = null;
+          candidateProvider.free();
+          this._advanceProviderRevision(guard, { preserveValidShardedProofs: true });
+          published = true;
+          return results;
+        }
+        const rawProviderBytes = candidateProvider.to_bytes();
+        const providerBytes = rawProviderBytes instanceof Uint8Array ? rawProviderBytes : new Uint8Array(rawProviderBytes);
         const checkpoint = {
           user_id: userId,
           device_id: deviceId,
-          provider_bytes: new Uint8Array(candidateProvider.to_bytes()),
+          provider_bytes: providerBytes,
           provider_write_guard: guard!,
           messages: toPersist,
         };
-        await storage.saveApplicationReceiveBatchCheckpoint!(structuredClone(checkpoint)); committed = true; assertScope(); assertCurrent();
+        await storage.saveApplicationReceiveBatchCheckpoint!(checkpoint); committed = true; assertScope(); assertCurrent();
         if (await storage.verifyApplicationReceiveBatchCheckpoint!(checkpoint) !== true) {
           throw recoveryControlError('provider_persistence_uncertain');
         }
@@ -16980,6 +18570,741 @@ export class EncryptionManager<ErmisChatGenerics extends ExtendableGenerics = De
     });
   }
 
+  /**
+   * Wave 1 (W0) multi-scope application wave checkpoint: coalesces eligible application-only
+   * scopes from a single `scope_sync` HTTP response wave (up to ~500 messages) into ONE
+   * `candidateProvider` clone, ONE `to_bytes()`, and ONE atomic IDB batch checkpoint.
+   *
+   * Partial-error isolation invariant:
+   * - If a scope fails before mutating `candidateProvider`, it is cleanly skipped and left for
+   *   per-scope fallback while healthy scopes continue in the same wave.
+   * - If a scope fails after partially mutating `candidateProvider`, that candidate is discarded
+   *   (zero uncommitted ratchet loss) and the wave retries cleanly with the failing scope excluded
+   *   so healthy scopes still coalesce while the failing scope falls back to per-scope processing.
+   */
+  private async _receiveMultiScopeApplicationWaveCheckpoint(
+    scopes: Array<{
+      scopeCid: string;
+      entries: Array<{
+        routeCid: string;
+        groupCid: string;
+        envelope: { id: string; mls_ciphertext: Uint8Array; [key: string]: unknown };
+      }>;
+    }>,
+  ): Promise<Map<string, StoredMessage[]> | null> {
+    if (scopes.length < 2) return null;
+    const assertScope = this._captureSyncScopeGuard(), storage = this.storage;
+    if (storage.applicationReceiveCheckpointVersion !== 1 || storage.providerCheckpointCASVersion !== 1 ||
+        !storage.saveApplicationReceiveBatchCheckpoint || !storage.verifyApplicationReceiveBatchCheckpoint) {
+      return null;
+    }
+    const preparedScopes = scopes.map((scope) => ({
+      scopeCid: scope.scopeCid,
+      entries: scope.entries.map((entry) => ({
+        routeCid: entry.routeCid,
+        groupCid: entry.groupCid,
+        message: structuredClone(entry.envelope),
+      })),
+    }));
+
+    return this._withProviderMutation(async (provider, assertCurrent, replaceProvider) => {
+      assertScope(); assertCurrent();
+      const userId = this.userId!, deviceId = this.deviceId!, identity = this.identity, revision = this._providerScopeRevision;
+      const allIds = preparedScopes.flatMap((scope) => scope.entries.map((entry) => entry.message.id));
+      if (new Set(allIds).size !== allIds.length) return null;
+      const existingMap = storage.loadMessages
+        ? await storage.loadMessages(allIds)
+        : new Map((await Promise.all(allIds.map(async (id) => [id, await storage.loadMessage(id)] as const))).filter(([, v]) => v != null) as Array<[string, StoredMessage]>);
+      assertScope(); assertCurrent();
+
+      const excludedScopes = new Set<string>();
+      for (let attempt = 0; attempt < preparedScopes.length; attempt++) {
+        const activeScopes = preparedScopes.filter((scope) => !excludedScopes.has(scope.scopeCid));
+        if (activeScopes.length < 2) return null;
+
+        let candidateProvider = wasmModule.Provider.from_bytes(provider.to_bytes());
+        const loadedGroups = new Map<string, any>();
+        let committed = false, published = false, retryCleanWithoutExcluded = false;
+        try {
+          const resultsByScope = new Map<string, StoredMessage[]>();
+          const toPersist: StoredMessage[] = [];
+          const touchedGroupCids = new Set<string>();
+
+          for (const scope of activeScopes) {
+            const scopeResults: StoredMessage[] = [];
+            const scopeToPersist: StoredMessage[] = [];
+            const scopeTouchedGroups = new Set<string>();
+            let scopeFailed = false;
+            let scopeMutatedProvider = false;
+
+            for (const { routeCid, groupCid, message } of scope.entries) {
+              const marker = this._groupGenerations.get(groupCid);
+              const prior = this.groups.get(groupCid);
+              const activeGen = marker?.group_generation || 0;
+              if (!prior || this._pendingMlsMutations.has(groupCid) || Number(message.group_generation || 0) !== activeGen) {
+                scopeFailed = true;
+                break;
+              }
+              let candidateGroup = loadedGroups.get(groupCid);
+              if (!candidateGroup) {
+                try {
+                  candidateGroup = marker?.group_generation && marker.group_id
+                    ? wasmModule.Group.load_with_group_id(candidateProvider, marker.group_id)
+                    : wasmModule.Group.load(candidateProvider, groupCid);
+                } catch {
+                  scopeFailed = true;
+                  break;
+                }
+                if (typeof candidateGroup.process_application_message !== 'function') {
+                  candidateGroup.free?.();
+                  scopeFailed = true;
+                  break;
+                }
+                loadedGroups.set(groupCid, candidateGroup);
+              }
+
+              const localEpoch = this._safeGroupEpoch(prior);
+              const existing = existingMap.get(message.id) || null;
+              if (this._isSupersededApplicationProjection(existing, routeCid, message)) {
+                scopeResults.push(existing!);
+                continue;
+              }
+              const expectedAad = this._expectedAadForMessage(routeCid, groupCid, message);
+              const aadHash = sha256Hex(expectedAad || new Uint8Array());
+              const incomingEpoch = message.mls_epoch ?? existing?.mls_epoch;
+              const exactCache = !!existing?.mls_ciphertext_hash &&
+                this._cachedMessageMatchesEnvelope(existing, message, routeCid, message.mls_ciphertext, groupCid);
+              const installedCache = exactCache && Number.isSafeInteger(incomingEpoch) && Number.isSafeInteger(localEpoch) &&
+                (incomingEpoch as number) >= 0 && (incomingEpoch as number) <= (localEpoch as number);
+              if (installedCache && existing!.mls_application_checkpoint_version === 1) {
+                scopeResults.push(existing!);
+                continue;
+              }
+
+              try {
+                const result = candidateGroup.process_application_message(
+                  candidateProvider,
+                  new Uint8Array(message.mls_ciphertext),
+                  expectedAad,
+                );
+                scopeMutatedProvider = true;
+                scopeTouchedGroups.add(groupCid);
+                const aad = result.aad ? new Uint8Array(result.aad) : undefined;
+                if (expectedAad && !bytesEqual(aad, expectedAad)) {
+                  scopeFailed = true;
+                  break;
+                }
+                const decoded = this._decodeApplicationResult(result, aad);
+                if (decoded.messageType !== 0 || (message.mls_epoch !== undefined && message.mls_epoch !== decoded.epoch)) {
+                  scopeFailed = true;
+                  break;
+                }
+                this._validateEnvelopeAttachmentIds(message, decoded.payload);
+                const stored: StoredMessage = {
+                  ...this._storedFromPayload(routeCid, decoded.payload, message, existing),
+                  mls_epoch: decoded.epoch,
+                  mls_application_checkpoint_version: 1,
+                  mls_aad_sha256: aadHash,
+                };
+                scopeResults.push(stored);
+                scopeToPersist.push(stored);
+              } catch {
+                scopeFailed = true;
+                break;
+              }
+            }
+
+            if (scopeFailed) {
+              excludedScopes.add(scope.scopeCid);
+              if (scopeMutatedProvider) {
+                retryCleanWithoutExcluded = true;
+                break;
+              }
+              continue;
+            }
+            resultsByScope.set(scope.scopeCid, scopeResults);
+            for (const row of scopeToPersist) toPersist.push(row);
+            for (const gCid of scopeTouchedGroups) touchedGroupCids.add(gCid);
+          }
+
+          if (retryCleanWithoutExcluded) {
+            continue;
+          }
+          if (resultsByScope.size === 0) return null;
+          if (toPersist.length === 0) return resultsByScope;
+
+          for (const gCid of touchedGroupCids) {
+            loadedGroups.get(gCid)?.save_state?.(candidateProvider);
+          }
+          await this._flushPendingApplicationWrites(); assertScope(); assertCurrent();
+          const guard = this._providerWriteGuard();
+          const rawProviderBytes = candidateProvider.to_bytes();
+          const providerBytes = rawProviderBytes instanceof Uint8Array ? rawProviderBytes : new Uint8Array(rawProviderBytes);
+          const checkpoint = {
+            user_id: userId,
+            device_id: deviceId,
+            provider_bytes: providerBytes,
+            provider_write_guard: guard!,
+            messages: toPersist,
+          };
+          await storage.saveApplicationReceiveBatchCheckpoint!(checkpoint); committed = true; assertScope(); assertCurrent();
+          if (await storage.verifyApplicationReceiveBatchCheckpoint!(checkpoint) !== true) {
+            throw recoveryControlError('provider_persistence_uncertain');
+          }
+          assertScope(); assertCurrent(); this._advanceProviderRevision(guard);
+          replaceProvider(candidateProvider);
+          for (const gCid of touchedGroupCids) {
+            const nextGroup = loadedGroups.get(gCid);
+            if (!nextGroup) continue;
+            const prevGroup = this.groups.get(gCid);
+            this.groups.set(gCid, nextGroup);
+            prevGroup?.free?.();
+            loadedGroups.delete(gCid);
+          }
+          for (const unusedGroup of loadedGroups.values()) {
+            unusedGroup?.free?.();
+          }
+          loadedGroups.clear();
+          published = true;
+          return resultsByScope;
+        } catch (error) {
+          if (committed && this._activeProvider === provider && this._providerScopeRevision === revision && this.storage === storage &&
+              this.userId === userId && this.deviceId === deviceId && this.identity === identity) {
+            this._providerPersistenceUncertain = true;
+            throw error;
+          }
+          const code = (error as any)?.code;
+          if (['provider_checkpoint_conflict', 'provider_checkpoint_invalid', 'provider_persistence_uncertain', 'client_upgrade_required'].includes(code)) {
+            throw error;
+          }
+          return null;
+        } finally {
+          if (!published) {
+            for (const g of loadedGroups.values()) g?.free?.();
+            loadedGroups.clear();
+            candidateProvider.free();
+          }
+        }
+      }
+      return null;
+    });
+  }
+
+  /**
+   * Wave 3 Sharded Multi-Scope Worker Pool Checkpoint:
+   * - Stage A (Parallel across K = 2..4 Web Workers OUTSIDE `_withProviderMutation`):
+   *   Acquires deterministic sorted per-scope leases, exports ~7–25 KB per-group bundles,
+   *   and dispatches `decrypt_application_batch_deferred` concurrently via `WasmWorkerPool`
+   *   (foreground active scope preempts background scopes).
+   * - Stage B (Single Serial Main-Thread Committer INSIDE `_withProviderMutation`):
+   *   Validates AAD / epoch / attachment IDs, commits ONE atomic sharded IDB transaction
+   *   (`saveShardedGroupBatchCheckpoint` writing ONLY mutated `mls_group_states` rows +
+   *   decoded plaintexts + `scope_cursors`), verifies readback (`verifyShardedGroupBatchCheckpoint`),
+   *   and ONLY THEN imports updated `groupBundle`s into main `this.provider` and reloads
+   *   `Group` handles (Layer 4 Forward Secrecy Durability Order).
+   * - Partial-Error Prefix Preservation: if a scope fails mid-batch at `failedIndex > 0`,
+   *   commits the healthy prefix `0 .. failedIndex - 1` + updated bundle atomically while
+   *   leaving `[failedIndex .. end]` for per-scope Option A terminal quarantine without
+   *   blocking sibling scopes.
+   */
+  private async _receiveShardedMultiScopeWaveCheckpoint(
+    scopes: Array<{
+      scopeCid: string;
+      startedCursor: EventCursor;
+      isForegroundScope: boolean;
+      entries: Array<{
+        routeCid: string;
+        groupCid: string;
+        eventCursor: EventCursor;
+        rawEventIndex: number;
+        envelope: { id: string; mls_ciphertext: Uint8Array; [key: string]: unknown };
+      }>;
+    }>,
+  ): Promise<
+    Map<
+      string,
+      {
+        decrypted: StoredMessage[];
+        terminalFailed?: Array<{ originalIndex: number; routeCid: string; envelope: Record<string, unknown> }>;
+        committedCount: number;
+        lastCommittedCursor: EventCursor | null;
+        failedIndex?: number;
+        failedErrorCode?: string;
+      }
+    > | null
+  > {
+    if (scopes.length === 0) return null;
+    const assertScope = this._captureSyncScopeGuard();
+    const storage = this.storage;
+    if (
+      !this._shardedProviderActive ||
+      storage.providerShardingVersion !== 2 ||
+      storage.providerCheckpointCASVersion !== 1 ||
+      typeof storage.saveShardedGroupBatchCheckpoint !== 'function' ||
+      typeof storage.verifyShardedGroupBatchCheckpoint !== 'function' ||
+      typeof wasmModule?.Provider?.from_bytes !== 'function' ||
+      typeof wasmModule?.Group?.load_with_group_id !== 'function'
+    ) {
+      return null;
+    }
+
+    const leaseCids = new Set<string>();
+    for (const s of scopes) {
+      leaseCids.add(s.scopeCid);
+      for (const e of s.entries) leaseCids.add(e.groupCid);
+    }
+
+    const releaseLeases = await this._scopeLease.acquireMany(leaseCids);
+    try {
+      assertScope();
+      const userId = this.userId!;
+      const deviceId = this.deviceId!;
+      const identity = this.identity;
+      const allIds = scopes.flatMap((s) => s.entries.map((e) => e.envelope.id));
+      if (new Set(allIds).size !== allIds.length) return null;
+
+      const existingMap = storage.loadMessages
+        ? await storage.loadMessages(allIds)
+        : new Map(
+            (await Promise.all(allIds.map(async (id) => [id, await storage.loadMessage(id)] as const))).filter(
+              ([, v]) => v != null,
+            ) as Array<[string, StoredMessage]>,
+          );
+      assertScope();
+
+      type PreparedEntry = {
+        originalIndex: number;
+        routeCid: string;
+        groupCid: string;
+        eventCursor: EventCursor;
+        message: { id: string; mls_ciphertext: Uint8Array; [key: string]: unknown };
+        existing: StoredMessage | null;
+        cachedResult: StoredMessage | null;
+        expectedAad: Uint8Array | undefined;
+        aadHash: string;
+      };
+      type PreparedScope = {
+        scopeCid: string;
+        groupCid: string;
+        activeGen: number;
+        isForegroundScope: boolean;
+        groupIdBytes: Uint8Array;
+        groupKey: string;
+        baseBundleSha: string;
+        baseBundle: Uint8Array;
+        entries: PreparedEntry[];
+        toDecrypt: PreparedEntry[];
+      };
+
+      const preparedScopes: PreparedScope[] = [];
+      // Snapshot per-group bundles cleanly under a quick read outside heavy mutation.
+      const snapshotProvider = this._activeProvider;
+      if (!snapshotProvider || !this._canUseShardedStorage(snapshotProvider)) return null;
+
+      for (const scope of scopes) {
+        if (scope.entries.length === 0) continue;
+        const groupCid = scope.entries[0].groupCid;
+        if (scope.entries.some((e) => e.groupCid !== groupCid)) continue;
+        const marker = this._groupGenerations.get(groupCid);
+        const prior = this.groups.get(groupCid);
+        const activeGen = marker?.group_generation || 0;
+        if (!prior || this._pendingMlsMutations.has(groupCid)) continue;
+        if (scope.entries.some((e) => Number(e.envelope.group_generation || 0) !== activeGen)) continue;
+
+        let groupIdBytes: Uint8Array;
+        let baseBundle: Uint8Array;
+        try {
+          groupIdBytes = new Uint8Array(prior.group_id());
+          const rawBundle = snapshotProvider.export_group_bundle(groupIdBytes);
+          baseBundle = rawBundle instanceof Uint8Array ? rawBundle : new Uint8Array(rawBundle);
+        } catch {
+          continue;
+        }
+        const groupKey = groupIdBytesToKey(groupIdBytes);
+        const baseBundleSha = sha256Hex(baseBundle);
+        const localEpoch = this._safeGroupEpoch(prior);
+
+        const preparedEntries: PreparedEntry[] = [];
+        const toDecrypt: PreparedEntry[] = [];
+        for (let idx = 0; idx < scope.entries.length; idx += 1) {
+          const entry = scope.entries[idx];
+          const message = structuredClone(entry.envelope);
+          const existing = existingMap.get(message.id) || null;
+          let cachedResult: StoredMessage | null = null;
+          if (this._isSupersededApplicationProjection(existing, entry.routeCid, message)) {
+            cachedResult = existing!;
+          }
+          const expectedAad = this._expectedAadForMessage(entry.routeCid, groupCid, message);
+          const aadHash = sha256Hex(expectedAad || new Uint8Array());
+          if (!cachedResult) {
+            const incomingEpoch = (message.mls_epoch as number | undefined) ?? existing?.mls_epoch;
+            const exactCache =
+              !!existing?.mls_ciphertext_hash &&
+              this._cachedMessageMatchesEnvelope(existing, message, entry.routeCid, message.mls_ciphertext, groupCid);
+            const installedCache =
+              exactCache &&
+              Number.isSafeInteger(incomingEpoch) &&
+              Number.isSafeInteger(localEpoch) &&
+              (incomingEpoch as number) >= 0 &&
+              (incomingEpoch as number) <= (localEpoch as number);
+            if (installedCache && existing!.mls_application_checkpoint_version === 1) {
+              cachedResult = existing!;
+            }
+          }
+          const prep: PreparedEntry = {
+            originalIndex: idx,
+            routeCid: entry.routeCid,
+            groupCid,
+            eventCursor: entry.eventCursor,
+            message,
+            existing,
+            cachedResult,
+            expectedAad,
+            aadHash,
+          };
+          preparedEntries.push(prep);
+          if (!cachedResult) {
+            toDecrypt.push(prep);
+          }
+        }
+
+        preparedScopes.push({
+          scopeCid: scope.scopeCid,
+          groupCid,
+          activeGen,
+          isForegroundScope: scope.isForegroundScope,
+          groupIdBytes,
+          groupKey,
+          baseBundleSha,
+          baseBundle,
+          entries: preparedEntries,
+          toDecrypt,
+        });
+      }
+
+      if (preparedScopes.length === 0) return null;
+
+      // Stage A: Parallel decryption across bounded K=2..4 Web Workers OUTSIDE `_withProviderMutation`!
+      const workerScopes = preparedScopes.filter((s) => s.toDecrypt.length > 0);
+      const workerResultsByCid = new Map<string, Awaited<ReturnType<WasmWorkerPool['submitDecryptBatch']>>>();
+      if (workerScopes.length > 0) {
+        const pool = this.getWorkerPool();
+        pool.setWasmModule(wasmModule, this._wasmPath);
+        const settled = await Promise.allSettled(
+          workerScopes.map((s) =>
+            pool.submitDecryptBatch({
+              scopeCid: s.scopeCid,
+              groupIdBytes: s.groupIdBytes,
+              groupBundle: s.baseBundle,
+              ciphertexts: s.toDecrypt.map((e) => new Uint8Array(e.message.mls_ciphertext)),
+              priority: s.isForegroundScope ? 100 : 0,
+            }),
+          ),
+        );
+        assertScope();
+        for (let i = 0; i < workerScopes.length; i += 1) {
+          const outcome = settled[i];
+          if (outcome.status === 'fulfilled') {
+            workerResultsByCid.set(workerScopes[i].scopeCid, outcome.value);
+          }
+        }
+      }
+
+      // Stage B: Single serial main-thread committer — validate -> atomic sharded IDB commit + verify -> import_group_bundle!
+      return await this._withProviderMutation(async (provider, assertCurrent) => {
+        assertScope();
+        assertCurrent();
+        const revision = this._providerScopeRevision;
+        if (!this._canUseShardedStorage(provider)) return null;
+
+        const outcomes = new Map<
+          string,
+          {
+            decrypted: StoredMessage[];
+            terminalFailed?: Array<{ originalIndex: number; routeCid: string; envelope: Record<string, unknown> }>;
+            committedCount: number;
+            lastCommittedCursor: EventCursor | null;
+            failedIndex?: number;
+            failedErrorCode?: string;
+          }
+        >();
+        const groupUpdates: ShardedGroupBundleUpdate[] = [];
+        const toPersist: StoredMessage[] = [];
+        const scopeCursorsToCommit: Record<string, EventCursor> = {};
+        const committedGroupHandles: Array<{
+          groupCid: string;
+          groupIdBytes: Uint8Array;
+          groupKey: string;
+          bytes: Uint8Array;
+          sha256: string;
+        }> = [];
+
+        for (const scope of preparedScopes) {
+          const prior = this.groups.get(scope.groupCid);
+          const marker = this._groupGenerations.get(scope.groupCid);
+          const liveGen = marker?.group_generation || 0;
+          if (!prior || this._pendingMlsMutations.has(scope.groupCid) || liveGen !== scope.activeGen) {
+            continue;
+          }
+
+          if (scope.toDecrypt.length === 0) {
+            const cachedAll = scope.entries.map((e) => e.cachedResult!);
+            outcomes.set(scope.scopeCid, {
+              decrypted: cachedAll,
+              committedCount: scope.entries.length,
+              lastCommittedCursor: scope.entries[scope.entries.length - 1]?.eventCursor ?? null,
+            });
+            continue;
+          }
+
+          const workerRes = workerResultsByCid.get(scope.scopeCid);
+          if (!workerRes) continue;
+
+          // Defense-in-depth CAS check: verify group bundle did not change while Stage A ran off-thread.
+          let currentBundleSha: string;
+          try {
+            const rawLive = provider.export_group_bundle(scope.groupIdBytes);
+            currentBundleSha = sha256Hex(rawLive instanceof Uint8Array ? rawLive : new Uint8Array(rawLive));
+          } catch {
+            continue;
+          }
+          if (currentBundleSha !== scope.baseBundleSha) continue;
+
+          const decryptedCount = workerRes.messages.length;
+          const workerFailedItems = workerRes.failedItems || [];
+          const hasFailure = typeof workerRes.failedIndex === 'number';
+          const localEpoch = this._safeGroupEpoch(prior);
+
+          const confirmedTerminalToDecryptIdx = new Set<number>();
+          const terminalFailedList: Array<{ originalIndex: number; routeCid: string; envelope: Record<string, unknown> }> = [];
+          let firstUnconfirmedFailedIdx: number | undefined;
+          for (const fi of workerFailedItems) {
+            const prep = scope.toDecrypt[fi.index];
+            if (!prep) {
+              firstUnconfirmedFailedIdx = fi.index;
+              break;
+            }
+            const errText = `${fi.errorCode || ''} ${fi.errorMessage || ''}`.trim();
+            const isTerminal =
+              this._isForwardSecrecyConsumedError(errText) ||
+              this._isPastEpochTerminalDecryptError(localEpoch, prep.message as { mls_epoch?: number }, errText);
+            if (!isTerminal) {
+              firstUnconfirmedFailedIdx = fi.index;
+              break;
+            }
+            confirmedTerminalToDecryptIdx.add(fi.index);
+            terminalFailedList.push({
+              originalIndex: prep.originalIndex,
+              routeCid: prep.routeCid,
+              envelope: prep.message,
+            });
+          }
+
+          if (typeof firstUnconfirmedFailedIdx === 'number' && decryptedCount === 0 && terminalFailedList.length === 0) {
+            continue;
+          }
+          if (hasFailure && decryptedCount === 0 && terminalFailedList.length === 0) {
+            continue;
+          }
+
+          let validationFailed = false;
+          const decryptedByOrigIndex = new Map<number, StoredMessage>();
+          const scopeToPersist: StoredMessage[] = [];
+
+          for (let k = 0; k < decryptedCount; k += 1) {
+            const wMsg = workerRes.messages[k];
+            const toDecryptIdx = typeof wMsg?.inputIndex === 'number' ? wMsg.inputIndex : k;
+            if (typeof firstUnconfirmedFailedIdx === 'number' && toDecryptIdx >= firstUnconfirmedFailedIdx) {
+              validationFailed = true;
+              break;
+            }
+            const prep = scope.toDecrypt[toDecryptIdx];
+            if (!prep || !wMsg) {
+              validationFailed = true;
+              break;
+            }
+            const aad = wMsg.aad && wMsg.aad.byteLength > 0 ? new Uint8Array(wMsg.aad) : undefined;
+            if (prep.expectedAad && !bytesEqual(aad, prep.expectedAad)) {
+              validationFailed = true;
+              break;
+            }
+            try {
+              const decoded = this._decodeApplicationResult(
+                {
+                  content: new Uint8Array(wMsg.content),
+                  message_type: 0,
+                  sender_index: wMsg.senderIndex,
+                  epoch: wMsg.epoch,
+                },
+                aad,
+              );
+              if (
+                decoded.messageType !== 0 ||
+                (prep.message.mls_epoch !== undefined && Number(prep.message.mls_epoch) !== decoded.epoch)
+              ) {
+                validationFailed = true;
+                break;
+              }
+              this._validateEnvelopeAttachmentIds(prep.message, decoded.payload);
+              const stored: StoredMessage = {
+                ...this._storedFromPayload(prep.routeCid, decoded.payload, prep.message, prep.existing),
+                mls_epoch: decoded.epoch,
+                mls_application_checkpoint_version: 1,
+                mls_aad_sha256: prep.aadHash,
+              };
+              decryptedByOrigIndex.set(prep.originalIndex, stored);
+              scopeToPersist.push(stored);
+            } catch {
+              validationFailed = true;
+              break;
+            }
+          }
+
+          if (validationFailed) {
+            continue;
+          }
+          if (scopeToPersist.length > 0 && (!workerRes.updatedGroupBundle || workerRes.updatedGroupBundle.byteLength === 0)) {
+            continue;
+          }
+
+          const stopToDecryptIdx =
+            typeof firstUnconfirmedFailedIdx === 'number'
+              ? firstUnconfirmedFailedIdx
+              : hasFailure
+                ? workerRes.failedIndex!
+                : undefined;
+          const stopOriginalIndex =
+            typeof stopToDecryptIdx === 'number'
+              ? scope.toDecrypt[stopToDecryptIdx]?.originalIndex ?? scope.entries.length
+              : scope.entries.length;
+          const terminalOrigIdxSet = new Set(terminalFailedList.map((t) => t.originalIndex));
+          const scopeDecrypted: StoredMessage[] = [];
+          for (let idx = 0; idx < stopOriginalIndex; idx += 1) {
+            if (terminalOrigIdxSet.has(idx)) continue;
+            const entry = scope.entries[idx];
+            const resolvedMsg = entry.cachedResult || decryptedByOrigIndex.get(idx);
+            if (!resolvedMsg) {
+              validationFailed = true;
+              break;
+            }
+            scopeDecrypted.push(resolvedMsg);
+          }
+          if (validationFailed || (scopeDecrypted.length === 0 && terminalFailedList.length === 0)) continue;
+
+          const lastCommittedCursor = scope.entries[stopOriginalIndex - 1]?.eventCursor ?? null;
+
+          if (scopeToPersist.length > 0 && workerRes.updatedGroupBundle) {
+            const updatedBytes = new Uint8Array(workerRes.updatedGroupBundle);
+            const updatedSha = sha256Hex(updatedBytes);
+            groupUpdates.push({
+              group_key: scope.groupKey,
+              group_id: scope.groupIdBytes,
+              cid: scope.groupCid,
+              bytes: updatedBytes,
+              sha256: updatedSha,
+            });
+            committedGroupHandles.push({
+              groupCid: scope.groupCid,
+              groupIdBytes: scope.groupIdBytes,
+              groupKey: scope.groupKey,
+              bytes: updatedBytes,
+              sha256: updatedSha,
+            });
+            for (const row of scopeToPersist) toPersist.push(row);
+          }
+          if (lastCommittedCursor && (scopeToPersist.length > 0 || groupUpdates.length > 0)) {
+            scopeCursorsToCommit[scope.scopeCid] = lastCommittedCursor;
+          }
+          outcomes.set(scope.scopeCid, {
+            decrypted: scopeDecrypted,
+            ...(terminalFailedList.length > 0 ? { terminalFailed: terminalFailedList } : {}),
+            committedCount: stopOriginalIndex,
+            lastCommittedCursor,
+            ...(typeof stopToDecryptIdx === 'number'
+              ? { failedIndex: stopOriginalIndex, failedErrorCode: workerRes.errorCode }
+              : {}),
+          });
+        }
+
+        if (outcomes.size === 0) return null;
+        if (groupUpdates.length === 0 && toPersist.length === 0) return outcomes;
+
+        let committed = false;
+        try {
+          await this._flushPendingApplicationWrites();
+          assertScope();
+          assertCurrent();
+          const guard = this._providerWriteGuard()!;
+          const shardedCp: ShardedGroupBatchCheckpoint = {
+            user_id: userId,
+            device_id: deviceId,
+            provider_write_guard: guard,
+            group_updates: groupUpdates,
+            messages: toPersist,
+            scope_cursors: Object.keys(scopeCursorsToCommit).length > 0 ? scopeCursorsToCommit : undefined,
+          };
+
+          // Layer 4 Durability Order: Commit + Verify IDB BEFORE importing updated bundles into main Provider!
+          await storage.saveShardedGroupBatchCheckpoint!(shardedCp);
+          committed = true;
+          assertScope();
+          assertCurrent();
+          if ((await storage.verifyShardedGroupBatchCheckpoint!(shardedCp)) !== true) {
+            throw recoveryControlError('provider_persistence_uncertain');
+          }
+          assertScope();
+          assertCurrent();
+
+          this._shardedSyncedRevision = guard.next_revision;
+          this._monolithicProviderStale = true;
+
+          for (const item of committedGroupHandles) {
+            provider.import_group_bundle(item.groupIdBytes, item.bytes);
+            this._shardedGroupSha256s.set(item.groupKey, item.sha256);
+            const marker = this._groupGenerations.get(item.groupCid);
+            const nextGroup =
+              marker?.group_generation && marker.group_id
+                ? wasmModule.Group.load_with_group_id(provider, marker.group_id)
+                : wasmModule.Group.load_with_group_id(provider, item.groupIdBytes);
+            const prevGroup = this.groups.get(item.groupCid);
+            this.groups.set(item.groupCid, nextGroup);
+            prevGroup?.free?.();
+          }
+          this._advanceProviderRevision(guard, { preserveValidShardedProofs: true });
+
+          return outcomes;
+        } catch (error) {
+          if (
+            committed &&
+            this._activeProvider === provider &&
+            this._providerScopeRevision === revision &&
+            this.storage === storage &&
+            this.userId === userId &&
+            this.deviceId === deviceId &&
+            this.identity === identity
+          ) {
+            this._providerPersistenceUncertain = true;
+            throw error;
+          }
+          const code = (error as { code?: string } | null)?.code;
+          if (
+            [
+              'provider_checkpoint_conflict',
+              'provider_checkpoint_invalid',
+              'provider_persistence_uncertain',
+              'client_upgrade_required',
+            ].includes(code || '')
+          ) {
+            throw error;
+          }
+          return null;
+        }
+      });
+    } finally {
+      releaseLeases();
+    }
+  }
+
   // ============================================================
   // Protocol Event Processing
   // ============================================================
@@ -16989,6 +19314,16 @@ export class EncryptionManager<ErmisChatGenerics extends ExtendableGenerics = De
    */
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   async processCommit(
+    cid: string, commitBytes: Uint8Array, eventEpoch?: number, primaryUserId?: string,
+    options: MlsProtocolProcessingOptions = {},
+  ): Promise<any | null> {
+    return this._scopeLease.withScopeLease(cid, () =>
+      this._processCommitLeased(cid, commitBytes, eventEpoch, primaryUserId, options),
+    );
+  }
+
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  private async _processCommitLeased(
     cid: string, commitBytes: Uint8Array, eventEpoch?: number, primaryUserId?: string,
     options: MlsProtocolProcessingOptions = {},
   ): Promise<any | null> {
@@ -17695,9 +20030,14 @@ export class EncryptionManager<ErmisChatGenerics extends ExtendableGenerics = De
           groupEpoch: this._safeGroupEpoch(group),
           msgEpoch: message.mls_epoch,
         });
+        const archiveRepairAvailable = this.isRecoveryVaultUnlocked() || this.hasRecoveryKey();
+        if (!archiveRepairAvailable) {
+          await this._recordTerminalUnavailable(routeCid, message); assertScope();
+        }
         await this._recordRepairIssue(routeCid, message, 'forward_secrecy_consumed', false); assertScope();
-        // Return null — the message will remain as "Encrypted message" in the UI
-        // but won't block future decryptions.
+        if (!archiveRepairAvailable) {
+          this._publishTerminalUnavailableMessages(routeCid, [message]);
+        }
         return null;
       }
 
@@ -19888,11 +22228,18 @@ export class EncryptionManager<ErmisChatGenerics extends ExtendableGenerics = De
       [key: string]: unknown;
     }>,
     e2eeGroupId?: string,
+    options?: { allowLkgSelfRescue?: boolean },
   ): Promise<WaterfallResult> {
     const capturedScope = this._captureSyncScopeGuard(), storage = this.storage;
     const assertScope = () => { capturedScope(); if (this._providerPersistenceUncertain) throw recoveryControlError('provider_persistence_uncertain'); };
     assertScope();
     const decrypted: StoredMessage[] = [], buffered: unknown[] = [];
+    const terminalUnavailableByCid = new Map<string, Array<Record<string, unknown>>>();
+    const recordTerminalMessage = (routeCid: string, msg: Record<string, unknown>) => {
+      const list = terminalUnavailableByCid.get(routeCid) || [];
+      list.push(msg);
+      terminalUnavailableByCid.set(routeCid, list);
+    };
     let expectedRecoveryFailures = 0, decryptFailures = 0, missingGroupCount = 0, consumedCount = 0;
     const sorted = structuredClone(encryptedMessages).sort((a, b) => {
       const cidA = (typeof a.cid === 'string' && a.cid) || cid;
@@ -20002,7 +22349,16 @@ export class EncryptionManager<ErmisChatGenerics extends ExtendableGenerics = De
       }
       const cacheMatches = existing && this._cachedMessageMatchesEnvelope(existing, msg, routeCid, msg.mls_ciphertext, groupCid);
       if (preJoinHistorical) {
-        if (cacheMatches) decrypted.push(existing!); else buffered.push(msg);
+        if (cacheMatches) {
+          decrypted.push(existing!);
+        } else {
+          buffered.push(msg);
+          const archiveRepairAvailable = this.isRecoveryVaultUnlocked() || this.hasRecoveryKey();
+          if (!archiveRepairAvailable) {
+            await this._recordTerminalUnavailable(routeCid, msg); assertScope();
+            recordTerminalMessage(routeCid, msg);
+          }
+        }
         continue; // Retained history never acquires authorization from a live join.
       }
       if (cacheMatches && !existing!.mls_ciphertext_hash) {
@@ -20023,14 +22379,24 @@ export class EncryptionManager<ErmisChatGenerics extends ExtendableGenerics = De
         this._decryptedMsgIds.delete(this._messageVersionKey(msg));
         const errorText = (error as Error).message || '';
         const localEpoch = this._safeGroupEpoch(group);
-        if (await this._trySameEpochLkgSelfRescue(groupCid, routeCid, msg, localEpoch, errorText)) {
+        if (await this._trySameEpochLkgSelfRescue(groupCid, routeCid, msg, localEpoch, errorText, options?.allowLkgSelfRescue !== false)) {
           assertScope();
           buffered.push(msg);
           expectedRecoveryFailures += 1;
         } else if (this._isForwardSecrecyConsumedError(errorText) || this._isPastEpochTerminalDecryptError(localEpoch, msg, errorText)) {
-          // Terminal past-key / consumed ciphertext: record repair issue for archive recovery
-          // but do NOT re-buffer forever in pending snapshots so sync/cursor stays unblocked.
-          consumedCount += 1; await this._recordRepairIssue(routeCid, msg, 'forward_secrecy_consumed', false);
+          // Terminal past-key / consumed ciphertext: keep in `buffered` (preserving
+          // application_checkpoint no-proof contract) while recording Option A terminal
+          // marker & repair issue so UI renders the unavailable placeholder cleanly.
+          buffered.push(msg);
+          consumedCount += 1;
+          const archiveRepairAvailable = this.isRecoveryVaultUnlocked() || this.hasRecoveryKey();
+          if (!archiveRepairAvailable) {
+            await this._recordTerminalUnavailable(routeCid, msg); assertScope();
+          }
+          await this._recordRepairIssue(routeCid, msg, 'forward_secrecy_consumed', false);
+          if (!archiveRepairAvailable) {
+            recordTerminalMessage(routeCid, msg);
+          }
           sdkLog('warn', '[MLS] terminal_quarantined', {
             scope: groupCid,
             count: 1,
@@ -20078,6 +22444,9 @@ export class EncryptionManager<ErmisChatGenerics extends ExtendableGenerics = De
         sdkLog('info', '[Encryption] Waterfall decrypt summary:', summary);
       }
     }
+    for (const [terminalRouteCid, terminalMessages] of terminalUnavailableByCid) {
+      this._publishTerminalUnavailableMessages(terminalRouteCid, terminalMessages);
+    }
     return { decrypted, buffered };
   }
 
@@ -20119,6 +22488,13 @@ export class EncryptionManager<ErmisChatGenerics extends ExtendableGenerics = De
     this._pendingSnapshotLocks.clear();
     this._realtimeGapGate?.destroy();
     this._realtimeGapGate = null;
+    this._workerPool?.terminate();
+    this._workerPool = null;
+    this._shardedProviderActive = false;
+    this._shardedSyncedRevision = null;
+    this._shardedAccountSha256 = null;
+    this._shardedGroupSha256s.clear();
+    this._monolithicProviderStale = false;
     this._gapSyncInFlight.clear();
     this._lkgSelfRescueAttemptedEpoch.clear();
     this._welcomeHistorySubscription?.unsubscribe(); this._welcomeHistorySubscription = null; this._welcomeHistoryCadenceScope = []; this._welcomeHistoryNextAt = 0;
@@ -20205,6 +22581,7 @@ export class EncryptionManager<ErmisChatGenerics extends ExtendableGenerics = De
     this._bootstrapKnownChannelsScope = null;
     this._bootstrapKnownChannelsKey = null;
     this._scopeSyncBlocked.clear(); this._scopeSyncFlights.clear(); this._activeScopeSyncCounts.clear();
+    this._terminalUnavailableByRouteCid.clear(); this._terminalUnavailableLoaded.clear();
     this._scopeSyncBatchObservation = null;
     if (this._scopeSyncRetry?.timer) clearTimeout(this._scopeSyncRetry.timer);
     this._scopeSyncRetry = null;

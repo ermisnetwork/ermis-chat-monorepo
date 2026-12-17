@@ -204,7 +204,7 @@ test('automatic inherited topic history uses query metadata and keeps cached cip
     const page = await topic._hydrateE2eeMessagesFromLocalCache([message], metadata);
     await work;
     assert.deepEqual(scopes, ['topic:inherited', 'team:parent']);
-    assert.equal(page[0].content_type, 'mls');
+    assert.equal(page.length, 0, 'Option A Plaintext-First hides pending raw ciphertext while still triggering history restore');
     assert.equal(topic.data.e2ee_group_id, undefined);
     assert.equal(await storage.loadRestoreProgress('user', 'device', topic.cid, 0), null);
   } finally {
@@ -356,7 +356,7 @@ test('full session prepares missing joins before batched sync instead of syncing
   requests.push(Object.keys(cursors));return{channels:Object.fromEntries(Object.keys(cursors).map(cid=>[cid,{events:[],has_more:false}]))};
  }};
  await m._syncAndRestoreGroups();
- assert.deepEqual(requests.map(x=>x.length),[45]);assert.equal(new Set(requests.flat()).size,45);
+ assert.deepEqual(requests.map(x=>x.length),[20,20,5]);assert.equal(new Set(requests.flat()).size,45);
  assert.equal(order.filter(x=>x==='prepare').length,1);
 });
 

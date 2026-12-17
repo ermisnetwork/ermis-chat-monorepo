@@ -17,11 +17,12 @@ export function loadUhmOpenMlsWasm(wasmPath = '/openmls_wasm_bg.wasm'): Promise<
           typeof metadata.wasm_sha256!=='string' || !/^[0-9a-f]{64}$/.test(metadata.wasm_sha256))throw new Error('mls_artifact_mismatch');
       const actual=Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256',bytes)),v=>v.toString(16).padStart(2,'0')).join('');
       if(actual!==metadata.wasm_sha256)throw new Error('mls_artifact_mismatch');
+      const cachedBytes = bytes.slice(0);
       const module = await import(/* @vite-ignore */ moduleUrl);
       await module.default({ module_or_path: bytes });
       module.init();
       instrumentMlsExternalJoin(module.Group);
-      return {...module,__ermisWasmSha256:actual};
+      return {...module,__ermisWasmSha256:actual,__ermisWasmBytes:cachedBytes};
     })().catch((error) => {
       openMlsPromise = null;
       throw error;

@@ -113,6 +113,12 @@ function _assertClass(instance, klass) {
     }
 }
 
+function takeFromExternrefTable0(idx) {
+    const value = wasm.__wbindgen_export_2.get(idx);
+    wasm.__externref_table_dealloc(idx);
+    return value;
+}
+
 function passArray8ToWasm0(arg, malloc) {
     const ptr = malloc(arg.length * 1, 1) >>> 0;
     getUint8ArrayMemory0().set(arg, ptr / 1);
@@ -120,10 +126,30 @@ function passArray8ToWasm0(arg, malloc) {
     return ptr;
 }
 
-function takeFromExternrefTable0(idx) {
-    const value = wasm.__wbindgen_export_2.get(idx);
-    wasm.__externref_table_dealloc(idx);
-    return value;
+function passArrayJsValueToWasm0(array, malloc) {
+    const ptr = malloc(array.length * 4, 4) >>> 0;
+    for (let i = 0; i < array.length; i++) {
+        const add = addToExternrefTable0(array[i]);
+        getDataViewMemory0().setUint32(ptr + 4 * i, add, true);
+    }
+    WASM_VECTOR_LEN = array.length;
+    return ptr;
+}
+
+let cachedUint32ArrayMemory0 = null;
+
+function getUint32ArrayMemory0() {
+    if (cachedUint32ArrayMemory0 === null || cachedUint32ArrayMemory0.byteLength === 0) {
+        cachedUint32ArrayMemory0 = new Uint32Array(wasm.memory.buffer);
+    }
+    return cachedUint32ArrayMemory0;
+}
+
+function passArray32ToWasm0(arg, malloc) {
+    const ptr = malloc(arg.length * 4, 4) >>> 0;
+    getUint32ArrayMemory0().set(arg, ptr / 4);
+    WASM_VECTOR_LEN = arg.length;
+    return ptr;
 }
 /**
  * @param {Provider} provider
@@ -299,6 +325,43 @@ export function encrypt_archive_blob(provider, archive_bytes, aad) {
 }
 
 /**
+ * Validate raw key package bytes without constructing a KeyPackage object.
+ *
+ * Performs full validation: TLS deserialization, signature verification,
+ * protocol version check, lifetime check, init_key ≠ encryption_key.
+ *
+ * # Arguments
+ * * `bytes` - TLS-serialized KeyPackage bytes (from server API)
+ *
+ * # Returns
+ * `true` if the KeyPackage is valid, `false` otherwise.
+ *
+ * # Example
+ * ```javascript
+ * const isValid = validate_key_package_bytes(kpBytes);
+ * if (!isValid) console.warn("Invalid KeyPackage!");
+ * ```
+ * @param {Uint8Array} bytes
+ * @returns {boolean}
+ */
+export function validate_key_package_bytes(bytes) {
+    const ptr0 = passArray8ToWasm0(bytes, wasm.__wbindgen_malloc);
+    const len0 = WASM_VECTOR_LEN;
+    const ret = wasm.validate_key_package_bytes(ptr0, len0);
+    return ret !== 0;
+}
+
+function getArrayJsValueFromWasm0(ptr, len) {
+    ptr = ptr >>> 0;
+    const mem = getDataViewMemory0();
+    const result = [];
+    for (let i = ptr; i < ptr + 4 * len; i += 4) {
+        result.push(wasm.__wbindgen_export_2.get(mem.getUint32(i, true)));
+    }
+    wasm.__externref_drop_slice(ptr, len);
+    return result;
+}
+/**
  * Initialize the WASM module
  *
  * Call this once at startup to set up panic hooks for better error messages.
@@ -314,15 +377,6 @@ export function greet() {
     wasm.greet();
 }
 
-function passArrayJsValueToWasm0(array, malloc) {
-    const ptr = malloc(array.length * 4, 4) >>> 0;
-    for (let i = 0; i < array.length; i++) {
-        const add = addToExternrefTable0(array[i]);
-        getDataViewMemory0().setUint32(ptr + 4 * i, add, true);
-    }
-    WASM_VECTOR_LEN = array.length;
-    return ptr;
-}
 /**
  * Compute the deterministic channel_id for E2EE Messaging (DM) channels.
  *
@@ -364,32 +418,31 @@ export function hash_channel_id(project_id, user_ids) {
     }
 }
 
-function getArrayJsValueFromWasm0(ptr, len) {
-    ptr = ptr >>> 0;
-    const mem = getDataViewMemory0();
-    const result = [];
-    for (let i = ptr; i < ptr + 4 * len; i += 4) {
-        result.push(wasm.__wbindgen_export_2.get(mem.getUint32(i, true)));
+/**
+ * Decrypt and verify an MLS private message using a V2 archive + snapshot.
+ * @param {Provider} provider
+ * @param {Uint8Array} archive
+ * @param {Uint8Array} snapshot
+ * @param {Uint8Array} ciphertext
+ * @param {boolean} allow_own_messages
+ * @param {number} max_forward_distance
+ * @returns {ArchivedMessage}
+ */
+export function decrypt_with_epoch_archive_v2(provider, archive, snapshot, ciphertext, allow_own_messages, max_forward_distance) {
+    _assertClass(provider, Provider);
+    const ptr0 = passArray8ToWasm0(archive, wasm.__wbindgen_malloc);
+    const len0 = WASM_VECTOR_LEN;
+    const ptr1 = passArray8ToWasm0(snapshot, wasm.__wbindgen_malloc);
+    const len1 = WASM_VECTOR_LEN;
+    const ptr2 = passArray8ToWasm0(ciphertext, wasm.__wbindgen_malloc);
+    const len2 = WASM_VECTOR_LEN;
+    const ret = wasm.decrypt_with_epoch_archive_v2(provider.__wbg_ptr, ptr0, len0, ptr1, len1, ptr2, len2, allow_own_messages, max_forward_distance);
+    if (ret[2]) {
+        throw takeFromExternrefTable0(ret[1]);
     }
-    wasm.__externref_drop_slice(ptr, len);
-    return result;
+    return ArchivedMessage.__wrap(ret[0]);
 }
 
-let cachedUint32ArrayMemory0 = null;
-
-function getUint32ArrayMemory0() {
-    if (cachedUint32ArrayMemory0 === null || cachedUint32ArrayMemory0.byteLength === 0) {
-        cachedUint32ArrayMemory0 = new Uint32Array(wasm.memory.buffer);
-    }
-    return cachedUint32ArrayMemory0;
-}
-
-function passArray32ToWasm0(arg, malloc) {
-    const ptr = malloc(arg.length * 4, 4) >>> 0;
-    getUint32ArrayMemory0().set(arg, ptr / 4);
-    WASM_VECTOR_LEN = arg.length;
-    return ptr;
-}
 /**
  * Decrypt sender data using an archived epoch without consuming the message ratchet.
  * @param {Provider} provider
@@ -432,58 +485,6 @@ export function decrypt_with_epoch_archive(provider, archive, ciphertext, allow_
         throw takeFromExternrefTable0(ret[1]);
     }
     return ArchivedMessage.__wrap(ret[0]);
-}
-
-/**
- * Decrypt and verify an MLS private message using a V2 archive + snapshot.
- * @param {Provider} provider
- * @param {Uint8Array} archive
- * @param {Uint8Array} snapshot
- * @param {Uint8Array} ciphertext
- * @param {boolean} allow_own_messages
- * @param {number} max_forward_distance
- * @returns {ArchivedMessage}
- */
-export function decrypt_with_epoch_archive_v2(provider, archive, snapshot, ciphertext, allow_own_messages, max_forward_distance) {
-    _assertClass(provider, Provider);
-    const ptr0 = passArray8ToWasm0(archive, wasm.__wbindgen_malloc);
-    const len0 = WASM_VECTOR_LEN;
-    const ptr1 = passArray8ToWasm0(snapshot, wasm.__wbindgen_malloc);
-    const len1 = WASM_VECTOR_LEN;
-    const ptr2 = passArray8ToWasm0(ciphertext, wasm.__wbindgen_malloc);
-    const len2 = WASM_VECTOR_LEN;
-    const ret = wasm.decrypt_with_epoch_archive_v2(provider.__wbg_ptr, ptr0, len0, ptr1, len1, ptr2, len2, allow_own_messages, max_forward_distance);
-    if (ret[2]) {
-        throw takeFromExternrefTable0(ret[1]);
-    }
-    return ArchivedMessage.__wrap(ret[0]);
-}
-
-/**
- * Validate raw key package bytes without constructing a KeyPackage object.
- *
- * Performs full validation: TLS deserialization, signature verification,
- * protocol version check, lifetime check, init_key ≠ encryption_key.
- *
- * # Arguments
- * * `bytes` - TLS-serialized KeyPackage bytes (from server API)
- *
- * # Returns
- * `true` if the KeyPackage is valid, `false` otherwise.
- *
- * # Example
- * ```javascript
- * const isValid = validate_key_package_bytes(kpBytes);
- * if (!isValid) console.warn("Invalid KeyPackage!");
- * ```
- * @param {Uint8Array} bytes
- * @returns {boolean}
- */
-export function validate_key_package_bytes(bytes) {
-    const ptr0 = passArray8ToWasm0(bytes, wasm.__wbindgen_malloc);
-    const len0 = WASM_VECTOR_LEN;
-    const ret = wasm.validate_key_package_bytes(ptr0, len0);
-    return ret !== 0;
 }
 
 /**
@@ -963,6 +964,143 @@ export class ArchivedSenderData {
     }
 }
 
+const BatchDecryptOutputFinalization = (typeof FinalizationRegistry === 'undefined')
+    ? { register: () => {}, unregister: () => {} }
+    : new FinalizationRegistry(ptr => wasm.__wbg_batchdecryptoutput_free(ptr >>> 0, 1));
+/**
+ * Result of a deferred application-only batch decryption.
+ */
+export class BatchDecryptOutput {
+
+    static __wrap(ptr) {
+        ptr = ptr >>> 0;
+        const obj = Object.create(BatchDecryptOutput.prototype);
+        obj.__wbg_ptr = ptr;
+        BatchDecryptOutputFinalization.register(obj, obj.__wbg_ptr, obj);
+        return obj;
+    }
+
+    __destroy_into_raw() {
+        const ptr = this.__wbg_ptr;
+        this.__wbg_ptr = 0;
+        BatchDecryptOutputFinalization.unregister(this);
+        return ptr;
+    }
+
+    free() {
+        const ptr = this.__destroy_into_raw();
+        wasm.__wbg_batchdecryptoutput_free(ptr, 0);
+    }
+    /**
+     * Decrypted plaintext bytes for entry `index`.
+     * @param {number} index
+     * @returns {Uint8Array | undefined}
+     */
+    content_at(index) {
+        const ret = wasm.batchdecryptoutput_content_at(this.__wbg_ptr, index);
+        let v1;
+        if (ret[0] !== 0) {
+            v1 = getArrayU8FromWasm0(ret[0], ret[1]).slice();
+            wasm.__wbindgen_free(ret[0], ret[1] * 1, 1);
+        }
+        return v1;
+    }
+    /**
+     * Typed `MlsErrorCode` string for the failing message, if any.
+     * @returns {string | undefined}
+     */
+    get error_code() {
+        const ret = wasm.batchdecryptoutput_error_code(this.__wbg_ptr);
+        let v1;
+        if (ret[0] !== 0) {
+            v1 = getStringFromWasm0(ret[0], ret[1]).slice();
+            wasm.__wbindgen_free(ret[0], ret[1] * 1, 1);
+        }
+        return v1;
+    }
+    /**
+     * Index of the first failing message, if any.
+     * @returns {number | undefined}
+     */
+    get failed_index() {
+        const ret = wasm.batchdecryptoutput_failed_index(this.__wbg_ptr);
+        return ret === 0x100000001 ? undefined : ret;
+    }
+    /**
+     * Human-readable error message for the failing message, if any.
+     * @returns {string | undefined}
+     */
+    get error_message() {
+        const ret = wasm.batchdecryptoutput_error_message(this.__wbg_ptr);
+        let v1;
+        if (ret[0] !== 0) {
+            v1 = getStringFromWasm0(ret[0], ret[1]).slice();
+            wasm.__wbindgen_free(ret[0], ret[1] * 1, 1);
+        }
+        return v1;
+    }
+    /**
+     * Materialize all decrypted prefix entries as a JS array of plain objects:
+     * `{ content: Uint8Array, sender_index: number, epoch: bigint, aad: Uint8Array }`.
+     * @returns {Array<any>}
+     */
+    to_js_messages() {
+        const ret = wasm.batchdecryptoutput_to_js_messages(this.__wbg_ptr);
+        if (ret[2]) {
+            throw takeFromExternrefTable0(ret[1]);
+        }
+        return takeFromExternrefTable0(ret[0]);
+    }
+    /**
+     * Sender leaf index for entry `index`.
+     * @param {number} index
+     * @returns {number | undefined}
+     */
+    sender_index_at(index) {
+        const ret = wasm.batchdecryptoutput_sender_index_at(this.__wbg_ptr, index);
+        return ret === 0x100000001 ? undefined : ret;
+    }
+    /**
+     * Number of decrypted application messages in the healthy prefix.
+     * @returns {number}
+     */
+    len() {
+        const ret = wasm.batchdecryptoutput_len(this.__wbg_ptr);
+        return ret >>> 0;
+    }
+    /**
+     * AAD bytes for entry `index`.
+     * @param {number} index
+     * @returns {Uint8Array | undefined}
+     */
+    aad_at(index) {
+        const ret = wasm.batchdecryptoutput_aad_at(this.__wbg_ptr, index);
+        let v1;
+        if (ret[0] !== 0) {
+            v1 = getArrayU8FromWasm0(ret[0], ret[1]).slice();
+            wasm.__wbindgen_free(ret[0], ret[1] * 1, 1);
+        }
+        return v1;
+    }
+    /**
+     * MLS epoch for entry `index`.
+     * @param {number} index
+     * @returns {bigint | undefined}
+     */
+    epoch_at(index) {
+        const ret = wasm.batchdecryptoutput_epoch_at(this.__wbg_ptr, index);
+        return ret[0] === 0 ? undefined : BigInt.asUintN(64, ret[1]);
+    }
+    /**
+     * True if no messages were decrypted.
+     * @returns {boolean}
+     */
+    is_empty() {
+        const ret = wasm.batchdecryptoutput_is_empty(this.__wbg_ptr);
+        return ret !== 0;
+    }
+}
+
 const CommitBundleFinalization = (typeof FinalizationRegistry === 'undefined')
     ? { register: () => {}, unregister: () => {} }
     : new FinalizationRegistry(ptr => wasm.__wbg_commitbundle_free(ptr >>> 0, 1));
@@ -1242,27 +1380,6 @@ export class Group {
     free() {
         const ptr = this.__destroy_into_raw();
         wasm.__wbg_group_free(ptr, 0);
-    }
-    /**
-     * Same signature/tree/lifetime checks as production external join, with
-     * explicit policy and no commit build/finalize, storage writes or KP use.
-     * Embedded ratchet tree and external_pub are required by that boundary.
-     * @param {Provider} provider
-     * @param {Identity} identity
-     * @param {Uint8Array} group_info
-     * @param {boolean} allow_expired_tree_leaves
-     * @returns {GroupInfoValidation}
-     */
-    static validate_group_info_with_policy(provider, identity, group_info, allow_expired_tree_leaves) {
-        _assertClass(provider, Provider);
-        _assertClass(identity, Identity);
-        const ptr0 = passArray8ToWasm0(group_info, wasm.__wbindgen_malloc);
-        const len0 = WASM_VECTOR_LEN;
-        const ret = wasm.group_validate_group_info_with_policy(provider.__wbg_ptr, identity.__wbg_ptr, ptr0, len0, allow_expired_tree_leaves);
-        if (ret[2]) {
-            throw takeFromExternrefTable0(ret[1]);
-        }
-        return GroupInfoValidation.__wrap(ret[0]);
     }
     /**
      * Create a new group (legacy API, uses group_id string directly)
@@ -1552,195 +1669,6 @@ export class Group {
         return Group.__wrap(ret[0]);
     }
     /**
-     * Export a secret key derived from the group state
-     *
-     * Useful for deriving encryption keys for media streams, etc.
-     * @param {Provider} provider
-     * @param {string} label
-     * @param {Uint8Array} context
-     * @param {number} key_length
-     * @returns {Uint8Array}
-     */
-    export_key(provider, label, context, key_length) {
-        _assertClass(provider, Provider);
-        const ptr0 = passStringToWasm0(label, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
-        const len0 = WASM_VECTOR_LEN;
-        const ptr1 = passArray8ToWasm0(context, wasm.__wbindgen_malloc);
-        const len1 = WASM_VECTOR_LEN;
-        const ret = wasm.group_export_key(this.__wbg_ptr, provider.__wbg_ptr, ptr0, len0, ptr1, len1, key_length);
-        if (ret[3]) {
-            throw takeFromExternrefTable0(ret[2]);
-        }
-        var v3 = getArrayU8FromWasm0(ret[0], ret[1]).slice();
-        wasm.__wbindgen_free(ret[0], ret[1] * 1, 1);
-        return v3;
-    }
-    /**
-     * Check if the group is in operational state
-     *
-     * Returns false if there's a pending commit or the group is inactive
-     * @returns {boolean}
-     */
-    is_operational() {
-        const ret = wasm.group_is_operational(this.__wbg_ptr);
-        return ret !== 0;
-    }
-    /**
-     * Get the local member's leaf index
-     * @returns {number}
-     */
-    own_leaf_index() {
-        const ret = wasm.group_own_leaf_index(this.__wbg_ptr);
-        return ret >>> 0;
-    }
-    /**
-     * Export V2 archive bytes plus canonical member snapshot.
-     * @returns {ExportedEpochArchiveV2}
-     */
-    archive_epoch_v2() {
-        const ret = wasm.group_archive_epoch_v2(this.__wbg_ptr);
-        if (ret[2]) {
-            throw takeFromExternrefTable0(ret[1]);
-        }
-        return ExportedEpochArchiveV2.__wrap(ret[0]);
-    }
-    /**
-     * Export group info for external commits
-     *
-     * # Arguments
-     * * `with_ratchet_tree` - Whether to include the ratchet tree in the group info
-     * @param {Provider} provider
-     * @param {Identity} sender
-     * @param {boolean} with_ratchet_tree
-     * @returns {Uint8Array}
-     */
-    export_group_info(provider, sender, with_ratchet_tree) {
-        _assertClass(provider, Provider);
-        _assertClass(sender, Identity);
-        const ret = wasm.group_export_group_info(this.__wbg_ptr, provider.__wbg_ptr, sender.__wbg_ptr, with_ratchet_tree);
-        if (ret[3]) {
-            throw takeFromExternrefTable0(ret[2]);
-        }
-        var v1 = getArrayU8FromWasm0(ret[0], ret[1]).slice();
-        wasm.__wbindgen_free(ret[0], ret[1] * 1, 1);
-        return v1;
-    }
-    /**
-     * Get a member by user_id (returns first match)
-     * @param {string} user_id
-     * @returns {MemberInfo | undefined}
-     */
-    member_by_user_id(user_id) {
-        const ptr0 = passStringToWasm0(user_id, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
-        const len0 = WASM_VECTOR_LEN;
-        const ret = wasm.group_member_by_user_id(this.__wbg_ptr, ptr0, len0);
-        return ret === 0 ? undefined : MemberInfo.__wrap(ret);
-    }
-    /**
-     * Check if there's a pending commit that hasn't been merged
-     * @returns {boolean}
-     */
-    has_pending_commit() {
-        const ret = wasm.group_has_pending_commit(this.__wbg_ptr);
-        return ret !== 0;
-    }
-    /**
-     * Get ALL members (leaf nodes) for a given user_id
-     *
-     * A user with N devices will have N entries in the group.
-     * Use this to find all leaf indices for a multi-device user.
-     * @param {string} user_id
-     * @returns {MemberInfo[]}
-     */
-    members_by_user_id(user_id) {
-        const ptr0 = passStringToWasm0(user_id, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
-        const len0 = WASM_VECTOR_LEN;
-        const ret = wasm.group_members_by_user_id(this.__wbg_ptr, ptr0, len0);
-        var v2 = getArrayJsValueFromWasm0(ret[0], ret[1]).slice();
-        wasm.__wbindgen_free(ret[0], ret[1] * 4, 4);
-        return v2;
-    }
-    /**
-     * Export the ratchet tree for sharing with new members
-     * @returns {RatchetTree}
-     */
-    export_ratchet_tree() {
-        const ret = wasm.group_export_ratchet_tree(this.__wbg_ptr);
-        return RatchetTree.__wrap(ret);
-    }
-    /**
-     * Export the current epoch archive for historical message recovery.
-     *
-     * The returned bytes contain MLS secret material. Applications must encrypt
-     * them with their PIN/vault key before uploading or persisting outside the
-     * local device.
-     * @returns {Uint8Array}
-     */
-    archive_current_epoch() {
-        const ret = wasm.group_archive_current_epoch(this.__wbg_ptr);
-        if (ret[3]) {
-            throw takeFromExternrefTable0(ret[2]);
-        }
-        var v1 = getArrayU8FromWasm0(ret[0], ret[1]).slice();
-        wasm.__wbindgen_free(ret[0], ret[1] * 1, 1);
-        return v1;
-    }
-    /**
-     * Get the CID (group_id as string)
-     *
-     * This returns the original cid string used to create the group,
-     * matching the Ermis channel cid format (e.g., "team:channel_abc123")
-     * @returns {string}
-     */
-    cid() {
-        let deferred2_0;
-        let deferred2_1;
-        try {
-            const ret = wasm.group_cid(this.__wbg_ptr);
-            var ptr1 = ret[0];
-            var len1 = ret[1];
-            if (ret[3]) {
-                ptr1 = 0; len1 = 0;
-                throw takeFromExternrefTable0(ret[2]);
-            }
-            deferred2_0 = ptr1;
-            deferred2_1 = len1;
-            return getStringFromWasm0(ptr1, len1);
-        } finally {
-            wasm.__wbindgen_free(deferred2_0, deferred2_1, 1);
-        }
-    }
-    /**
-     * Get current epoch number
-     *
-     * Epoch increases with each commit
-     * @returns {bigint}
-     */
-    epoch() {
-        const ret = wasm.group_epoch(this.__wbg_ptr);
-        return BigInt.asUintN(64, ret);
-    }
-    /**
-     * Get all members in the group
-     * @returns {MemberInfo[]}
-     */
-    members() {
-        const ret = wasm.group_members(this.__wbg_ptr);
-        var v1 = getArrayJsValueFromWasm0(ret[0], ret[1]).slice();
-        wasm.__wbindgen_free(ret[0], ret[1] * 4, 4);
-        return v1;
-    }
-    /**
-     * Get the raw group_id bytes
-     * @returns {Uint8Array}
-     */
-    group_id() {
-        const ret = wasm.group_group_id(this.__wbg_ptr);
-        var v1 = getArrayU8FromWasm0(ret[0], ret[1]).slice();
-        wasm.__wbindgen_free(ret[0], ret[1] * 1, 1);
-        return v1;
-    }
-    /**
      * Add members and commit immediately (convenience method)
      *
      * Use this when you want to add members without batching.
@@ -2004,6 +1932,216 @@ export class Group {
             throw takeFromExternrefTable0(ret[1]);
         }
         return CommitBundle.__wrap(ret[0]);
+    }
+    /**
+     * Same signature/tree/lifetime checks as production external join, with
+     * explicit policy and no commit build/finalize, storage writes or KP use.
+     * Embedded ratchet tree and external_pub are required by that boundary.
+     * @param {Provider} provider
+     * @param {Identity} identity
+     * @param {Uint8Array} group_info
+     * @param {boolean} allow_expired_tree_leaves
+     * @returns {GroupInfoValidation}
+     */
+    static validate_group_info_with_policy(provider, identity, group_info, allow_expired_tree_leaves) {
+        _assertClass(provider, Provider);
+        _assertClass(identity, Identity);
+        const ptr0 = passArray8ToWasm0(group_info, wasm.__wbindgen_malloc);
+        const len0 = WASM_VECTOR_LEN;
+        const ret = wasm.group_validate_group_info_with_policy(provider.__wbg_ptr, identity.__wbg_ptr, ptr0, len0, allow_expired_tree_leaves);
+        if (ret[2]) {
+            throw takeFromExternrefTable0(ret[1]);
+        }
+        return GroupInfoValidation.__wrap(ret[0]);
+    }
+    /**
+     * Export a secret key derived from the group state
+     *
+     * Useful for deriving encryption keys for media streams, etc.
+     * @param {Provider} provider
+     * @param {string} label
+     * @param {Uint8Array} context
+     * @param {number} key_length
+     * @returns {Uint8Array}
+     */
+    export_key(provider, label, context, key_length) {
+        _assertClass(provider, Provider);
+        const ptr0 = passStringToWasm0(label, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        const len0 = WASM_VECTOR_LEN;
+        const ptr1 = passArray8ToWasm0(context, wasm.__wbindgen_malloc);
+        const len1 = WASM_VECTOR_LEN;
+        const ret = wasm.group_export_key(this.__wbg_ptr, provider.__wbg_ptr, ptr0, len0, ptr1, len1, key_length);
+        if (ret[3]) {
+            throw takeFromExternrefTable0(ret[2]);
+        }
+        var v3 = getArrayU8FromWasm0(ret[0], ret[1]).slice();
+        wasm.__wbindgen_free(ret[0], ret[1] * 1, 1);
+        return v3;
+    }
+    /**
+     * Check if the group is in operational state
+     *
+     * Returns false if there's a pending commit or the group is inactive
+     * @returns {boolean}
+     */
+    is_operational() {
+        const ret = wasm.group_is_operational(this.__wbg_ptr);
+        return ret !== 0;
+    }
+    /**
+     * Get the local member's leaf index
+     * @returns {number}
+     */
+    own_leaf_index() {
+        const ret = wasm.group_own_leaf_index(this.__wbg_ptr);
+        return ret >>> 0;
+    }
+    /**
+     * Export V2 archive bytes plus canonical member snapshot.
+     * @returns {ExportedEpochArchiveV2}
+     */
+    archive_epoch_v2() {
+        const ret = wasm.group_archive_epoch_v2(this.__wbg_ptr);
+        if (ret[2]) {
+            throw takeFromExternrefTable0(ret[1]);
+        }
+        return ExportedEpochArchiveV2.__wrap(ret[0]);
+    }
+    /**
+     * Export group info for external commits
+     *
+     * # Arguments
+     * * `with_ratchet_tree` - Whether to include the ratchet tree in the group info
+     * @param {Provider} provider
+     * @param {Identity} sender
+     * @param {boolean} with_ratchet_tree
+     * @returns {Uint8Array}
+     */
+    export_group_info(provider, sender, with_ratchet_tree) {
+        _assertClass(provider, Provider);
+        _assertClass(sender, Identity);
+        const ret = wasm.group_export_group_info(this.__wbg_ptr, provider.__wbg_ptr, sender.__wbg_ptr, with_ratchet_tree);
+        if (ret[3]) {
+            throw takeFromExternrefTable0(ret[2]);
+        }
+        var v1 = getArrayU8FromWasm0(ret[0], ret[1]).slice();
+        wasm.__wbindgen_free(ret[0], ret[1] * 1, 1);
+        return v1;
+    }
+    /**
+     * Get a member by user_id (returns first match)
+     * @param {string} user_id
+     * @returns {MemberInfo | undefined}
+     */
+    member_by_user_id(user_id) {
+        const ptr0 = passStringToWasm0(user_id, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        const len0 = WASM_VECTOR_LEN;
+        const ret = wasm.group_member_by_user_id(this.__wbg_ptr, ptr0, len0);
+        return ret === 0 ? undefined : MemberInfo.__wrap(ret);
+    }
+    /**
+     * Check if there's a pending commit that hasn't been merged
+     * @returns {boolean}
+     */
+    has_pending_commit() {
+        const ret = wasm.group_has_pending_commit(this.__wbg_ptr);
+        return ret !== 0;
+    }
+    /**
+     * Get ALL members (leaf nodes) for a given user_id
+     *
+     * A user with N devices will have N entries in the group.
+     * Use this to find all leaf indices for a multi-device user.
+     * @param {string} user_id
+     * @returns {MemberInfo[]}
+     */
+    members_by_user_id(user_id) {
+        const ptr0 = passStringToWasm0(user_id, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        const len0 = WASM_VECTOR_LEN;
+        const ret = wasm.group_members_by_user_id(this.__wbg_ptr, ptr0, len0);
+        var v2 = getArrayJsValueFromWasm0(ret[0], ret[1]).slice();
+        wasm.__wbindgen_free(ret[0], ret[1] * 4, 4);
+        return v2;
+    }
+    /**
+     * Export the ratchet tree for sharing with new members
+     * @returns {RatchetTree}
+     */
+    export_ratchet_tree() {
+        const ret = wasm.group_export_ratchet_tree(this.__wbg_ptr);
+        return RatchetTree.__wrap(ret);
+    }
+    /**
+     * Export the current epoch archive for historical message recovery.
+     *
+     * The returned bytes contain MLS secret material. Applications must encrypt
+     * them with their PIN/vault key before uploading or persisting outside the
+     * local device.
+     * @returns {Uint8Array}
+     */
+    archive_current_epoch() {
+        const ret = wasm.group_archive_current_epoch(this.__wbg_ptr);
+        if (ret[3]) {
+            throw takeFromExternrefTable0(ret[2]);
+        }
+        var v1 = getArrayU8FromWasm0(ret[0], ret[1]).slice();
+        wasm.__wbindgen_free(ret[0], ret[1] * 1, 1);
+        return v1;
+    }
+    /**
+     * Get the CID (group_id as string)
+     *
+     * This returns the original cid string used to create the group,
+     * matching the Ermis channel cid format (e.g., "team:channel_abc123")
+     * @returns {string}
+     */
+    cid() {
+        let deferred2_0;
+        let deferred2_1;
+        try {
+            const ret = wasm.group_cid(this.__wbg_ptr);
+            var ptr1 = ret[0];
+            var len1 = ret[1];
+            if (ret[3]) {
+                ptr1 = 0; len1 = 0;
+                throw takeFromExternrefTable0(ret[2]);
+            }
+            deferred2_0 = ptr1;
+            deferred2_1 = len1;
+            return getStringFromWasm0(ptr1, len1);
+        } finally {
+            wasm.__wbindgen_free(deferred2_0, deferred2_1, 1);
+        }
+    }
+    /**
+     * Get current epoch number
+     *
+     * Epoch increases with each commit
+     * @returns {bigint}
+     */
+    epoch() {
+        const ret = wasm.group_epoch(this.__wbg_ptr);
+        return BigInt.asUintN(64, ret);
+    }
+    /**
+     * Get all members in the group
+     * @returns {MemberInfo[]}
+     */
+    members() {
+        const ret = wasm.group_members(this.__wbg_ptr);
+        var v1 = getArrayJsValueFromWasm0(ret[0], ret[1]).slice();
+        wasm.__wbindgen_free(ret[0], ret[1] * 4, 4);
+        return v1;
+    }
+    /**
+     * Get the raw group_id bytes
+     * @returns {Uint8Array}
+     */
+    group_id() {
+        const ret = wasm.group_group_id(this.__wbg_ptr);
+        var v1 = getArrayU8FromWasm0(ret[0], ret[1]).slice();
+        wasm.__wbindgen_free(ret[0], ret[1] * 1, 1);
+        return v1;
     }
     /**
      * Leave the group by creating a self-remove proposal
@@ -2336,6 +2474,25 @@ export class Group {
             throw takeFromExternrefTable0(ret[1]);
         }
         return ProcessedMessage.__wrap(ret[0]);
+    }
+    /**
+     * Decrypt a contiguous batch of encrypted application messages in RAM without
+     * persisting message secrets after every item. Caller must commit decrypted
+     * plaintexts and persist `group.save_state(provider)` durably before publishing.
+     *
+     * Non-application messages (Commit/Proposal/PublicMessage) are rejected BEFORE
+     * touching MLS state, returning the healthy prefix decrypted so far.
+     * @param {Provider} provider
+     * @param {Array<any>} ciphertexts
+     * @returns {BatchDecryptOutput}
+     */
+    decrypt_application_batch_deferred(provider, ciphertexts) {
+        _assertClass(provider, Provider);
+        const ret = wasm.group_decrypt_application_batch_deferred(this.__wbg_ptr, provider.__wbg_ptr, ciphertexts);
+        if (ret[2]) {
+            throw takeFromExternrefTable0(ret[1]);
+        }
+        return BatchDecryptOutput.__wrap(ret[0]);
     }
     /**
      * Set Additional Authenticated Data (AAD) for the next outgoing message
@@ -3150,6 +3307,93 @@ export class Provider {
         return Provider.__wrap(ret[0]);
     }
     /**
+     * Delete all storage keys belonging to `group_id`, returning the removed key count.
+     * @param {Uint8Array} group_id
+     * @returns {number}
+     */
+    delete_group_bundle(group_id) {
+        const ptr0 = passArray8ToWasm0(group_id, wasm.__wbindgen_malloc);
+        const len0 = WASM_VECTOR_LEN;
+        const ret = wasm.provider_delete_group_bundle(this.__wbg_ptr, ptr0, len0);
+        if (ret[2]) {
+            throw takeFromExternrefTable0(ret[1]);
+        }
+        return ret[0] >>> 0;
+    }
+    /**
+     * Export all 15 group-scoped storage key classes belonging to `group_id`.
+     * Returns `StorageError` if no keys exist for `group_id`.
+     * @param {Uint8Array} group_id
+     * @returns {Uint8Array}
+     */
+    export_group_bundle(group_id) {
+        const ptr0 = passArray8ToWasm0(group_id, wasm.__wbindgen_malloc);
+        const len0 = WASM_VECTOR_LEN;
+        const ret = wasm.provider_export_group_bundle(this.__wbg_ptr, ptr0, len0);
+        if (ret[3]) {
+            throw takeFromExternrefTable0(ret[2]);
+        }
+        var v2 = getArrayU8FromWasm0(ret[0], ret[1]).slice();
+        wasm.__wbindgen_free(ret[0], ret[1] * 1, 1);
+        return v2;
+    }
+    /**
+     * Atomically replace all storage keys scoped to `group_id` with `bundle`.
+     * Rejects corrupt bundles and cross-group or account-key injection.
+     * @param {Uint8Array} group_id
+     * @param {Uint8Array} bundle
+     */
+    import_group_bundle(group_id, bundle) {
+        const ptr0 = passArray8ToWasm0(group_id, wasm.__wbindgen_malloc);
+        const len0 = WASM_VECTOR_LEN;
+        const ptr1 = passArray8ToWasm0(bundle, wasm.__wbindgen_malloc);
+        const len1 = WASM_VECTOR_LEN;
+        const ret = wasm.provider_import_group_bundle(this.__wbg_ptr, ptr0, len0, ptr1, len1);
+        if (ret[1]) {
+            throw takeFromExternrefTable0(ret[0]);
+        }
+    }
+    /**
+     * Reconstruct a `Provider` from an account bundle and an array of per-group bundles.
+     * @param {Uint8Array} account_bundle
+     * @param {Array<any>} group_bundles
+     * @returns {Provider}
+     */
+    static from_sharded_bundles(account_bundle, group_bundles) {
+        const ptr0 = passArray8ToWasm0(account_bundle, wasm.__wbindgen_malloc);
+        const len0 = WASM_VECTOR_LEN;
+        const ret = wasm.provider_from_sharded_bundles(ptr0, len0, group_bundles);
+        if (ret[2]) {
+            throw takeFromExternrefTable0(ret[1]);
+        }
+        return Provider.__wrap(ret[0]);
+    }
+    /**
+     * Export only the 4 account-scoped storage key classes (`KeyPackage`, `Psk`,
+     * `EncryptionKeyPair`, `SignatureKeyPair`) as a deterministic binary bundle.
+     * @returns {Uint8Array}
+     */
+    export_account_bundle() {
+        const ret = wasm.provider_export_account_bundle(this.__wbg_ptr);
+        if (ret[3]) {
+            throw takeFromExternrefTable0(ret[2]);
+        }
+        var v1 = getArrayU8FromWasm0(ret[0], ret[1]).slice();
+        wasm.__wbindgen_free(ret[0], ret[1] * 1, 1);
+        return v1;
+    }
+    /**
+     * List all unique group IDs currently persisted in `MemoryStorage` as `Uint8Array[]`.
+     * @returns {Array<any>}
+     */
+    list_stored_group_ids() {
+        const ret = wasm.provider_list_stored_group_ids(this.__wbg_ptr);
+        if (ret[2]) {
+            throw takeFromExternrefTable0(ret[1]);
+        }
+        return takeFromExternrefTable0(ret[0]);
+    }
+    /**
      * Restore a Provider from previously serialized bytes
      *
      * The crypto provider (RNG) is always fresh; only the key store
@@ -3588,12 +3832,34 @@ function __wbg_get_imports() {
     imports.wbg.__wbg_getRandomValues_b8f5dbd5f3995a9e = function() { return handleError(function (arg0, arg1) {
         arg0.getRandomValues(arg1);
     }, arguments) };
+    imports.wbg.__wbg_get_b9b93047fe3cf45b = function(arg0, arg1) {
+        const ret = arg0[arg1 >>> 0];
+        return ret;
+    };
+    imports.wbg.__wbg_instanceof_Uint8Array_17156bcf118086a9 = function(arg0) {
+        let result;
+        try {
+            result = arg0 instanceof Uint8Array;
+        } catch (_) {
+            result = false;
+        }
+        const ret = result;
+        return ret;
+    };
     imports.wbg.__wbg_keypackage_new = function(arg0) {
         const ret = KeyPackage.__wrap(arg0);
         return ret;
     };
     imports.wbg.__wbg_keypackage_unwrap = function(arg0) {
         const ret = KeyPackage.__unwrap(arg0);
+        return ret;
+    };
+    imports.wbg.__wbg_length_a446193dc22c12f8 = function(arg0) {
+        const ret = arg0.length;
+        return ret;
+    };
+    imports.wbg.__wbg_length_e2d2a49132c1b256 = function(arg0) {
+        const ret = arg0.length;
         return ret;
     };
     imports.wbg.__wbg_memberinfo_new = function(arg0) {
@@ -3606,6 +3872,10 @@ function __wbg_get_imports() {
     };
     imports.wbg.__wbg_msCrypto_a61aeb35a24c1329 = function(arg0) {
         const ret = arg0.msCrypto;
+        return ret;
+    };
+    imports.wbg.__wbg_new_405e22f390576ce2 = function() {
+        const ret = new Object();
         return ret;
     };
     imports.wbg.__wbg_new_8a6f238a6ece86ea = function() {
@@ -3626,6 +3896,10 @@ function __wbg_get_imports() {
     };
     imports.wbg.__wbg_newwithlength_a381634e90c276d4 = function(arg0) {
         const ret = new Uint8Array(arg0 >>> 0);
+        return ret;
+    };
+    imports.wbg.__wbg_newwithlength_c4c419ef0bc8a1f8 = function(arg0) {
+        const ret = new Array(arg0 >>> 0);
         return ret;
     };
     imports.wbg.__wbg_node_905d3e251edff8a2 = function(arg0) {
@@ -3651,9 +3925,16 @@ function __wbg_get_imports() {
         const ret = module.require;
         return ret;
     }, arguments) };
+    imports.wbg.__wbg_set_37837023f3d740e8 = function(arg0, arg1, arg2) {
+        arg0[arg1 >>> 0] = arg2;
+    };
     imports.wbg.__wbg_set_65595bdd868b3009 = function(arg0, arg1, arg2) {
         arg0.set(arg1, arg2 >>> 0);
     };
+    imports.wbg.__wbg_set_bb8cecf6a62b9f46 = function() { return handleError(function (arg0, arg1, arg2) {
+        const ret = Reflect.set(arg0, arg1, arg2);
+        return ret;
+    }, arguments) };
     imports.wbg.__wbg_stack_0ed75d68575b0f3c = function(arg0, arg1) {
         const ret = arg1.stack;
         const ptr1 = passStringToWasm0(ret, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
@@ -3683,6 +3964,10 @@ function __wbg_get_imports() {
     };
     imports.wbg.__wbg_versions_c01dfd4722a88165 = function(arg0) {
         const ret = arg0.versions;
+        return ret;
+    };
+    imports.wbg.__wbindgen_bigint_from_u64 = function(arg0) {
+        const ret = BigInt.asUintN(64, arg0);
         return ret;
     };
     imports.wbg.__wbindgen_error_new = function(arg0, arg1) {
@@ -3718,6 +4003,10 @@ function __wbg_get_imports() {
     };
     imports.wbg.__wbindgen_memory = function() {
         const ret = wasm.memory;
+        return ret;
+    };
+    imports.wbg.__wbindgen_number_new = function(arg0) {
+        const ret = arg0;
         return ret;
     };
     imports.wbg.__wbindgen_string_get = function(arg0, arg1) {

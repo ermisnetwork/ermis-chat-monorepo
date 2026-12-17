@@ -67,6 +67,11 @@ const publicExports = [
   'rebase_candidate',
   'GroupInfoValidation',
   'validate_group_info_with_policy',
+  'export_account_bundle',
+  'export_group_bundle',
+  'import_group_bundle',
+  'list_stored_group_ids',
+  'decrypt_application_batch_deferred',
 ];
 requireText(glue, publicExports, 'generated glue');
 requireText(declarations, publicExports, 'generated declarations');
@@ -119,7 +124,7 @@ const provenance = {
   rustc: capture('rustc', ['--version']),
   wasm_sha256: sha256(wasmBytes),
   wasm_size: statSync(wasmPath).size,
-  contracts: ['recovery_pin', 'epoch_archive', 'epoch_archive_v2', 'explicit_group_id', 'group_generation', 'typed_welcome', 'trusted_historical_time', 'private_key_package_ownership', 'validated_application_ratchet', 'fallible_key_package_generation_serialization', 'isolated_welcome_candidate', 'checked_allow_expired_tree_policy', 'canonical_acceptance_context', 'device_registration_proof', 'mls_control_request_proof_v1', 'three_way_candidate_rebase', 'readonly_group_info_validation'],
+  contracts: ['recovery_pin', 'epoch_archive', 'epoch_archive_v2', 'explicit_group_id', 'group_generation', 'typed_welcome', 'trusted_historical_time', 'private_key_package_ownership', 'validated_application_ratchet', 'fallible_key_package_generation_serialization', 'isolated_welcome_candidate', 'checked_allow_expired_tree_policy', 'canonical_acceptance_context', 'device_registration_proof', 'mls_control_request_proof_v1', 'three_way_candidate_rebase', 'readonly_group_info_validation', 'per_group_sharding_19_labels', 'decrypt_application_batch_deferred'],
 };
 const sdkDir = path.join(repoRoot, 'packages/ermis-chat-sdk');
 for (const destination of [outputDir, path.join(sdkDir, 'src/encryption/wasm')]) {

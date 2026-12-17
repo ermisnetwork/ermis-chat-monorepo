@@ -39,5 +39,6 @@ export * from './welcome_history';
 export * from './lkg_provider_backup';
 export * from './realtime_gap_gate';
 export * from './mls_errors';
+export * from './wasm_worker_pool';
 
 export type {ChannelE2ee,RecoveryContinuationRequest,RecoveryContinuationResponse} from "./channel_recovery";

@@ -78,9 +78,9 @@ export default defineConfig([
       return { js: '.browser.full-bundle.min.js' };
     },
   },
-  // 4. WASM Worker bundle (ESM — loaded by new Worker())
+  // 4. WASM Worker bundles (ESM — loaded by new Worker())
   {
-    entry: ['src/wasm_worker.ts'],
+    entry: ['src/wasm_worker.ts', 'src/encryption/wasm_worker.ts'],
     format: ['esm'],
     outDir: 'dist',
     sourcemap: true,

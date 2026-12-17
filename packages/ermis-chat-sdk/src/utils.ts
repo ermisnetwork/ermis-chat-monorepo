@@ -225,7 +225,9 @@ export function addToMessageList<ErmisChatGenerics extends ExtendableGenerics = 
   ) => {
     const incomingAny = incomingMessage as any;
     const existingAny = existingMessage as any;
-    const incomingIsEncrypted = incomingAny.content_type === 'mls' || Boolean(incomingAny.mls_ciphertext);
+    const incomingIsEncrypted =
+      incomingAny.content_type === 'mls' ||
+      (incomingAny.content_type !== 'standard' && Boolean(incomingAny.mls_ciphertext));
     const existingHasPlaintext =
       existingAny.content_type === 'standard' ||
       Boolean(existingAny.text) ||

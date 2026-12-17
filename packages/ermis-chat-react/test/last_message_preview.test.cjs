@@ -104,7 +104,7 @@ test('recognizes image and voice attachment metadata from E2EE manifests', () =>
   );
 });
 
-test('keeps the encrypted fallback when no decrypted content is available', () => {
+test('suppresses pending encrypted ciphertext (Option A) and keeps terminal unavailable fallback', () => {
   assert.equal(
     previewFor({
       id: 'pending-message',
@@ -113,7 +113,7 @@ test('keeps the encrypted fallback when no decrypted content is available', () =
       text: '',
       attachments: [],
     }),
-    'Encrypted message',
+    '',
   );
   assert.equal(
     previewFor({
@@ -121,6 +121,17 @@ test('keeps the encrypted fallback when no decrypted content is available', () =
       content_type: 'mls',
       mls_ciphertext: new Uint8Array([1]),
       e2ee_status: 'failed',
+      text: '',
+      attachments: [],
+    }),
+    'Encrypted message unavailable',
+  );
+  assert.equal(
+    previewFor({
+      id: 'unavailable-message',
+      content_type: 'mls',
+      mls_ciphertext: new Uint8Array([1]),
+      e2ee_status: 'unavailable',
       text: '',
       attachments: [],
     }),

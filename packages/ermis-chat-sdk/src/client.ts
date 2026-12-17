@@ -2878,11 +2878,15 @@ export class ErmisChat<ErmisChatGenerics extends ExtendableGenerics = DefaultGen
 
           // Get or create the channel instance (reused by hydrateChannels below)
           const ch = this.channel(channelState.channel.type, channelState.channel.id);
-          channelState.messages = await ch._hydrateE2eeMessagesFromLocalCache(
+          const hydrated = await ch._hydrateE2eeMessagesFromLocalCacheWithMeta(
             channelState.messages,
             channelState.channel,
             options.message_limit !== 0 && options.message_limit !== 1,
           );
+          channelState.messages = hydrated.messages;
+          if (hydrated.pendingCount > 0) {
+            (channelState as any)._e2eePendingHidden = true;
+          }
           if (channelState.pinned_messages?.length) {
             channelState.pinned_messages = await ch._hydrateE2eeMessagesFromLocalCache(
               channelState.pinned_messages,
@@ -2989,19 +2993,26 @@ export class ErmisChat<ErmisChatGenerics extends ExtendableGenerics = DefaultGen
       c.offlineMode = offlineMode;
       c.initialized = !offlineMode;
 
+      const hasHiddenPendingE2ee = Boolean((channelState as any)._e2eePendingHidden);
       if (skipInitialization === undefined) {
         c._initializeState(channelState, 'latest', (id) => {
           if (!userIds.includes(id)) {
             userIds.push(id);
           }
-        });
+        }, hasHiddenPendingE2ee);
       } else if (!skipInitialization.includes(channelState.channel.id)) {
-        c.state.clearMessages();
+        const preserveExistingLocalTimeline =
+          hasHiddenPendingE2ee &&
+          (!channelState.messages || channelState.messages.length === 0) &&
+          (c.state.latestMessages?.length || 0) > 0;
+        if (!preserveExistingLocalTimeline) {
+          c.state.clearMessages();
+        }
         c._initializeState(channelState, 'latest', (id) => {
           if (!userIds.includes(id)) {
             userIds.push(id);
           }
-        });
+        }, hasHiddenPendingE2ee);
       }
 
       channels.push(c);

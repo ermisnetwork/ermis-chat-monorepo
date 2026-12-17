@@ -214,6 +214,7 @@ export class ChannelState<ErmisChatGenerics extends ExtendableGenerics = Default
     initializing = false,
     addIfDoesNotExist = true,
     messageSetToAddToIfDoesNotExist: MessageSetType = 'current',
+    skipGapPrune = false,
   ) {
     const { messagesToAdd, targetMessageSetIndex } = this.findTargetMessageSet(
       newMessages,
@@ -226,7 +227,10 @@ export class ChannelState<ErmisChatGenerics extends ExtendableGenerics = Default
     // already landed at the top of the new window, e.g. cache [1,2,3,43] + page [41,42,43]).
     // Prune only stale pre-gap confirmed messages so upward pagination fetches the missing middle
     // contiguously while preserving pending local messages and contiguous scrolled history.
+    // No-Blank-Timeline Guard: never prune existing decrypted history when E2EE pending ciphertexts
+    // were filtered from the latest page awaiting scope_sync.
     if (
+      !skipGapPrune &&
       initializing &&
       addIfDoesNotExist &&
       targetMessageSetIndex !== -1 &&

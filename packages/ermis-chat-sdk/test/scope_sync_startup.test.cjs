@@ -126,7 +126,7 @@ test('session counter stage starts after held preparation and before its single 
 test('32 healthy scopes use bounded batches and actual durable Ready proofs', async () => {
   const f = await fixture(32); try {
     const calls = transport(f, empty); await f.m.sync();
-    assert.deepEqual(calls.map(call => Object.keys(call).length), [32]);
+    assert.deepEqual(calls.map(call => Object.keys(call).length), [20, 12]);
     assert.equal(new Set(calls.flatMap(call => Object.keys(call))).size,32);
     for (const c of f.channels) {
       assert.equal(f.m.getE2eeState(c.cid).state, 'ready');
@@ -155,7 +155,8 @@ test('26 late rejected own-Commit notifications already covered by durable batch
       f.m.client.activeChannels[c.cid] = view; channelViews.push(view);
     }
     const calls = transport(f, empty); await f.m.sync();
-    assert.deepEqual(calls.map(c => Object.keys(c).length), [26]);
+    assert.deepEqual(calls.map(c => Object.keys(c).length), [20, 6]);
+    const startupCalls = calls.length;
     const provider = await f.storage.loadProviderState(f.user, f.device);
     let rejected = 0;
     const process = f.m.processOwnMlsCommit.bind(f.m), recover = f.m.requestScopeSyncAfterRepair.bind(f.m);
@@ -173,7 +174,7 @@ test('26 late rejected own-Commit notifications already covered by durable batch
       await Promise.all(recoveryWork);
     }
     assert.equal(rejected, 0, 'already-applied own notifications are ignored without acknowledging delivery');
-    assert.equal(calls.length, 1, 'completed batch must not be followed by one recovery read per notification');
+    assert.equal(calls.length, startupCalls, 'completed batch must not be followed by one recovery read per notification');
     assert.deepEqual(await f.storage.loadProviderState(f.user, f.device), provider);
     for (const c of f.channels) {
       assert.deepEqual(await f.storage.loadScopeSyncCursor(c.cid), start);
@@ -209,7 +210,8 @@ for (const canonicalDuplicate of [false, true]) test(
       next_cursor: start, has_more: false,
     }])));
     await f.m.sync();
-    assert.equal(calls.length, 1);
+    assert.deepEqual(calls.map(c => Object.keys(c).length), [20, 14]);
+    const startupCalls = calls.length;
     const recover = f.m.requestScopeSyncAfterRepair.bind(f.m);
     f.m.requestScopeSyncAfterRepair = (...args) => {
       recover(...args); recoveryWork.push(...(f.m._channelReadyAdmissions.get(args[0]) || []));
@@ -229,7 +231,7 @@ for (const canonicalDuplicate of [false, true]) test(
       ready_scopes: statuses.filter(status => status === 'ready').length,
       nonready_scopes: statuses.filter(status => status !== 'ready').length,
       rejected_admissions: rejected.length}));
-    assert.equal(calls.length, 1, 'realtime duplicates never initiate HTTP sync');
+    assert.equal(calls.length, startupCalls, 'realtime duplicates never initiate HTTP sync');
     for (const c of f.channels) assert.deepEqual(await f.storage.loadScopeSyncCursor(c.cid), start);
     if (canonicalDuplicate) for (const c of f.channels) {
       assert.equal(f.m.getE2eeState(c.cid).state, 'ready');
@@ -350,15 +352,16 @@ test('one initial map publishes completed scopes while a true event page remains
  try {
   const checkpointSizes=[],save=f.storage.saveEncryptionSyncCheckpoint.bind(f.storage);
   f.storage.saveEncryptionSyncCheckpoint=async cp=>{checkpointSizes.push(Object.keys(cp.scope_cursors||{}).length);return save(cp);};
+  let tailSent = false;
   const calls=transport(f,async(cursors,n)=>{
-   if(n===2){reached.resolve();await release.promise;}
+   if(n===3){reached.resolve();await release.promise;}
    const result=empty(cursors);
-   if(n===1)result[tail]={events:[{type:'member_removed',cid:tail,event_id:cursor(1).event_id,created_at:cursor(1).created_at,
-    data:{member:{user_id:'other'},user_id:'owner',self_remove:false}}],next_cursor:cursor(1),has_more:true};
+   if(tail in cursors && !tailSent){tailSent=true;result[tail]={events:[{type:'member_removed',cid:tail,event_id:cursor(1).event_id,created_at:cursor(1).created_at,
+    data:{member:{user_id:'other'},user_id:'owner',self_remove:false}}],next_cursor:cursor(1),has_more:true};}
    return result;
   });
   work=f.m.sync();await reached.promise;
-  assert.deepEqual(calls.map(c=>Object.keys(c).length),[32,1]);assert.equal(checkpointSizes[0],31);
+  assert.deepEqual(calls.map(c=>Object.keys(c).length),[20,12,1]);assert.deepEqual(checkpointSizes.slice(0,2),[20,11]);
   for(const c of f.channels.slice(0,-1))assert.equal(f.m.getE2eeState(c.cid)?.state,'ready');
   assert.notEqual(f.m.getE2eeState(tail)?.state,'ready');
  }finally{release.resolve();if(work)await work;await f.close();}
@@ -385,7 +388,7 @@ test('restored groups prove batch Ready despite transient public recovery discov
     f.m.joinExternal = async () => { joins++; throw new Error('Restored groups must not External Join'); };
     const calls = transport(f, empty);
     await f.m.sync();
-    assert.deepEqual(calls.map(call => Object.keys(call).length), [32]);
+    assert.deepEqual(calls.map(call => Object.keys(call).length), [20, 12]);
     assert.equal(joins, 0);
     for (const c of f.channels) {
       assert.equal(f.m.getE2eeState(c.cid)?.state, 'ready');
@@ -406,7 +409,7 @@ test('invalid MLS protocol blocks only its scope while independent scopes finish
     const calls = transport(f, cursors => Object.fromEntries(Object.keys(cursors).map(cid => [cid,
       {events: cid === bad ? [event] : [], next_cursor: cid === bad ? cursor(1) : start, has_more: false}])));
     await f.m.sync();
-    assert.deepEqual(calls.map(call => Object.keys(call).length), [32]);
+    assert.deepEqual(calls.map(call => Object.keys(call).length), [20, 12]);
     assert.deepEqual(await f.storage.loadScopeSyncCursor(bad), start);
     assert.equal(f.m.getEpoch(bad), 0);
     assert.notEqual(f.m.getE2eeState(bad)?.state, 'ready');
@@ -443,14 +446,15 @@ for (const tamper of [false, true]) test(`32 ${tamper ? 'tampered' : 'missing'} 
     const good = f.channels[32].cid, valid = welcome(f, good); await f.m._persistProviderStrict();
     const calls = transport(f, cursors => Object.fromEntries(Object.keys(cursors).map(cid => [cid,
       {events: [(invalid.get(cid) || valid).event], next_cursor: cursor(1), has_more: false}])));
-    await f.m.sync(); assert.deepEqual(calls.map(call => Object.keys(call).length), [33]); assert.equal(f.m.getE2eeState(good).state, 'ready');
+    await f.m.sync(); assert.deepEqual(calls.map(call => Object.keys(call).length), [20, 13]); assert.equal(f.m.getE2eeState(good).state, 'ready');
+    const startupCalls = calls.length;
     for (const [cid, invite] of invalid) {
       assert.equal(f.m.groups.has(cid), false); assert.deepEqual(await f.storage.loadScopeSyncCursor(cid), start);
       assert.equal(f.m.identity.owns_key_package_ref(f.m.provider, invite.ref), true);
       const result = await f.m.ensureChannelReady('team', cid.slice(5), cid, {source: 'open'});
       assert.equal(result.status, 'needs_retry'); assert.equal(result.error, 'acceptance_metadata_invalid');
     }
-    assert.equal(calls.length, 1); assert.equal(f.m.groups.size, 1);
+    assert.equal(calls.length, startupCalls); assert.equal(f.m.groups.size, 1);
   } finally {await f.close();}
 });
 
@@ -746,7 +750,7 @@ test('quiet restart with 32 completed scopes performs batch delta without native
    const bootstrap = f.m.bootstrapKnownE2eeChannels.bind(f.m);
    f.m.bootstrapKnownE2eeChannels = async options => { prepared.push(...options.targetCids); return bootstrap(options); };
    const calls = transport(f, empty); await f.m.sync();
-   assert.deepEqual(calls.map(c => Object.keys(c).length), [32]);
+   assert.deepEqual(calls.map(c => Object.keys(c).length), [20, 12]);
    assert.equal(flushes, 0, 'Empty delta must not retry every retained history ciphertext from the previous login');
    assert.equal(nativeRestores, 0); assert.equal(f.m.groups.size, 0);
    for (const c of f.channels) assert.equal((await f.storage.loadPendingE2eeSnapshots(c.cid)).length, 1);

@@ -108,6 +108,16 @@ import type {
   RemovedSyncCursor,
   RestoreProgressRecord,
   RestoreStatus,
+  ShardedGroupStateRecord,
+  ShardedProviderMeta,
+  ShardedProviderBackupRecord,
+  ShardedGroupBatchCheckpoint,
+  ShardedSyncMetadataCheckpoint,
+  ShardedProviderDelta,
+  ShardedProviderLoadResult,
+  ShardedMigrationResult,
+  ShardedMlsReadyBase,
+  ShardedMlsReadyCheckpoint,
 } from './types';
 
 // ============================================================
@@ -117,8 +127,37 @@ import type {
 const DB_NAME_PREFIX = 'ermis_data';
 /** Global DB (no userId) — only used for migrating legacy device_id */
 const DB_NAME_LEGACY = 'ermis_mls';
-const DB_VERSION = 10;
+const DB_VERSION = 11;
 const STORE_WELCOME_HISTORY = 'welcome_history';
+const STORE_MLS_GROUP_STATES = 'mls_group_states';
+
+/**
+ * Canonical lowercase hex key for an MLS `group_id` byte slice.
+ * Prevents collisions across overlapping CID prefixes and explicit generation IDs.
+ */
+export function groupIdBytesToKey(groupId: Uint8Array): string {
+  let out = '';
+  for (let i = 0; i < groupId.length; i += 1) {
+    out += groupId[i].toString(16).padStart(2, '0');
+  }
+  return out;
+}
+
+export function shardedGroupStateKey(userId: string, deviceId: string, groupKey: string): string {
+  return `${userId}:${deviceId}:${groupKey}`;
+}
+
+export function shardedAccountBundleKey(userId: string, deviceId: string): string {
+  return `account_bundle:${userId}:${deviceId}`;
+}
+
+export function shardedProviderMetaKey(userId: string, deviceId: string): string {
+  return `provider_sharded_v2:${userId}:${deviceId}`;
+}
+
+export function shardedProviderV1BackupKey(userId: string, deviceId: string): string {
+  return `provider_v1_backup:${userId}:${deviceId}`;
+}
 const WELCOME_RECOVERY_PREFIX = 'welcome_recovery:v1:';
 const WELCOME_PENDING_PREFIX = 'welcome_pending:v1:';
 const recoveryControlKey = (cid: string, deviceId: string) => `recovery_control:v1:${encodeURIComponent(deviceId)}:${encodeURIComponent(cid)}`;
@@ -253,6 +292,7 @@ function eventCursorFromStoredValue(value: unknown): EventCursor | null {
 export class IndexedDBEncryptionStorage implements EncryptionStorageAdapter {
   readonly identityCheckpointVersion = 1 as const;
   readonly providerCheckpointCASVersion = 1 as const;
+  readonly providerShardingVersion = 2 as const;
   readonly applicationSendCheckpointVersion = 1 as const;
   readonly applicationReceiveCheckpointVersion = 1 as const;
   readonly mlsMutationCheckpointVersion = 1 as const;
@@ -407,6 +447,13 @@ export class IndexedDBEncryptionStorage implements EncryptionStorageAdapter {
         // Clean up any erroneously created 'pending_standard_uploads' store from dev builds.
         if (event.oldVersion < 9 && db.objectStoreNames.contains('pending_standard_uploads')) {
           db.deleteObjectStore('pending_standard_uploads');
+        }
+
+        // DB version 11 (Wave 3): per-group sharded OpenMLS state store.
+        // Keyed by `${userId}:${deviceId}:${hex(group_id)}` so mutating 1 group writes ~7-25 KB
+        // instead of rewriting the entire monolithic provider blob.
+        if (!db.objectStoreNames.contains(STORE_MLS_GROUP_STATES)) {
+          db.createObjectStore(STORE_MLS_GROUP_STATES);
         }
       };
 
@@ -784,11 +831,24 @@ export class IndexedDBEncryptionStorage implements EncryptionStorageAdapter {
   }
 
   async saveApplicationReceiveBatchCheckpoint(checkpoint: ApplicationReceiveBatchCheckpoint): Promise<void> {
-    const submitted = structuredClone(checkpoint);
-    const msgs = submitted.messages;
-    if (!submitted.user_id || !submitted.device_id || !submitted.provider_write_guard || !Array.isArray(msgs) || msgs.length === 0) {
+    if (
+      !checkpoint ||
+      !checkpoint.user_id ||
+      !checkpoint.device_id ||
+      !checkpoint.provider_write_guard ||
+      !(checkpoint.provider_bytes instanceof Uint8Array) ||
+      !Array.isArray(checkpoint.messages) ||
+      checkpoint.messages.length === 0
+    ) {
       throw Object.assign(new Error('Application batch plaintext proof required'), {code: 'application_receive_checkpoint_invalid'});
     }
+    // Wave 1 (W0): avoid redundant structuredClone of the multi-MB provider_bytes buffer;
+    // clone only the lightweight guard and message rows while IndexedDB writes provider_bytes directly.
+    const userId = String(checkpoint.user_id);
+    const deviceId = String(checkpoint.device_id);
+    const providerBytes = checkpoint.provider_bytes;
+    const guard = structuredClone(checkpoint.provider_write_guard);
+    const msgs = structuredClone(checkpoint.messages);
     for (const message of msgs) {
       if (!message.id || !message.cid || !message.mls_ciphertext_hash || message.content_type !== 'standard') {
         throw Object.assign(new Error('Application plaintext proof required'), {code: 'application_receive_checkpoint_invalid'});
@@ -819,8 +879,8 @@ export class IndexedDBEncryptionStorage implements EncryptionStorageAdapter {
               throw Object.assign(new Error('Application projection changed; retain ciphertext for reconciliation'), {code: 'application_receive_conflict'});
             }
             if (--remaining === 0) {
-              this._writeProviderCheckpoint(tx, submitted.user_id, submitted.device_id, submitted.provider_bytes,
-                submitted.provider_write_guard, () => {
+              this._writeProviderCheckpoint(tx, userId, deviceId, providerBytes,
+                guard, () => {
                   for (const m of msgs) store.put(m);
                 }, fail);
             }
@@ -836,22 +896,32 @@ export class IndexedDBEncryptionStorage implements EncryptionStorageAdapter {
   }
 
   async verifyApplicationReceiveBatchCheckpoint(checkpoint: ApplicationReceiveBatchCheckpoint): Promise<boolean> {
-    const submitted = structuredClone(checkpoint);
-    const msgs = submitted.messages;
-    if (!submitted.provider_write_guard || !Array.isArray(msgs) || msgs.length === 0) {
+    if (
+      !checkpoint ||
+      !checkpoint.provider_write_guard ||
+      !(checkpoint.provider_bytes instanceof Uint8Array) ||
+      !Array.isArray(checkpoint.messages) ||
+      checkpoint.messages.length === 0
+    ) {
       throw Object.assign(new Error('Application receive CAS proof required'), {code: 'application_receive_checkpoint_invalid'});
     }
+    // Wave 1 (W0): read-only verification compares against provider_bytes in place without cloning the multi-MB buffer.
+    const userId = String(checkpoint.user_id);
+    const deviceId = String(checkpoint.device_id);
+    const providerBytes = checkpoint.provider_bytes;
+    const guard = structuredClone(checkpoint.provider_write_guard);
+    const msgs = structuredClone(checkpoint.messages);
     const db = await this.openDB();
     return new Promise<boolean>((resolve, reject) => {
       const tx = db.transaction([STORE_META, STORE_MESSAGES], 'readonly');
       const meta = tx.objectStore(STORE_META);
       const store = tx.objectStore(STORE_MESSAGES);
-      const bytes = meta.get(`provider:${submitted.user_id}:${submitted.device_id}`);
-      const revision = meta.get(`provider_revision:${submitted.user_id}:${submitted.device_id}`);
+      const bytes = meta.get(`provider:${userId}:${deviceId}`);
+      const revision = meta.get(`provider_revision:${userId}:${deviceId}`);
       const msgReqs = msgs.map((m) => store.get(m.id));
       tx.oncomplete = () => {
-        if (!sameSyncCheckpointValue(bytes.result, submitted.provider_bytes) ||
-            revision.result !== submitted.provider_write_guard.next_revision) {
+        if (!sameSyncCheckpointValue(bytes.result, providerBytes) ||
+            revision.result !== guard.next_revision) {
           resolve(false);
           return;
         }
@@ -865,6 +935,37 @@ export class IndexedDBEncryptionStorage implements EncryptionStorageAdapter {
       };
       tx.onerror = () => reject(tx.error || new Error('Application receive batch verification aborted'));
       tx.onabort = () => reject(tx.error || new Error('Application receive batch verification aborted'));
+    });
+  }
+
+  async loadTerminalUnavailableMessages(cid: string): Promise<string[]> {
+    if (!cid) return [];
+    const db = await this.openDB();
+    return new Promise<string[]>((resolve, reject) => {
+      const tx = db.transaction(STORE_META, 'readonly');
+      const req = tx.objectStore(STORE_META).get(`e2ee_terminal_unavailable:v1:${cid}`);
+      req.onsuccess = () => {
+        const result = req.result;
+        resolve(Array.isArray(result) ? result.filter((item): item is string => typeof item === 'string') : []);
+      };
+      req.onerror = () => reject(req.error);
+    });
+  }
+
+  async saveTerminalUnavailableMessages(cid: string, keys: string[]): Promise<void> {
+    if (!cid) return;
+    const bounded = Array.from(new Set(keys.filter((item) => typeof item === 'string' && item.length > 0))).slice(-1000);
+    const db = await this.openDB();
+    return new Promise<void>((resolve, reject) => {
+      const tx = db.transaction(STORE_META, 'readwrite');
+      const meta = tx.objectStore(STORE_META);
+      if (bounded.length === 0) {
+        meta.delete(`e2ee_terminal_unavailable:v1:${cid}`);
+      } else {
+        meta.put(bounded, `e2ee_terminal_unavailable:v1:${cid}`);
+      }
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
     });
   }
 
@@ -1252,6 +1353,8 @@ export class IndexedDBEncryptionStorage implements EncryptionStorageAdapter {
         store = tx.objectStore(STORE_PENDING_SENDS), meta = tx.objectStore(STORE_META), cid = row.e2ee_group_id;
       const requests = {row:store.get(row.message_id), identity:tx.objectStore(STORE_IDENTITY).get(`${user}:${device}`),
         revision:meta.get(`provider_revision:${user}:${device}`), provider:admission?undefined:meta.get(`provider:${user}:${device}`),
+        shardedMeta:admission?undefined:meta.get(shardedProviderMetaKey(user,device)),
+        shardedAcct:admission?undefined:meta.get(shardedAccountBundleKey(user,device)),
         providerKey:admission?meta.getKey(`provider:${user}:${device}`):undefined,
         marker:admission?tx.objectStore(STORE_GROUPS).get(cid):undefined,
         control:admission?meta.get(recoveryControlKey(cid,device)):undefined,
@@ -1296,7 +1399,25 @@ export class IndexedDBEncryptionStorage implements EncryptionStorageAdapter {
                 control.group_generation!==marker.group_generation || control.recovery_action==='manual_intervention_required')throw recoveryControlError('recovery_scope_changed');}
             if(requests.mutation?.result || requests.candidate?.result || requests.removal?.result || requests.rebootstrap?.result ||
                 requests.readiness?.result?.status==='pending_external_join' || (requests.repair?.result && requests.repair.result.status!=='healthy'))throw recoveryControlError('mls_mutation_outcome_pending');
-          } else if(!sameSyncCheckpointValue(requests.provider?.result,expected.provider_bytes) || requests.revision.result!==expected.revision)throw recoveryControlError('provider_checkpoint_conflict');
+          } else {
+            const rev = (requests.revision.result ?? null) as string | null;
+            const shardedMeta = requests.shardedMeta?.result as ShardedProviderMeta | undefined;
+            const shardedAcct = requests.shardedAcct?.result as Uint8Array | undefined;
+            const shardedAuthoritative = Boolean(
+              shardedMeta &&
+              shardedMeta.version === 2 &&
+              shardedMeta.active === true &&
+              shardedMeta.revision === rev &&
+              shardedAcct instanceof Uint8Array &&
+              sha256Hex(shardedAcct) === shardedMeta.account_sha256,
+            );
+            const providerOk = shardedAuthoritative
+              ? true
+              : sameSyncCheckpointValue(requests.provider?.result, expected.provider_bytes);
+            if (!providerOk || rev !== expected.revision) {
+              throw recoveryControlError('provider_checkpoint_conflict');
+            }
+          }
           const prior = requests.row.result as PendingE2eeSendRecord | undefined;
           if (prior) {
             // An accepted version may become one fresh edit intent. The same
@@ -1700,6 +1821,1343 @@ export class IndexedDBEncryptionStorage implements EncryptionStorageAdapter {
       const request = store.get(`provider:${userId}:${deviceId}`);
       request.onsuccess = () => resolve((request.result as Uint8Array) || null);
       request.onerror = () => reject(request.error);
+    });
+  }
+
+  // ---- Per-Group Sharded Provider Storage v2 (Wave 3) ----
+
+  async loadShardedProviderMeta(userId: string, deviceId: string): Promise<ShardedProviderMeta | null> {
+    const db = await this.openDB();
+    return new Promise((resolve, reject) => {
+      const tx = db.transaction(STORE_META, 'readonly');
+      const req = tx.objectStore(STORE_META).get(shardedProviderMetaKey(userId, deviceId));
+      req.onsuccess = () => {
+        const val = req.result as ShardedProviderMeta | undefined;
+        resolve(val && val.version === 2 && val.active === true ? val : null);
+      };
+      req.onerror = () => reject(req.error);
+    });
+  }
+
+  async loadShardedProviderBackup(userId: string, deviceId: string): Promise<ShardedProviderBackupRecord | null> {
+    const db = await this.openDB();
+    return new Promise((resolve, reject) => {
+      const tx = db.transaction(STORE_META, 'readonly');
+      const req = tx.objectStore(STORE_META).get(shardedProviderV1BackupKey(userId, deviceId));
+      req.onsuccess = () => resolve((req.result as ShardedProviderBackupRecord) || null);
+      req.onerror = () => reject(req.error);
+    });
+  }
+
+  async loadShardedProviderState(userId: string, deviceId: string): Promise<ShardedProviderLoadResult> {
+    const db = await this.openDB();
+    return new Promise((resolve, reject) => {
+      const tx = db.transaction([STORE_META, STORE_IDENTITY, STORE_MLS_GROUP_STATES], 'readonly');
+      const metaStore = tx.objectStore(STORE_META);
+      const idStore = tx.objectStore(STORE_IDENTITY);
+      const groupStore = tx.objectStore(STORE_MLS_GROUP_STATES);
+
+      const revReq = metaStore.get(`provider_revision:${userId}:${deviceId}`);
+      const metaReq = metaStore.get(shardedProviderMetaKey(userId, deviceId));
+      const monoReq = metaStore.get(`provider:${userId}:${deviceId}`);
+      const acctReq = metaStore.get(shardedAccountBundleKey(userId, deviceId));
+      const idReq = idStore.get(`${userId}:${deviceId}`);
+
+      let groupReqs: Array<{ key: string; req: IDBRequest }> | null = null;
+      let headerDone = 0;
+      const onHeader = () => {
+        if (++headerDone !== 5) return;
+        const meta = metaReq.result as ShardedProviderMeta | undefined;
+        const revision = (revReq.result ?? null) as string | null;
+        const acct = acctReq.result as Uint8Array | undefined;
+        if (
+          meta &&
+          meta.version === 2 &&
+          meta.active === true &&
+          meta.revision === revision &&
+          Array.isArray(meta.group_keys) &&
+          acct instanceof Uint8Array
+        ) {
+          groupReqs = meta.group_keys.map((groupKey) => ({
+            key: groupKey,
+            req: groupStore.get(shardedGroupStateKey(userId, deviceId, groupKey)),
+          }));
+        }
+      };
+      revReq.onsuccess = onHeader;
+      metaReq.onsuccess = onHeader;
+      monoReq.onsuccess = onHeader;
+      acctReq.onsuccess = onHeader;
+      idReq.onsuccess = onHeader;
+
+      tx.oncomplete = () => {
+        const revision = (revReq.result ?? null) as string | null;
+        if (revision !== null && (typeof revision !== 'string' || !revision.length || revision.length > 128)) {
+          reject(Object.assign(new Error('Provider checkpoint revision is invalid'), { code: 'provider_checkpoint_invalid' }));
+          return;
+        }
+        const meta = (metaReq.result as ShardedProviderMeta | undefined) || null;
+        const mono = (monoReq.result as Uint8Array | undefined) ?? null;
+        const identityBytes = (idReq.result as Uint8Array | undefined) ?? null;
+        const acct = (acctReq.result as Uint8Array | undefined) ?? null;
+
+        if (groupReqs && meta && acct instanceof Uint8Array) {
+          try {
+            const actualAcctSha = sha256Hex(acct);
+            if (actualAcctSha === meta.account_sha256) {
+              const groups: ShardedGroupStateRecord[] = [];
+              let allValid = true;
+              for (const { key, req } of groupReqs) {
+                const row = req.result as ShardedGroupStateRecord | undefined;
+                if (
+                  !row ||
+                  !(row.bytes instanceof Uint8Array) ||
+                  !(row.group_id instanceof Uint8Array) ||
+                  row.group_key !== key ||
+                  sha256Hex(row.bytes) !== meta.group_sha256s?.[key]
+                ) {
+                  allValid = false;
+                  break;
+                }
+                groups.push(row);
+              }
+              if (allValid) {
+                resolve({
+                  mode: 'sharded',
+                  meta,
+                  account_bundle: acct,
+                  groups,
+                  revision,
+                  identity_bytes: identityBytes,
+                });
+                return;
+              }
+            }
+          } catch {
+            // Fall through to monolithic fallback below.
+          }
+        }
+        resolve({
+          mode: 'monolithic',
+          provider_bytes: mono,
+          revision,
+          identity_bytes: identityBytes,
+          sharded_meta: meta && meta.version === 2 && meta.active === true ? meta : null,
+        });
+      };
+      tx.onerror = () => reject(tx.error || new Error('Sharded provider state read failed'));
+      tx.onabort = () => reject(tx.error || new Error('Sharded provider state read aborted'));
+    });
+  }
+
+  /**
+   * Atomically migrate legacy monolithic v1 `provider:${userId}:${deviceId}` to
+   * per-group sharded v2 (`account_bundle` + `mls_group_states` + `provider_sharded_v2`),
+   * retaining a verbatim `provider_v1_backup` and verifying SHA-256 + lossless
+   * `Provider.from_sharded_bundles` round-trip before activating.
+   *
+   * Any failure aborts/rolls back `provider_sharded_v2` cleanly and leaves legacy v1
+   * `provider_bytes` 100% untouched so callers transparently continue on v1 with zero key loss.
+   */
+  async migrateMonolithicProviderToShardedV2(
+    userId: string,
+    deviceId: string,
+    wasmModule: any,
+    hooks?: { beforeCommit?: () => void; beforeVerify?: () => void },
+  ): Promise<ShardedMigrationResult> {
+    if (
+      !wasmModule?.Provider ||
+      typeof wasmModule.Provider.from_bytes !== 'function' ||
+      typeof wasmModule.Provider.from_sharded_bundles !== 'function'
+    ) {
+      return { migrated: false, groupCount: 0, revision: null, error: 'wasm_sharding_unavailable' };
+    }
+    const db = await this.openDB();
+
+    // 1. Read legacy monolithic v1 state + revision + existing sharded meta in one snapshot.
+    const snapshot = await new Promise<{
+      v1Bytes: Uint8Array | null;
+      revision: string | null;
+      existingMeta: ShardedProviderMeta | null;
+      existingBackup: ShardedProviderBackupRecord | null;
+    }>((resolve, reject) => {
+      const tx = db.transaction(STORE_META, 'readonly');
+      const meta = tx.objectStore(STORE_META);
+      const bytesReq = meta.get(`provider:${userId}:${deviceId}`);
+      const revReq = meta.get(`provider_revision:${userId}:${deviceId}`);
+      const shardedReq = meta.get(shardedProviderMetaKey(userId, deviceId));
+      const backupReq = meta.get(shardedProviderV1BackupKey(userId, deviceId));
+      tx.oncomplete = () =>
+        resolve({
+          v1Bytes: (bytesReq.result as Uint8Array | undefined) ?? null,
+          revision: (revReq.result ?? null) as string | null,
+          existingMeta: (shardedReq.result as ShardedProviderMeta | undefined) ?? null,
+          existingBackup: (backupReq.result as ShardedProviderBackupRecord | undefined) ?? null,
+        });
+      tx.onerror = () => reject(tx.error || new Error('Migration snapshot read failed'));
+      tx.onabort = () => reject(tx.error || new Error('Migration snapshot read aborted'));
+    });
+
+    if (
+      snapshot.existingMeta?.version === 2 &&
+      snapshot.existingMeta?.active === true &&
+      snapshot.existingMeta.revision === snapshot.revision
+    ) {
+      return {
+        migrated: false,
+        alreadySharded: true,
+        groupCount: snapshot.existingMeta.group_keys.length,
+        revision: snapshot.revision,
+        meta: snapshot.existingMeta,
+        account_sha256: snapshot.existingMeta.account_sha256,
+        group_sha256s: snapshot.existingMeta.group_sha256s,
+      };
+    }
+
+    if (!(snapshot.v1Bytes instanceof Uint8Array) || snapshot.v1Bytes.byteLength === 0) {
+      return { migrated: false, groupCount: 0, revision: snapshot.revision };
+    }
+
+    const v1Bytes = new Uint8Array(snapshot.v1Bytes);
+    const v1Sha = sha256Hex(v1Bytes);
+    const now = Date.now();
+
+    let sourceProvider: any = null;
+    try {
+      sourceProvider = wasmModule.Provider.from_bytes(v1Bytes);
+    } catch (err) {
+      return {
+        migrated: false,
+        corruptSource: true,
+        groupCount: 0,
+        revision: snapshot.revision,
+        error: err instanceof Error ? err.message : String(err),
+      };
+    }
+
+    let accountBundle: Uint8Array;
+    let accountSha: string;
+    const groupRecords: ShardedGroupStateRecord[] = [];
+    const groupSha256s: Record<string, string> = {};
+    const groupKeys: string[] = [];
+
+    let probeProvider: any = null;
+    try {
+      const rawAccount = sourceProvider.export_account_bundle();
+      accountBundle = rawAccount instanceof Uint8Array ? rawAccount : new Uint8Array(rawAccount);
+      accountSha = sha256Hex(accountBundle);
+
+      const storedGroupIds: Uint8Array[] = sourceProvider.list_stored_group_ids() || [];
+      for (const rawGid of storedGroupIds) {
+        const gid = rawGid instanceof Uint8Array ? rawGid : new Uint8Array(rawGid);
+        const groupKey = groupIdBytesToKey(gid);
+        const rawBundle = sourceProvider.export_group_bundle(gid);
+        const bytes = rawBundle instanceof Uint8Array ? rawBundle : new Uint8Array(rawBundle);
+        const sha = sha256Hex(bytes);
+        groupKeys.push(groupKey);
+        groupSha256s[groupKey] = sha;
+        groupRecords.push({
+          user_id: userId,
+          device_id: deviceId,
+          group_key: groupKey,
+          group_id: gid,
+          bytes,
+          sha256: sha,
+          revision: snapshot.revision,
+          updated_at: now,
+        });
+      }
+
+      // 2. Lossless round-trip proof BEFORE touching IndexedDB.
+      probeProvider = wasmModule.Provider.from_sharded_bundles(
+        accountBundle,
+        groupRecords.map((r) => r.bytes),
+      );
+      const probeAcct = probeProvider.export_account_bundle();
+      if (sha256Hex(probeAcct instanceof Uint8Array ? probeAcct : new Uint8Array(probeAcct)) !== accountSha) {
+        throw new Error('sharded_migration_account_roundtrip_mismatch');
+      }
+      const probeGroupIds: Uint8Array[] = probeProvider.list_stored_group_ids() || [];
+      if (probeGroupIds.length !== groupRecords.length) {
+        throw new Error('sharded_migration_group_count_mismatch');
+      }
+      for (const rec of groupRecords) {
+        const probeBundle = probeProvider.export_group_bundle(rec.group_id);
+        const probeSha = sha256Hex(probeBundle instanceof Uint8Array ? probeBundle : new Uint8Array(probeBundle));
+        if (probeSha !== rec.sha256) {
+          throw new Error(`sharded_migration_group_roundtrip_mismatch:${rec.group_key}`);
+        }
+      }
+    } catch (err) {
+      return {
+        migrated: false,
+        rolledBack: true,
+        groupCount: 0,
+        revision: snapshot.revision,
+        error: err instanceof Error ? err.message : String(err),
+      };
+    } finally {
+      try { probeProvider?.free?.(); } catch { /* ignore */ }
+      try { sourceProvider?.free?.(); } catch { /* ignore */ }
+    }
+
+    const backupRecord: ShardedProviderBackupRecord =
+      snapshot.existingBackup && snapshot.existingBackup.sha256 === v1Sha
+        ? snapshot.existingBackup
+        : {
+            version: 1,
+            user_id: userId,
+            device_id: deviceId,
+            provider_bytes: v1Bytes,
+            sha256: v1Sha,
+            revision: snapshot.revision,
+            backed_up_at: now,
+          };
+
+    const nextMeta: ShardedProviderMeta = {
+      version: 2,
+      active: true,
+      revision: snapshot.revision,
+      group_keys: groupKeys,
+      account_sha256: accountSha,
+      group_sha256s: groupSha256s,
+      migrated_at: snapshot.existingMeta?.migrated_at ?? now,
+      updated_at: now,
+    };
+
+    const keepKeySet = new Set(groupKeys.map((gk) => shardedGroupStateKey(userId, deviceId, gk)));
+
+    // 3. Single atomic IndexedDB readwrite transaction: backup + account_bundle + all mls_group_states + flag.
+    try {
+      await new Promise<void>((resolve, reject) => {
+        const tx = db.transaction([STORE_META, STORE_MLS_GROUP_STATES], 'readwrite');
+        const metaStore = tx.objectStore(STORE_META);
+        const groupStore = tx.objectStore(STORE_MLS_GROUP_STATES);
+        let failure: unknown;
+        const fail = (err: unknown) => {
+          failure ||= err;
+          try { tx.abort(); } catch { /* already aborted */ }
+        };
+
+        const revCheck = metaStore.get(`provider_revision:${userId}:${deviceId}`);
+        revCheck.onerror = () => fail(revCheck.error);
+        revCheck.onsuccess = () => {
+          try {
+            const currentRev = (revCheck.result ?? null) as string | null;
+            if (currentRev !== snapshot.revision) {
+              throw Object.assign(new Error('Migration base revision changed concurrently'), { code: 'provider_checkpoint_conflict' });
+            }
+            const prefix = `${userId}:${deviceId}:`;
+            const staleKeysReq = groupStore.getAllKeys(IDBKeyRange.bound(prefix, `${prefix}\uffff`));
+            staleKeysReq.onerror = () => fail(staleKeysReq.error);
+            staleKeysReq.onsuccess = () => {
+              try {
+                hooks?.beforeCommit?.();
+                for (const rawKey of staleKeysReq.result || []) {
+                  const keyStr = String(rawKey);
+                  if (!keepKeySet.has(keyStr)) groupStore.delete(keyStr);
+                }
+                // Preserve raw monolithic v1 backup verbatim (never overwrite/delete original provider:* key).
+                metaStore.put(backupRecord, shardedProviderV1BackupKey(userId, deviceId));
+                metaStore.put(accountBundle, shardedAccountBundleKey(userId, deviceId));
+                for (const rec of groupRecords) {
+                  groupStore.put(rec, shardedGroupStateKey(userId, deviceId, rec.group_key));
+                }
+                metaStore.put(nextMeta, shardedProviderMetaKey(userId, deviceId));
+              } catch (err) {
+                fail(err);
+              }
+            };
+          } catch (err) {
+            fail(err);
+          }
+        };
+
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => { failure ||= tx.error; };
+        tx.onabort = () => reject(failure || tx.error || new Error('Sharded v2 migration transaction aborted'));
+      });
+    } catch (err) {
+      return {
+        migrated: false,
+        rolledBack: true,
+        groupCount: 0,
+        revision: snapshot.revision,
+        error: err instanceof Error ? err.message : String(err),
+      };
+    }
+
+    // 4. Post-commit SHA-256 readback verification; auto-rollback flag on ANY mismatch or error.
+    try {
+      hooks?.beforeVerify?.();
+      const verified = await new Promise<boolean>((resolve, reject) => {
+        const tx = db.transaction([STORE_META, STORE_MLS_GROUP_STATES], 'readonly');
+        const metaStore = tx.objectStore(STORE_META);
+        const groupStore = tx.objectStore(STORE_MLS_GROUP_STATES);
+
+        const metaReq = metaStore.get(shardedProviderMetaKey(userId, deviceId));
+        const backupReq = metaStore.get(shardedProviderV1BackupKey(userId, deviceId));
+        const acctReq = metaStore.get(shardedAccountBundleKey(userId, deviceId));
+        const revReq = metaStore.get(`provider_revision:${userId}:${deviceId}`);
+        const gReqs = groupRecords.map((rec) => ({
+          rec,
+          req: groupStore.get(shardedGroupStateKey(userId, deviceId, rec.group_key)),
+        }));
+
+        tx.oncomplete = () => {
+          try {
+            const readMeta = metaReq.result as ShardedProviderMeta | undefined;
+            const readBackup = backupReq.result as ShardedProviderBackupRecord | undefined;
+            const readAcct = acctReq.result as Uint8Array | undefined;
+            const readRev = (revReq.result ?? null) as string | null;
+            if (
+              !readMeta ||
+              readMeta.version !== 2 ||
+              readMeta.active !== true ||
+              readMeta.revision !== snapshot.revision ||
+              readRev !== snapshot.revision
+            ) {
+              resolve(false);
+              return;
+            }
+            if (
+              !readBackup ||
+              !(readBackup.provider_bytes instanceof Uint8Array) ||
+              sha256Hex(readBackup.provider_bytes) !== v1Sha
+            ) {
+              resolve(false);
+              return;
+            }
+            if (!(readAcct instanceof Uint8Array) || sha256Hex(readAcct) !== accountSha) {
+              resolve(false);
+              return;
+            }
+            for (const { rec, req } of gReqs) {
+              const row = req.result as ShardedGroupStateRecord | undefined;
+              if (
+                !row ||
+                !(row.bytes instanceof Uint8Array) ||
+                row.group_key !== rec.group_key ||
+                row.sha256 !== rec.sha256 ||
+                sha256Hex(row.bytes) !== rec.sha256
+              ) {
+                resolve(false);
+                return;
+              }
+            }
+            resolve(true);
+          } catch {
+            resolve(false);
+          }
+        };
+        tx.onerror = () => reject(tx.error || new Error('Sharded v2 readback verification failed'));
+        tx.onabort = () => reject(tx.error || new Error('Sharded v2 readback verification aborted'));
+      });
+
+      if (!verified) {
+        throw new Error('sharded_migration_readback_verification_failed');
+      }
+      return {
+        migrated: true,
+        groupCount: groupRecords.length,
+        revision: snapshot.revision,
+        meta: nextMeta,
+        account_sha256: accountSha,
+        group_sha256s: groupSha256s,
+      };
+    } catch (err) {
+      // Auto-rollback: clear v2 flag so legacy monolithic v1 remains authoritative with zero key loss.
+      try {
+        await new Promise<void>((resolve, reject) => {
+          const tx = db.transaction(STORE_META, 'readwrite');
+          tx.objectStore(STORE_META).delete(shardedProviderMetaKey(userId, deviceId));
+          tx.oncomplete = () => resolve();
+          tx.onerror = () => reject(tx.error);
+          tx.onabort = () => reject(tx.error);
+        });
+      } catch {
+        // Best-effort flag cleanup; loadShardedProviderState also rejects corrupt shards back to v1.
+      }
+      return {
+        migrated: false,
+        rolledBack: true,
+        groupCount: 0,
+        revision: snapshot.revision,
+        error: err instanceof Error ? err.message : String(err),
+      };
+    }
+  }
+
+  /**
+   * Activate sharded v2 on a freshly initialized provider (e.g. brand-new login after _initIdentity).
+   */
+  async activateFreshShardedProviderV2(
+    userId: string,
+    deviceId: string,
+    provider: any,
+    expectedRevision: string | null,
+  ): Promise<boolean> {
+    if (
+      !provider ||
+      typeof provider.export_account_bundle !== 'function' ||
+      typeof provider.list_stored_group_ids !== 'function' ||
+      typeof provider.export_group_bundle !== 'function'
+    ) {
+      return false;
+    }
+    const rawAccount = provider.export_account_bundle();
+    const accountBundle = rawAccount instanceof Uint8Array ? rawAccount : new Uint8Array(rawAccount);
+    const accountSha = sha256Hex(accountBundle);
+    const now = Date.now();
+    const storedGroupIds: Uint8Array[] = provider.list_stored_group_ids() || [];
+    const groupRecords: ShardedGroupStateRecord[] = [];
+    const groupKeys: string[] = [];
+    const groupSha256s: Record<string, string> = {};
+    for (const rawGid of storedGroupIds) {
+      const gid = rawGid instanceof Uint8Array ? rawGid : new Uint8Array(rawGid);
+      const groupKey = groupIdBytesToKey(gid);
+      const rawBundle = provider.export_group_bundle(gid);
+      const bytes = rawBundle instanceof Uint8Array ? rawBundle : new Uint8Array(rawBundle);
+      const sha = sha256Hex(bytes);
+      groupKeys.push(groupKey);
+      groupSha256s[groupKey] = sha;
+      groupRecords.push({
+        user_id: userId,
+        device_id: deviceId,
+        group_key: groupKey,
+        group_id: gid,
+        bytes,
+        sha256: sha,
+        revision: expectedRevision,
+        updated_at: now,
+      });
+    }
+    const meta: ShardedProviderMeta = {
+      version: 2,
+      active: true,
+      revision: expectedRevision,
+      group_keys: groupKeys,
+      account_sha256: accountSha,
+      group_sha256s: groupSha256s,
+      migrated_at: now,
+      updated_at: now,
+    };
+    const db = await this.openDB();
+    return new Promise<boolean>((resolve, reject) => {
+      const tx = db.transaction([STORE_META, STORE_MLS_GROUP_STATES], 'readwrite');
+      const metaStore = tx.objectStore(STORE_META);
+      const groupStore = tx.objectStore(STORE_MLS_GROUP_STATES);
+      let activated = false;
+      const revReq = metaStore.get(`provider_revision:${userId}:${deviceId}`);
+      revReq.onsuccess = () => {
+        const current = (revReq.result ?? null) as string | null;
+        if (current !== expectedRevision) {
+          activated = false;
+          return;
+        }
+        metaStore.put(accountBundle, shardedAccountBundleKey(userId, deviceId));
+        for (const rec of groupRecords) {
+          groupStore.put(rec, shardedGroupStateKey(userId, deviceId, rec.group_key));
+        }
+        metaStore.put(meta, shardedProviderMetaKey(userId, deviceId));
+        activated = true;
+      };
+      revReq.onerror = () => reject(revReq.error);
+      tx.oncomplete = () => resolve(activated);
+      tx.onerror = () => reject(tx.error || new Error('Fresh sharded v2 activation failed'));
+      tx.onabort = () => reject(tx.error || new Error('Fresh sharded v2 activation aborted'));
+    });
+  }
+
+  /**
+   * Wave 3 incremental per-group atomic receive checkpoint (~7-25 KB per mutated group).
+   * Writes ONLY the mutated `mls_group_states` rows + decoded plaintext `messages` + optional
+   * `scope_cursors` / `account_bundle` in ONE IndexedDB `readwrite` transaction under CAS.
+   * Never rewrites the monolithic `provider:${userId}:${deviceId}` blob.
+   */
+  async saveShardedGroupBatchCheckpoint(checkpoint: ShardedGroupBatchCheckpoint): Promise<void> {
+    if (
+      !checkpoint ||
+      !checkpoint.user_id ||
+      !checkpoint.device_id ||
+      !checkpoint.provider_write_guard ||
+      !Array.isArray(checkpoint.group_updates) ||
+      (checkpoint.group_updates.length === 0 && !checkpoint.account_bundle && !(checkpoint.deleted_group_keys?.length))
+    ) {
+      throw Object.assign(new Error('Sharded group batch checkpoint proof required'), {
+        code: 'application_receive_checkpoint_invalid',
+      });
+    }
+    const userId = String(checkpoint.user_id);
+    const deviceId = String(checkpoint.device_id);
+    const guard = structuredClone(checkpoint.provider_write_guard);
+    const msgs = Array.isArray(checkpoint.messages) ? structuredClone(checkpoint.messages) : [];
+    const scopeCursors = checkpoint.scope_cursors ? structuredClone(checkpoint.scope_cursors) : undefined;
+    const deletedKeys = Array.isArray(checkpoint.deleted_group_keys) ? [...checkpoint.deleted_group_keys] : [];
+    const groupUpdates = checkpoint.group_updates;
+    const accountBundle = checkpoint.account_bundle;
+    const accountSha = accountBundle
+      ? checkpoint.account_sha256 || sha256Hex(accountBundle)
+      : undefined;
+
+    for (const upd of groupUpdates) {
+      if (!upd.group_key || !(upd.group_id instanceof Uint8Array) || !(upd.bytes instanceof Uint8Array) || !upd.sha256) {
+        throw Object.assign(new Error('Sharded group update proof invalid'), {
+          code: 'application_receive_checkpoint_invalid',
+        });
+      }
+    }
+    for (const message of msgs) {
+      if (!message.id || !message.cid || !message.mls_ciphertext_hash || message.content_type !== 'standard') {
+        throw Object.assign(new Error('Application plaintext proof required'), {
+          code: 'application_receive_checkpoint_invalid',
+        });
+      }
+    }
+
+    const db = await this.openDB();
+    const now = Date.now();
+    await new Promise<void>((resolve, reject) => {
+      const stores = msgs.length > 0
+        ? [STORE_META, STORE_MLS_GROUP_STATES, STORE_MESSAGES]
+        : [STORE_META, STORE_MLS_GROUP_STATES];
+      const tx = db.transaction(stores, 'readwrite');
+      const metaStore = tx.objectStore(STORE_META);
+      const groupStore = tx.objectStore(STORE_MLS_GROUP_STATES);
+      const msgStore = msgs.length > 0 ? tx.objectStore(STORE_MESSAGES) : null;
+
+      let aborted = false;
+      const fail = (err: unknown) => {
+        if (aborted) return;
+        aborted = true;
+        reject(err);
+        try { tx.abort(); } catch { /* already aborted */ }
+      };
+
+      const revKey = `provider_revision:${userId}:${deviceId}`;
+      const shardedKey = shardedProviderMetaKey(userId, deviceId);
+      const revReq = metaStore.get(revKey);
+      const metaReq = metaStore.get(shardedKey);
+      const msgReqs = msgStore ? msgs.map((m) => msgStore.get(m.id)) : [];
+      let remaining = 2 + msgReqs.length;
+
+      const tryCommit = () => {
+        if (aborted || --remaining > 0) return;
+        try {
+          const currentRev = (revReq.result ?? null) as string | null;
+          if (currentRev !== null && (typeof currentRev !== 'string' || !currentRev.length || currentRev.length > 128)) {
+            throw Object.assign(new Error('Provider checkpoint revision is invalid'), { code: 'provider_checkpoint_invalid' });
+          }
+          if (
+            guard.expected_revision !== currentRev ||
+            typeof guard.next_revision !== 'string' ||
+            !guard.next_revision.length ||
+            guard.next_revision.length > 128 ||
+            guard.next_revision === currentRev
+          ) {
+            throw Object.assign(new Error('Provider checkpoint base changed; reconcile durable state'), {
+              code: 'provider_checkpoint_conflict',
+            });
+          }
+          const shardedMeta = metaReq.result as ShardedProviderMeta | undefined;
+          if (
+            !shardedMeta ||
+            shardedMeta.version !== 2 ||
+            shardedMeta.active !== true ||
+            shardedMeta.revision !== currentRev
+          ) {
+            throw Object.assign(new Error('Sharded v2 metadata is inactive or behind provider revision'), {
+              code: 'sharded_base_stale',
+            });
+          }
+
+          for (let idx = 0; idx < msgReqs.length; idx += 1) {
+            const message = msgs[idx];
+            const existing = msgReqs[idx].result as StoredMessage | undefined;
+            if (
+              existing &&
+              (existing.display_type === 'deleted' ||
+                existing.type === 'deleted' ||
+                existing.cid !== message.cid ||
+                (typeof existing.last_event_seq === 'number' &&
+                  (typeof message.last_event_seq !== 'number' || message.last_event_seq < existing.last_event_seq)))
+            ) {
+              throw Object.assign(new Error('Application projection changed; retain ciphertext for reconciliation'), {
+                code: 'application_receive_conflict',
+              });
+            }
+          }
+
+          const nextKeySet = new Set<string>(shardedMeta.group_keys || []);
+          const nextShas: Record<string, string> = { ...(shardedMeta.group_sha256s || {}) };
+
+          for (const delKey of deletedKeys) {
+            nextKeySet.delete(delKey);
+            delete nextShas[delKey];
+            groupStore.delete(shardedGroupStateKey(userId, deviceId, delKey));
+          }
+
+          for (const upd of groupUpdates) {
+            const record: ShardedGroupStateRecord = {
+              user_id: userId,
+              device_id: deviceId,
+              group_key: upd.group_key,
+              group_id: upd.group_id,
+              ...(upd.cid ? { cid: upd.cid } : {}),
+              bytes: upd.bytes,
+              sha256: upd.sha256,
+              revision: guard.next_revision,
+              updated_at: now,
+            };
+            nextKeySet.add(upd.group_key);
+            nextShas[upd.group_key] = upd.sha256;
+            groupStore.put(record, shardedGroupStateKey(userId, deviceId, upd.group_key));
+          }
+
+          if (accountBundle && accountSha) {
+            metaStore.put(accountBundle, shardedAccountBundleKey(userId, deviceId));
+          }
+
+          const nextMeta: ShardedProviderMeta = {
+            version: 2,
+            active: true,
+            revision: guard.next_revision,
+            group_keys: Array.from(nextKeySet),
+            account_sha256: accountSha || shardedMeta.account_sha256,
+            group_sha256s: nextShas,
+            migrated_at: shardedMeta.migrated_at,
+            updated_at: now,
+          };
+          metaStore.put(nextMeta, shardedKey);
+          metaStore.put(guard.next_revision, revKey);
+
+          if (scopeCursors) {
+            for (const [scopeCid, cursor] of Object.entries(scopeCursors)) {
+              metaStore.put(cursor, `${SCOPE_SYNC_PREFIX}${scopeCid}`);
+            }
+          }
+
+          if (msgStore) {
+            for (const m of msgs) msgStore.put(m);
+          }
+        } catch (err) {
+          fail(err);
+        }
+      };
+
+      revReq.onsuccess = tryCommit;
+      revReq.onerror = () => fail(revReq.error);
+      metaReq.onsuccess = tryCommit;
+      metaReq.onerror = () => fail(metaReq.error);
+      for (const req of msgReqs) {
+        req.onsuccess = tryCommit;
+        req.onerror = () => fail(req.error);
+      }
+
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => { if (!aborted) reject(tx.error || new Error('Sharded group batch checkpoint aborted')); };
+      tx.onabort = () => { if (!aborted) reject(tx.error || new Error('Sharded group batch checkpoint aborted')); };
+    });
+
+    for (const message of msgs) this._indexMessage(message);
+  }
+
+  async verifyShardedGroupBatchCheckpoint(checkpoint: ShardedGroupBatchCheckpoint): Promise<boolean> {
+    if (!checkpoint || !checkpoint.provider_write_guard || !Array.isArray(checkpoint.group_updates)) {
+      throw Object.assign(new Error('Sharded group batch CAS proof required'), {
+        code: 'application_receive_checkpoint_invalid',
+      });
+    }
+    const userId = String(checkpoint.user_id);
+    const deviceId = String(checkpoint.device_id);
+    const guard = structuredClone(checkpoint.provider_write_guard);
+    const msgs = Array.isArray(checkpoint.messages) ? structuredClone(checkpoint.messages) : [];
+    const scopeCursors = checkpoint.scope_cursors ? structuredClone(checkpoint.scope_cursors) : undefined;
+    const deletedKeys = Array.isArray(checkpoint.deleted_group_keys) ? [...checkpoint.deleted_group_keys] : [];
+    const groupUpdates = checkpoint.group_updates;
+    const accountBundle = checkpoint.account_bundle;
+
+    const db = await this.openDB();
+    return new Promise<boolean>((resolve, reject) => {
+      const stores = msgs.length > 0
+        ? [STORE_META, STORE_MLS_GROUP_STATES, STORE_MESSAGES]
+        : [STORE_META, STORE_MLS_GROUP_STATES];
+      const tx = db.transaction(stores, 'readonly');
+      const metaStore = tx.objectStore(STORE_META);
+      const groupStore = tx.objectStore(STORE_MLS_GROUP_STATES);
+      const msgStore = msgs.length > 0 ? tx.objectStore(STORE_MESSAGES) : null;
+
+      const revReq = metaStore.get(`provider_revision:${userId}:${deviceId}`);
+      const metaReq = metaStore.get(shardedProviderMetaKey(userId, deviceId));
+      const acctReq = accountBundle ? metaStore.get(shardedAccountBundleKey(userId, deviceId)) : null;
+      const updReqs = groupUpdates.map((upd) => ({
+        upd,
+        req: groupStore.get(shardedGroupStateKey(userId, deviceId, upd.group_key)),
+      }));
+      const delReqs = deletedKeys.map((delKey) => ({
+        delKey,
+        req: groupStore.get(shardedGroupStateKey(userId, deviceId, delKey)),
+      }));
+      const cursorReqs = scopeCursors
+        ? Object.entries(scopeCursors).map(([cid, expected]) => ({
+            expected,
+            req: metaStore.get(`${SCOPE_SYNC_PREFIX}${cid}`),
+          }))
+        : [];
+      const msgReqs = msgStore ? msgs.map((m) => ({ expected: m, req: msgStore.get(m.id) })) : [];
+
+      tx.oncomplete = () => {
+        const readMeta = metaReq.result as ShardedProviderMeta | undefined;
+        if (
+          revReq.result !== guard.next_revision ||
+          !readMeta ||
+          readMeta.version !== 2 ||
+          readMeta.active !== true ||
+          readMeta.revision !== guard.next_revision
+        ) {
+          resolve(false);
+          return;
+        }
+        if (acctReq && !sameSyncCheckpointValue(acctReq.result, accountBundle)) {
+          resolve(false);
+          return;
+        }
+        for (const { upd, req } of updReqs) {
+          const row = req.result as ShardedGroupStateRecord | undefined;
+          if (
+            !row ||
+            row.group_key !== upd.group_key ||
+            row.sha256 !== upd.sha256 ||
+            row.revision !== guard.next_revision ||
+            !sameSyncCheckpointValue(row.bytes, upd.bytes)
+          ) {
+            resolve(false);
+            return;
+          }
+        }
+        for (const { req } of delReqs) {
+          if (req.result !== undefined) {
+            resolve(false);
+            return;
+          }
+        }
+        for (const { expected, req } of cursorReqs) {
+          if (!sameSyncCheckpointValue(req.result, expected)) {
+            resolve(false);
+            return;
+          }
+        }
+        for (const { expected, req } of msgReqs) {
+          if (!sameSyncCheckpointValue(req.result, expected)) {
+            resolve(false);
+            return;
+          }
+        }
+        resolve(true);
+      };
+      tx.onerror = () => reject(tx.error || new Error('Sharded group batch verification aborted'));
+      tx.onabort = () => reject(tx.error || new Error('Sharded group batch verification aborted'));
+    });
+  }
+
+  async saveShardedSyncMetadataCheckpoint(checkpoint: ShardedSyncMetadataCheckpoint): Promise<void> {
+    const submitted = structuredClone(checkpoint);
+    const guard = submitted.provider_write_guard;
+    const db = await this.openDB();
+    const now = Date.now();
+    await new Promise<void>((resolve, reject) => {
+      const tx = db.transaction(STORE_META, 'readwrite');
+      const metaStore = tx.objectStore(STORE_META);
+      let aborted = false;
+      const fail = (err: unknown) => {
+        if (aborted) return;
+        aborted = true;
+        reject(err);
+        try { tx.abort(); } catch { /* already aborted */ }
+      };
+      const revKey = `provider_revision:${submitted.user_id}:${submitted.device_id}`;
+      const shardedKey = shardedProviderMetaKey(submitted.user_id, submitted.device_id);
+      const revReq = metaStore.get(revKey);
+      const metaReq = metaStore.get(shardedKey);
+      let remaining = 2;
+      const onReady = () => {
+        if (aborted || --remaining > 0) return;
+        try {
+          const currentRev = (revReq.result ?? null) as string | null;
+          if (
+            guard.expected_revision !== currentRev ||
+            typeof guard.next_revision !== 'string' ||
+            !guard.next_revision.length ||
+            guard.next_revision === currentRev
+          ) {
+            throw Object.assign(new Error('Provider checkpoint base changed'), { code: 'provider_checkpoint_conflict' });
+          }
+          const shardedMeta = metaReq.result as ShardedProviderMeta | undefined;
+          if (!shardedMeta || shardedMeta.version !== 2 || shardedMeta.active !== true || shardedMeta.revision !== currentRev) {
+            throw Object.assign(new Error('Sharded v2 metadata is behind provider revision'), { code: 'sharded_base_stale' });
+          }
+          metaStore.put({ ...shardedMeta, revision: guard.next_revision, updated_at: now }, shardedKey);
+          metaStore.put(guard.next_revision, revKey);
+          for (const [scopeCid, cursor] of Object.entries(submitted.scope_cursors || {})) {
+            metaStore.put(cursor, `${SCOPE_SYNC_PREFIX}${scopeCid}`);
+          }
+          for (const [cid, snapshots] of Object.entries(submitted.pending_snapshots || {})) {
+            const key = `pending_e2ee_snapshots:${cid}`;
+            if (snapshots.length === 0) metaStore.delete(key);
+            else metaStore.put(snapshots, key);
+          }
+          for (const state of submitted.repair_states || []) {
+            metaStore.put(state, `${CHANNEL_REPAIR_PREFIX}${state.scope_cid}`);
+          }
+        } catch (err) {
+          fail(err);
+        }
+      };
+      revReq.onsuccess = onReady;
+      revReq.onerror = () => fail(revReq.error);
+      metaReq.onsuccess = onReady;
+      metaReq.onerror = () => fail(metaReq.error);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => { if (!aborted) reject(tx.error || new Error('Sharded sync metadata checkpoint aborted')); };
+      tx.onabort = () => { if (!aborted) reject(tx.error || new Error('Sharded sync metadata checkpoint aborted')); };
+    });
+  }
+
+  async verifyShardedSyncMetadataCheckpoint(checkpoint: ShardedSyncMetadataCheckpoint): Promise<boolean> {
+    const submitted = structuredClone(checkpoint);
+    const guard = submitted.provider_write_guard;
+    const db = await this.openDB();
+    return new Promise<boolean>((resolve, reject) => {
+      const tx = db.transaction(STORE_META, 'readonly');
+      const store = tx.objectStore(STORE_META);
+      let matches = true;
+      const compare = (key: string, expected: unknown, absentIsEmpty = false) => {
+        const req = store.get(key);
+        req.onsuccess = () => {
+          try {
+            const actual = absentIsEmpty && req.result === undefined ? [] : req.result;
+            matches = sameSyncCheckpointValue(expected, actual) && matches;
+          } catch (err) {
+            reject(err);
+            tx.abort();
+          }
+        };
+        req.onerror = () => reject(req.error);
+      };
+      compare(`provider_revision:${submitted.user_id}:${submitted.device_id}`, guard.next_revision);
+      const metaReq = store.get(shardedProviderMetaKey(submitted.user_id, submitted.device_id));
+      metaReq.onsuccess = () => {
+        const m = metaReq.result as ShardedProviderMeta | undefined;
+        matches = Boolean(m && m.version === 2 && m.active === true && m.revision === guard.next_revision) && matches;
+      };
+      metaReq.onerror = () => reject(metaReq.error);
+      for (const [cid, cursor] of Object.entries(submitted.scope_cursors || {})) compare(`${SCOPE_SYNC_PREFIX}${cid}`, cursor);
+      for (const [cid, snapshots] of Object.entries(submitted.pending_snapshots || {})) compare(`pending_e2ee_snapshots:${cid}`, snapshots, true);
+      for (const state of submitted.repair_states || []) compare(`${CHANNEL_REPAIR_PREFIX}${state.scope_cid}`, state);
+      tx.oncomplete = () => resolve(matches);
+      tx.onerror = () => reject(tx.error || new Error('Sharded sync metadata verification aborted'));
+      tx.onabort = () => reject(tx.error || new Error('Sharded sync metadata verification aborted'));
+    });
+  }
+
+  /**
+   * Synchronize sharded v2 store after a rare monolithic protocol/account commit
+   * (Welcome / Commit / KeyPackage refill / External Join / Cleanup / Send) at the SAME
+   * `provider_revision` so cold reloads and subsequent sharded batches never diverge.
+   */
+  async syncShardedProviderDelta(userId: string, deviceId: string, delta: ShardedProviderDelta): Promise<boolean> {
+    const db = await this.openDB();
+    const now = Date.now();
+    return new Promise<boolean>((resolve, reject) => {
+      const tx = db.transaction([STORE_META, STORE_MLS_GROUP_STATES], 'readwrite');
+      const metaStore = tx.objectStore(STORE_META);
+      const groupStore = tx.objectStore(STORE_MLS_GROUP_STATES);
+      const revReq = metaStore.get(`provider_revision:${userId}:${deviceId}`);
+      const metaReq = metaStore.get(shardedProviderMetaKey(userId, deviceId));
+      let synced = false;
+      let remaining = 2;
+      const onReady = () => {
+        if (--remaining > 0) return;
+        const currentRev = (revReq.result ?? null) as string | null;
+        if (currentRev !== delta.revision) {
+          synced = false;
+          return;
+        }
+        const prevMeta = metaReq.result as ShardedProviderMeta | undefined;
+        if (delta.account_bundle) {
+          metaStore.put(delta.account_bundle, shardedAccountBundleKey(userId, deviceId));
+        }
+        for (const delKey of delta.deleted_group_keys) {
+          groupStore.delete(shardedGroupStateKey(userId, deviceId, delKey));
+        }
+        for (const upd of delta.updated_groups) {
+          const rec: ShardedGroupStateRecord = {
+            user_id: userId,
+            device_id: deviceId,
+            group_key: upd.group_key,
+            group_id: upd.group_id,
+            ...(upd.cid ? { cid: upd.cid } : {}),
+            bytes: upd.bytes,
+            sha256: upd.sha256,
+            revision: delta.revision,
+            updated_at: now,
+          };
+          groupStore.put(rec, shardedGroupStateKey(userId, deviceId, upd.group_key));
+        }
+        const nextMeta: ShardedProviderMeta = {
+          version: 2,
+          active: true,
+          revision: delta.revision,
+          group_keys: [...delta.all_group_keys],
+          account_sha256: delta.account_sha256,
+          group_sha256s: { ...delta.all_group_sha256s },
+          migrated_at: prevMeta?.migrated_at ?? now,
+          updated_at: now,
+        };
+        metaStore.put(nextMeta, shardedProviderMetaKey(userId, deviceId));
+        synced = true;
+      };
+      revReq.onsuccess = onReady;
+      revReq.onerror = () => reject(revReq.error);
+      metaReq.onsuccess = onReady;
+      metaReq.onerror = () => reject(metaReq.error);
+      tx.oncomplete = () => resolve(synced);
+      tx.onerror = () => reject(tx.error || new Error('Sharded provider delta sync failed'));
+      tx.onabort = () => reject(tx.error || new Error('Sharded provider delta sync aborted'));
+    });
+  }
+
+  /**
+   * Materialize monolithic `provider:${userId}:${deviceId}` at the exact current revision
+   * when a rare recovery/external-join/GI-repair path requires full monolithic `loadMlsReadyBase`.
+   */
+  async materializeMonolithicProviderAtRevision(
+    userId: string,
+    deviceId: string,
+    expectedRevision: string | null,
+    providerBytes: Uint8Array,
+  ): Promise<boolean> {
+    const db = await this.openDB();
+    return new Promise<boolean>((resolve, reject) => {
+      const tx = db.transaction(STORE_META, 'readwrite');
+      const meta = tx.objectStore(STORE_META);
+      const revReq = meta.get(`provider_revision:${userId}:${deviceId}`);
+      let written = false;
+      revReq.onsuccess = () => {
+        const current = (revReq.result ?? null) as string | null;
+        if (current !== expectedRevision) {
+          written = false;
+          return;
+        }
+        meta.put(providerBytes, `provider:${userId}:${deviceId}`);
+        written = true;
+      };
+      revReq.onerror = () => reject(revReq.error);
+      tx.oncomplete = () => resolve(written);
+      tx.onerror = () => reject(tx.error || new Error('Monolithic materialization failed'));
+      tx.onabort = () => reject(tx.error || new Error('Monolithic materialization aborted'));
+    });
+  }
+
+  private _readShardedMlsReadyBase(
+    tx: IDBTransaction,
+    userId: string,
+    deviceId: string,
+    cid: string,
+    groupKey: string,
+    done: (base: ShardedMlsReadyBase) => void,
+  ): void {
+    const meta = tx.objectStore(STORE_META);
+    const groupStore = tx.objectStore(STORE_MLS_GROUP_STATES);
+    const base: ShardedMlsReadyBase = {
+      account_bundle: null,
+      group_bundle: null,
+      group_key: groupKey,
+      sharded_revision: null,
+      revision: null,
+      identity_bytes: null,
+      cleanup: { marker: null, metadata: {}, pending_sends: [] },
+      control: null,
+      ack: null,
+      admission: null,
+      admission_pending: null,
+      admission_paused: null,
+      ready: null,
+      external_join_witness: null,
+    };
+    let remaining = 12;
+    const finish = () => {
+      if (--remaining === 0) done(base);
+    };
+    const acctReq = meta.get(shardedAccountBundleKey(userId, deviceId));
+    acctReq.onsuccess = () => {
+      base.account_bundle = acctReq.result instanceof Uint8Array ? acctReq.result : null;
+      finish();
+    };
+    const groupReq = groupStore.get(shardedGroupStateKey(userId, deviceId, groupKey));
+    groupReq.onsuccess = () => {
+      const row = groupReq.result as ShardedGroupStateRecord | undefined;
+      base.group_bundle = row?.bytes instanceof Uint8Array ? row.bytes : null;
+      finish();
+    };
+    const shardedMetaReq = meta.get(shardedProviderMetaKey(userId, deviceId));
+    shardedMetaReq.onsuccess = () => {
+      const m = shardedMetaReq.result as ShardedProviderMeta | undefined;
+      base.sharded_revision = m && m.version === 2 && m.active === true ? m.revision : null;
+      finish();
+    };
+    for (const [field, store, key] of [
+      ['revision', meta, `provider_revision:${userId}:${deviceId}`],
+      ['identity_bytes', tx.objectStore(STORE_IDENTITY), `${userId}:${deviceId}`],
+      ['control', meta, recoveryControlKey(cid, deviceId)],
+      ['ack', meta, validationAckKey(cid, deviceId)],
+      ['admission', meta, `gi_validation_admission:v1:${encodeURIComponent(deviceId)}:${encodeURIComponent(cid)}`],
+      ['admission_paused', meta, `gi_validation_admission_paused:v1:${encodeURIComponent(deviceId)}:${encodeURIComponent(cid)}`],
+      ['ready', meta, `mls_ready:v1:${encodeURIComponent(deviceId)}:${encodeURIComponent(cid)}`],
+    ] as const) {
+      const request = store.get(key);
+      request.onsuccess = () => {
+        (base as unknown as Record<string, unknown>)[field] = request.result ?? null;
+        if (field === 'admission') {
+          const admission = request.result as GroupInfoValidationAdmission | null;
+          if (admission && typeof admission.cid === 'string' && typeof admission.device_id === 'string') {
+            const index = meta.get(validationAdmissionPendingKey(admission));
+            index.onsuccess = () => {
+              base.admission_pending = index.result || null;
+              finish();
+            };
+          } else {
+            finish();
+          }
+        }
+        finish();
+      };
+    }
+    this._readMlsCleanupState(tx, cid, (value) => {
+      base.cleanup = value;
+      const readinessMeta = value.metadata[`external_join_readiness:${cid}`] as ExternalJoinReadinessState | null;
+      if (readinessMeta?.status === 'joined_external' && tx.objectStoreNames.contains(STORE_WELCOME_HISTORY)) {
+        const witness: import('./types').ShardedExternalJoinWitness = {
+          accepted: null,
+          rejected: null,
+          welcome_primary: {},
+          welcome_pending: {},
+        };
+        let witnessInvalid = false;
+        let wRemaining = 5;
+        const wFinish = () => {
+          if (--wRemaining === 0) {
+            base.external_join_witness = witnessInvalid ? null : witness;
+            finish();
+          }
+        };
+        const history = tx.objectStore(STORE_WELCOME_HISTORY);
+        this._readWelcomeHistoryWork(tx, deviceId, cid, (work) => {
+          witness.welcome_history_work = work;
+          wFinish();
+        });
+        const acceptedReq = meta.get(`${EXTERNAL_RECEIPT_PREFIX}${cid}`);
+        acceptedReq.onsuccess = () => {
+          witness.accepted = acceptedReq.result ?? null;
+          wFinish();
+          const op = witness.accepted?.operation_id || '';
+          if (typeof op !== 'string' || op.length > 128) {
+            witnessInvalid = true;
+            wFinish();
+            return;
+          }
+          const rejectedReq = meta.get(`external_rejection:v1:${encodeURIComponent(cid)}:${op}`);
+          rejectedReq.onsuccess = () => {
+            witness.rejected = rejectedReq.result ?? null;
+            wFinish();
+          };
+        };
+        for (const [field, pendingFlag] of [['welcome_primary', false], ['welcome_pending', true]] as const) {
+          const prefix = externalWelcomePrefix(cid, deviceId, pendingFlag);
+          const cursorReq = meta.openCursor(IDBKeyRange.bound(prefix, prefix + '\uffff'));
+          let count = 0;
+          cursorReq.onsuccess = () => {
+            const cursor = cursorReq.result;
+            if (!cursor) {
+              wFinish();
+              return;
+            }
+            if (++count > 100) {
+              witnessInvalid = true;
+              wFinish();
+              return;
+            }
+            witness[field][String(cursor.key)] = cursor.value;
+            const row = cursor.value;
+            const key = externalWelcomePrefix(cid, deviceId) + String(cursor.key).slice(prefix.length);
+            const retainedReq = history.get(key);
+            wRemaining++;
+            retainedReq.onsuccess = () => {
+              if (
+                retainedReq.result !== undefined &&
+                (pendingFlag ||
+                  !sameSyncCheckpointValue(retainedReq.result, row) ||
+                  !validCompletedWelcome(key, retainedReq.result, userId, deviceId, cid, retainedReq.result?.signing_identity_sha256))
+              ) {
+                witnessInvalid = true;
+              }
+              wFinish();
+            };
+            cursor.continue();
+          };
+        }
+      } else {
+        finish();
+      }
+    }, false);
+  }
+
+  async loadShardedMlsReadyBase(
+    userId: string,
+    deviceId: string,
+    cid: string,
+    groupKey: string,
+  ): Promise<ShardedMlsReadyBase> {
+    if (this.accountId !== userId) throw new Error('Ready account mismatch');
+    const db = await this.openDB();
+    return new Promise((resolve, reject) => {
+      const tx = db.transaction(
+        [STORE_META, STORE_IDENTITY, STORE_GROUPS, STORE_PENDING_SENDS, STORE_MLS_GROUP_STATES, STORE_WELCOME_HISTORY],
+        'readonly',
+      );
+      let base: ShardedMlsReadyBase;
+      this._readShardedMlsReadyBase(tx, userId, deviceId, cid, groupKey, (value) => {
+        base = value;
+      });
+      tx.oncomplete = () => resolve(base);
+      tx.onerror = () => reject(tx.error || new Error('Sharded Ready read failed'));
+      tx.onabort = () => reject(tx.error || new Error('Sharded Ready read aborted'));
+    });
+  }
+
+  async saveShardedMlsReadyCheckpoint(
+    checkpoint: ShardedMlsReadyCheckpoint,
+    assertOwner: () => void,
+  ): Promise<void> {
+    const cp = structuredClone(checkpoint);
+    const marker = cp.expected.cleanup.marker as MlsGroupGenerationMarker | null;
+    if (
+      cp.user_id !== this.accountId ||
+      !cp.provider_observation ||
+      !cp.provider_write_guard ||
+      !cp.expected.account_bundle ||
+      !cp.expected.group_bundle ||
+      !marker ||
+      marker.status !== 'active' ||
+      cp.snapshot.state !== 'ready' ||
+      cp.snapshot.cid !== cp.cid ||
+      cp.snapshot.group_generation !== marker.group_generation ||
+      cp.snapshot.epoch !== marker.current_epoch ||
+      typeof cp.expected.revision !== 'string' ||
+      !cp.expected.revision.length ||
+      cp.provider_write_guard.expected_revision !== cp.expected.revision ||
+      cp.provider_write_guard.next_revision !== cp.expected.revision ||
+      cp.snapshot.provider_revision !== cp.expected.revision
+    ) {
+      throw new Error('Sharded Ready checkpoint binding invalid');
+    }
+    const db = await this.openDB();
+    return new Promise<void>((resolve, reject) => {
+      const tx = db.transaction(
+        [STORE_META, STORE_IDENTITY, STORE_GROUPS, STORE_PENDING_SENDS, STORE_MLS_GROUP_STATES, STORE_WELCOME_HISTORY],
+        'readwrite',
+      );
+      let failure: unknown;
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => { failure ||= tx.error; };
+      tx.onabort = () =>
+        reject(
+          Object.assign(new Error('Sharded Ready checkpoint aborted'), {
+            cause: failure || tx.error,
+            code: (failure as { code?: string })?.code,
+            checkpoint_outcome: 'aborted',
+          }),
+        );
+      this._readShardedMlsReadyBase(tx, cp.user_id, cp.device_id, cp.cid, cp.group_key, (base) => {
+        try {
+          assertOwner();
+          if (!sameSyncCheckpointValue(base, cp.expected)) {
+            const samePrivate =
+              base.revision === cp.expected.revision &&
+              base.sharded_revision === cp.expected.sharded_revision &&
+              sameSyncCheckpointValue(base.account_bundle, cp.expected.account_bundle) &&
+              sameSyncCheckpointValue(base.group_bundle, cp.expected.group_bundle) &&
+              sameSyncCheckpointValue(base.identity_bytes, cp.expected.identity_bytes);
+            throw Object.assign(new Error('Sharded Ready owner/read set conflict'), {
+              code: samePrivate ? 'local_checkpoint_pending' : 'provider_checkpoint_conflict',
+            });
+          }
+          if (cp.admission) {
+            validateValidationAdmission(cp.admission);
+            if (cp.expected.admission) tx.objectStore(STORE_META).delete(validationAdmissionPendingKey(cp.expected.admission));
+            if (cp.admission.outcome === 'pending') {
+              tx.objectStore(STORE_META).put(cp.admission, validationAdmissionPendingKey(cp.admission));
+              tx.objectStore(STORE_META).delete(
+                `gi_validation_admission_paused:v1:${encodeURIComponent(cp.device_id)}:${encodeURIComponent(cp.cid)}`,
+              );
+            }
+            tx.objectStore(STORE_META).put(
+              cp.admission,
+              `gi_validation_admission:v1:${encodeURIComponent(cp.device_id)}:${encodeURIComponent(cp.cid)}`,
+            );
+          }
+          tx.objectStore(STORE_META).put(
+            cp.snapshot,
+            `mls_ready:v1:${encodeURIComponent(cp.device_id)}:${encodeURIComponent(cp.cid)}`,
+          );
+        } catch (err) {
+          failure = err;
+          tx.abort();
+        }
+      });
+    });
+  }
+
+  async verifyShardedMlsReadyCheckpoint(checkpoint: ShardedMlsReadyCheckpoint): Promise<boolean> {
+    const cp = structuredClone(checkpoint);
+    const db = await this.openDB();
+    const wanted: ShardedMlsReadyBase = {
+      ...cp.expected,
+      revision: cp.provider_write_guard.next_revision,
+      ready: cp.snapshot,
+      admission: cp.admission || cp.expected.admission,
+      admission_pending: cp.admission
+        ? cp.admission.outcome === 'pending'
+          ? cp.admission
+          : null
+        : cp.expected.admission_pending,
+      admission_paused: cp.admission?.outcome === 'pending' ? null : cp.expected.admission_paused,
+    };
+    return new Promise<boolean>((resolve, reject) => {
+      const tx = db.transaction(
+        [STORE_META, STORE_IDENTITY, STORE_GROUPS, STORE_PENDING_SENDS, STORE_MLS_GROUP_STATES, STORE_WELCOME_HISTORY],
+        'readonly',
+      );
+      let matches = false;
+      let oldMatches = true;
+      this._readShardedMlsReadyBase(tx, cp.user_id, cp.device_id, cp.cid, cp.group_key, (actual) => {
+        matches = sameSyncCheckpointValue(actual, wanted);
+      });
+      if (cp.admission && cp.expected.admission) {
+        const oldKey = validationAdmissionPendingKey(cp.expected.admission);
+        const q = tx.objectStore(STORE_META).get(oldKey);
+        q.onsuccess = () => {
+          oldMatches = sameSyncCheckpointValue(
+            q.result ?? null,
+            wanted.admission_pending && validationAdmissionPendingKey(wanted.admission_pending) === oldKey
+              ? wanted.admission_pending
+              : null,
+          );
+        };
+      }
+      tx.oncomplete = () => resolve(matches && oldMatches);
+      tx.onabort = () => reject(recoveryControlError('validation_ack_checkpoint_uncertain'));
+      tx.onerror = () => {};
     });
   }
 
@@ -2955,6 +4413,54 @@ export class IndexedDBEncryptionStorage implements EncryptionStorageAdapter {
   }
 
   /** Bounded fair selection only; actual pages capture their own original private/target owner. */
+  private _provePrivateOwner(
+    tx: IDBTransaction,
+    userId: string,
+    deviceId: string,
+    captured: { provider_bytes?: Uint8Array | null; revision: string | null; identity_bytes: Uint8Array; account_sha256?: string },
+    assertOwner: () => void,
+    done: () => void,
+    fail: (error: unknown) => void,
+  ): void {
+    const meta = tx.objectStore(STORE_META);
+    const p = meta.get(`provider:${userId}:${deviceId}`);
+    const r = meta.get(`provider_revision:${userId}:${deviceId}`);
+    const s = meta.get(shardedProviderMetaKey(userId, deviceId));
+    const a = meta.get(shardedAccountBundleKey(userId, deviceId));
+    const i = tx.objectStore(STORE_IDENTITY).get(`${userId}:${deviceId}`);
+    let left = 5;
+    const finish = () => {
+      if (--left) return;
+      try {
+        assertOwner();
+        const rev = (r.result ?? null) as string | null;
+        const revMatches = rev === captured.revision;
+        const idMatches = sameSyncCheckpointValue(i.result, captured.identity_bytes);
+        const shardedMeta = s.result as ShardedProviderMeta | undefined;
+        const shardedActiveAtRev = Boolean(
+          shardedMeta &&
+          shardedMeta.version === 2 &&
+          shardedMeta.active === true &&
+          shardedMeta.revision === rev &&
+          a.result instanceof Uint8Array &&
+          sha256Hex(a.result) === shardedMeta.account_sha256,
+        );
+        const providerMatches = shardedActiveAtRev
+          ? (captured.account_sha256 ? shardedMeta!.account_sha256 === captured.account_sha256 : true)
+          : sameSyncCheckpointValue(p.result, captured.provider_bytes);
+        if (!revMatches || !idMatches || !providerMatches) {
+          throw Object.assign(recoveryControlError('recovery_checkpoint_conflict'), {
+            recovery_owner_conflict: 'provider',
+          });
+        }
+        done();
+      } catch (error) {
+        fail(error);
+      }
+    };
+    p.onsuccess = r.onsuccess = s.onsuccess = a.onsuccess = i.onsuccess = finish;
+  }
+
   async takeWelcomeHistoryWorkPage(user: string, device: string, owner: RecoveryWorkOwner, assertOwner: () => void, now: number): Promise<WelcomeHistoryWorkSelection> {
     const captured = structuredClone(owner), operation = crypto.randomUUID(), prefix = welcomeHistoryWorkPrefix(device), upper = prefix + '\uffff',
       selectionKey = `welcome_retention_selection:v1:${encodeURIComponent(device)}`;
@@ -2966,12 +4472,7 @@ export class IndexedDBEncryptionStorage implements EncryptionStorageAdapter {
     const failure = (cause: unknown, outcome: 'aborted' | 'uncertain') => Object.assign(recoveryControlError((cause as {code?: string})?.code || 'recovery_checkpoint_uncertain'),
       {cause, checkpoint_outcome: outcome, recovery_owner_conflict: (cause as {recovery_owner_conflict?: string})?.recovery_owner_conflict});
     const privateProof = (tx: IDBTransaction, done: () => void, fail: (error: unknown) => void) => {
-      const meta = tx.objectStore(STORE_META), p = meta.get(`provider:${user}:${device}`), r = meta.get(`provider_revision:${user}:${device}`),
-        i = tx.objectStore(STORE_IDENTITY).get(`${user}:${device}`); let left = 3;
-      const ready = () => { if (--left) return; try { assertOwner();
-        if (!sameSyncCheckpointValue(p.result, captured.provider_bytes) || (r.result ?? null) !== captured.revision || !sameSyncCheckpointValue(i.result, captured.identity_bytes))
-          throw Object.assign(recoveryControlError('recovery_checkpoint_conflict'), {recovery_owner_conflict: 'provider'});
-        done(); } catch (error) { fail(error); } }; p.onsuccess = r.onsuccess = i.onsuccess = ready;
+      this._provePrivateOwner(tx, user, device, captured, assertOwner, done, fail);
     };
     await new Promise<void>((resolve, reject) => {
       const tx = db.transaction([STORE_META, STORE_IDENTITY, STORE_GROUPS], 'readwrite'), meta = tx.objectStore(STORE_META); let cause: unknown;
@@ -3346,15 +4847,7 @@ export class IndexedDBEncryptionStorage implements EncryptionStorageAdapter {
       {cause, checkpoint_outcome: outcome, recovery_owner_conflict: (cause as {recovery_owner_conflict?: string})?.recovery_owner_conflict,
         external_candidate_cursor_deferred: (cause as {external_candidate_cursor_deferred?: boolean})?.external_candidate_cursor_deferred});
     const provePrivate = (tx: IDBTransaction, done: () => void, fail: (error: unknown) => void) => {
-      const meta = tx.objectStore(STORE_META), p = meta.get(`provider:${user}:${device}`),
-        r = meta.get(`provider_revision:${user}:${device}`), i = tx.objectStore(STORE_IDENTITY).get(`${user}:${device}`); let left = 3;
-      const finish = () => { if (--left) return; try {
-        assertOwner();
-        if (!sameSyncCheckpointValue(p.result, captured.provider_bytes) || (r.result ?? null) !== captured.revision ||
-            !sameSyncCheckpointValue(i.result, captured.identity_bytes)) throw Object.assign(recoveryControlError('recovery_checkpoint_conflict'), {recovery_owner_conflict: 'provider'});
-        done();
-      } catch (error) { fail(error); } };
-      p.onsuccess = r.onsuccess = i.onsuccess = finish;
+      this._provePrivateOwner(tx, user, device, captured, assertOwner, done, fail);
     };
     await new Promise<void>((resolve, reject) => {
       const tx = db.transaction([STORE_META, STORE_IDENTITY, STORE_GROUPS], 'readwrite'), meta = tx.objectStore(STORE_META); let cause: unknown;
@@ -3891,14 +5384,7 @@ export class IndexedDBEncryptionStorage implements EncryptionStorageAdapter {
         {cause,checkpoint_outcome:outcome,recovery_owner_conflict:(cause as {recovery_owner_conflict?:string})?.recovery_owner_conflict});
     };
     const privateProof=(tx:IDBTransaction,done:()=>void)=>{
-      const meta=tx.objectStore(STORE_META),p=meta.get(`provider:${userId}:${deviceId}`),r=meta.get(`provider_revision:${userId}:${deviceId}`),
-        i=tx.objectStore(STORE_IDENTITY).get(`${userId}:${deviceId}`);let left=3;
-      const finish=()=>{if(--left)return;try{assertOwner();
-        if(!sameSyncCheckpointValue(p.result,captured.provider_bytes) || (r.result??null)!==captured.revision || !sameSyncCheckpointValue(i.result,captured.identity_bytes))
-          throw Object.assign(recoveryControlError('recovery_checkpoint_conflict'),{recovery_owner_conflict:'provider'});
-        done();
-      }catch(error){fail(tx,error);}};
-      p.onsuccess=r.onsuccess=i.onsuccess=finish;
+      this._provePrivateOwner(tx,userId,deviceId,captured,assertOwner,done,error=>fail(tx,error));
     };
     await new Promise<void>((resolve,reject)=>{
       const tx=db.transaction([STORE_META,STORE_IDENTITY],'readwrite'),meta=tx.objectStore(STORE_META);
@@ -3960,17 +5446,9 @@ export class IndexedDBEncryptionStorage implements EncryptionStorageAdapter {
     const limit = lane === 'discovery' ? 200 : 50;
     const witnesses: Array<{key: string; cid: string | null; record: RecoveryWorkDisposition; pausedKey: string | null; paused: unknown}> = [];
     const readPrivate = (tx: IDBTransaction, done: () => void) => {
-      const meta = tx.objectStore(STORE_META), p = meta.get(`provider:${userId}:${deviceId}`),
-        r = meta.get(`provider_revision:${userId}:${deviceId}`), i = tx.objectStore(STORE_IDENTITY).get(`${userId}:${deviceId}`);
-      let left = 3;
-      const finish = () => { if (--left) return;
-        try { assertOwner();
-          if (!sameSyncCheckpointValue(p.result, captured.provider_bytes) || (r.result ?? null) !== captured.revision ||
-              !sameSyncCheckpointValue(i.result, captured.identity_bytes)) throw Object.assign(recoveryControlError('recovery_checkpoint_conflict'), {recovery_owner_conflict: 'provider'});
-          done();
-        } catch (error) { (tx as IDBTransaction & {workFailure?: unknown}).workFailure = error; tx.abort(); }
-      };
-      p.onsuccess = r.onsuccess = i.onsuccess = finish;
+      this._provePrivateOwner(tx, userId, deviceId, captured, assertOwner, done, (error) => {
+        (tx as IDBTransaction & {workFailure?: unknown}).workFailure = error; tx.abort();
+      });
     };
     await new Promise<void>((resolve, reject) => {
       const tx = db.transaction([STORE_META, STORE_IDENTITY, STORE_GROUPS], 'readwrite'), meta = tx.objectStore(STORE_META);

@@ -13,6 +13,28 @@ export const sortChannelsByRecency = (channels: Channel[]): Channel[] =>
     .sort((a, b) => b.time - a.time)
     .map(({channel}) => channel);
 
+const isPendingRawE2eeMessage = (message: any) => {
+  if (!message) return false;
+  if (
+    message.display_type === 'deleted' ||
+    message.type === 'deleted' ||
+    message.type === 'system' ||
+    message.type === 'signal'
+  ) {
+    return false;
+  }
+  const isMls =
+    message.content_type === 'mls' ||
+    (Boolean(message.mls_ciphertext) && message.content_type !== 'standard');
+  if (!isMls) return false;
+  if (message.e2ee_status === 'unavailable') return false;
+  return !(
+    (typeof message.text === 'string' && message.text.length > 0) ||
+    Boolean(message.attachments?.length) ||
+    Boolean(message.sticker_url)
+  );
+};
+
 const getChannelListRevision = (channels: Channel[]) =>
   JSON.stringify(
     channels.map((channel) => {
@@ -34,15 +56,17 @@ const getChannelListRevision = (channels: Channel[]) =>
         lastMessage?.last_event_seq,
         lastMessage?.type,
         lastMessage?.display_type,
+        lastMessage?.content_type,
+        lastMessage?.e2ee_status,
         lastMessage?.status,
         lastMessage?.text,
         lastMessage?.updated_at,
         lastMessage?.deleted_at,
         (channel.state?.topics || []).map((topic) => {
           const current = channel.getClient?.()?.activeChannels?.[topic.cid] || topic;
-          const head = current.state?.latestMessages?.slice(-1)[0];
+          const head = current.state?.latestMessages?.slice(-1)[0] as any;
           return [current.cid, getLastMessageTime(current), head?.id, head?.text,
-            head?.type, head?.display_type, head?.updated_at, head?.deleted_at];
+            head?.type, head?.display_type, head?.content_type, head?.e2ee_status, head?.updated_at, head?.deleted_at];
         }),
       ];
     }),
@@ -116,6 +140,13 @@ export function useChannelListUpdates(
             // silently ignore mark-read errors
           });
         }
+      }
+
+      // Plaintext-First (Option A): do not overwrite or flash the channel list preview
+      // with a raw pending E2EE ciphertext on message.new; wait for e2ee.message_decrypted,
+      // e2ee.post_join_sync, or e2ee.message_terminal_unavailable to publish cleanly.
+      if (isPendingRawE2eeMessage(event.message)) {
+        return;
       }
 
       setChannels((prev) => {
@@ -510,6 +541,7 @@ export function useChannelListUpdates(
     const sub21 = client.on('e2ee.local_messages_loaded', publishCurrentChannels);
     const sub22 = client.on('sync.failed', publishCurrentChannels);
     const sub23 = client.on('e2ee.message_decrypted', publishCurrentChannels);
+    const sub23b = client.on('e2ee.message_terminal_unavailable' as any, publishCurrentChannels);
     const sub24 = client.on('message.updated', publishCurrentChannels);
     const sub25 = client.on('channels.queried', publishCurrentChannels);
     const sub26 = client.on('channel.updated', handleGenericUpdate);
@@ -538,6 +570,7 @@ export function useChannelListUpdates(
       sub21.unsubscribe();
       sub22.unsubscribe();
       sub23.unsubscribe();
+      sub23b.unsubscribe();
       sub24.unsubscribe();
       sub25.unsubscribe();
       sub26.unsubscribe();

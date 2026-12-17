@@ -9,6 +9,25 @@ export function generate_recovery_keypair(provider: Provider): RecoveryKeypair;
 export function unwrap_archive_data_key(provider: Provider, recovery_private_key: Uint8Array, wrapped: HpkeWrappedArchiveDataKey): Uint8Array;
 export function encrypt_archive_blob(provider: Provider, archive_bytes: Uint8Array, aad: ArchiveBlobAad): EncryptedArchiveBlob;
 /**
+ * Validate raw key package bytes without constructing a KeyPackage object.
+ *
+ * Performs full validation: TLS deserialization, signature verification,
+ * protocol version check, lifetime check, init_key ≠ encryption_key.
+ *
+ * # Arguments
+ * * `bytes` - TLS-serialized KeyPackage bytes (from server API)
+ *
+ * # Returns
+ * `true` if the KeyPackage is valid, `false` otherwise.
+ *
+ * # Example
+ * ```javascript
+ * const isValid = validate_key_package_bytes(kpBytes);
+ * if (!isValid) console.warn("Invalid KeyPackage!");
+ * ```
+ */
+export function validate_key_package_bytes(bytes: Uint8Array): boolean;
+/**
  * Initialize the WASM module
  *
  * Call this once at startup to set up panic hooks for better error messages.
@@ -41,6 +60,10 @@ export function greet(): void;
  */
 export function hash_channel_id(project_id: string, user_ids: string[]): string;
 /**
+ * Decrypt and verify an MLS private message using a V2 archive + snapshot.
+ */
+export function decrypt_with_epoch_archive_v2(provider: Provider, archive: Uint8Array, snapshot: Uint8Array, ciphertext: Uint8Array, allow_own_messages: boolean, max_forward_distance: number): ArchivedMessage;
+/**
  * Decrypt sender data using an archived epoch without consuming the message ratchet.
  */
 export function peek_sender_data_from_archive(provider: Provider, archive: Uint8Array, ciphertext: Uint8Array): ArchivedSenderData;
@@ -50,29 +73,6 @@ export function peek_sender_data_from_archive(provider: Provider, archive: Uint8
  * `max_forward_distance` uses `0` as "use archive default".
  */
 export function decrypt_with_epoch_archive(provider: Provider, archive: Uint8Array, ciphertext: Uint8Array, allow_own_messages: boolean, max_forward_distance: number): ArchivedMessage;
-/**
- * Decrypt and verify an MLS private message using a V2 archive + snapshot.
- */
-export function decrypt_with_epoch_archive_v2(provider: Provider, archive: Uint8Array, snapshot: Uint8Array, ciphertext: Uint8Array, allow_own_messages: boolean, max_forward_distance: number): ArchivedMessage;
-/**
- * Validate raw key package bytes without constructing a KeyPackage object.
- *
- * Performs full validation: TLS deserialization, signature verification,
- * protocol version check, lifetime check, init_key ≠ encryption_key.
- *
- * # Arguments
- * * `bytes` - TLS-serialized KeyPackage bytes (from server API)
- *
- * # Returns
- * `true` if the KeyPackage is valid, `false` otherwise.
- *
- * # Example
- * ```javascript
- * const isValid = validate_key_package_bytes(kpBytes);
- * if (!isValid) console.warn("Invalid KeyPackage!");
- * ```
- */
-export function validate_key_package_bytes(bytes: Uint8Array): boolean;
 /**
  * Type of processed message
  */
@@ -241,6 +241,54 @@ export class ArchivedSenderData {
   readonly epoch: bigint;
 }
 /**
+ * Result of a deferred application-only batch decryption.
+ */
+export class BatchDecryptOutput {
+  private constructor();
+  free(): void;
+  /**
+   * Decrypted plaintext bytes for entry `index`.
+   */
+  content_at(index: number): Uint8Array | undefined;
+  /**
+   * Materialize all decrypted prefix entries as a JS array of plain objects:
+   * `{ content: Uint8Array, sender_index: number, epoch: bigint, aad: Uint8Array }`.
+   */
+  to_js_messages(): Array<any>;
+  /**
+   * Sender leaf index for entry `index`.
+   */
+  sender_index_at(index: number): number | undefined;
+  /**
+   * Number of decrypted application messages in the healthy prefix.
+   */
+  len(): number;
+  /**
+   * AAD bytes for entry `index`.
+   */
+  aad_at(index: number): Uint8Array | undefined;
+  /**
+   * MLS epoch for entry `index`.
+   */
+  epoch_at(index: number): bigint | undefined;
+  /**
+   * True if no messages were decrypted.
+   */
+  is_empty(): boolean;
+  /**
+   * Typed `MlsErrorCode` string for the failing message, if any.
+   */
+  readonly error_code: string | undefined;
+  /**
+   * Index of the first failing message, if any.
+   */
+  readonly failed_index: number | undefined;
+  /**
+   * Human-readable error message for the failing message, if any.
+   */
+  readonly error_message: string | undefined;
+}
+/**
  * Bundle containing commit message and optional welcome
  */
 export class CommitBundle {
@@ -307,12 +355,6 @@ export class ExternalJoinResult {
 export class Group {
   private constructor();
   free(): void;
-  /**
-   * Same signature/tree/lifetime checks as production external join, with
-   * explicit policy and no commit build/finalize, storage writes or KP use.
-   * Embedded ratchet tree and external_pub are required by that boundary.
-   */
-  static validate_group_info_with_policy(provider: Provider, identity: Identity, group_info: Uint8Array, allow_expired_tree_leaves: boolean): GroupInfoValidation;
   /**
    * Create a new group (legacy API, uses group_id string directly)
    */
@@ -413,81 +455,6 @@ export class Group {
    */
   static load(provider: Provider, cid: string): Group;
   /**
-   * Export a secret key derived from the group state
-   *
-   * Useful for deriving encryption keys for media streams, etc.
-   */
-  export_key(provider: Provider, label: string, context: Uint8Array, key_length: number): Uint8Array;
-  /**
-   * Check if the group is in operational state
-   *
-   * Returns false if there's a pending commit or the group is inactive
-   */
-  is_operational(): boolean;
-  /**
-   * Get the local member's leaf index
-   */
-  own_leaf_index(): number;
-  /**
-   * Export V2 archive bytes plus canonical member snapshot.
-   */
-  archive_epoch_v2(): ExportedEpochArchiveV2;
-  /**
-   * Export group info for external commits
-   *
-   * # Arguments
-   * * `with_ratchet_tree` - Whether to include the ratchet tree in the group info
-   */
-  export_group_info(provider: Provider, sender: Identity, with_ratchet_tree: boolean): Uint8Array;
-  /**
-   * Get a member by user_id (returns first match)
-   */
-  member_by_user_id(user_id: string): MemberInfo | undefined;
-  /**
-   * Check if there's a pending commit that hasn't been merged
-   */
-  has_pending_commit(): boolean;
-  /**
-   * Get ALL members (leaf nodes) for a given user_id
-   *
-   * A user with N devices will have N entries in the group.
-   * Use this to find all leaf indices for a multi-device user.
-   */
-  members_by_user_id(user_id: string): MemberInfo[];
-  /**
-   * Export the ratchet tree for sharing with new members
-   */
-  export_ratchet_tree(): RatchetTree;
-  /**
-   * Export the current epoch archive for historical message recovery.
-   *
-   * The returned bytes contain MLS secret material. Applications must encrypt
-   * them with their PIN/vault key before uploading or persisting outside the
-   * local device.
-   */
-  archive_current_epoch(): Uint8Array;
-  /**
-   * Get the CID (group_id as string)
-   *
-   * This returns the original cid string used to create the group,
-   * matching the Ermis channel cid format (e.g., "team:channel_abc123")
-   */
-  cid(): string;
-  /**
-   * Get current epoch number
-   *
-   * Epoch increases with each commit
-   */
-  epoch(): bigint;
-  /**
-   * Get all members in the group
-   */
-  members(): MemberInfo[];
-  /**
-   * Get the raw group_id bytes
-   */
-  group_id(): Uint8Array;
-  /**
    * Add members and commit immediately (convenience method)
    *
    * Use this when you want to add members without batching.
@@ -570,6 +537,87 @@ export class Group {
    * All devices are added in a single commit.
    */
   add_user(provider: Provider, sender: Identity, device_key_packages: KeyPackage[]): CommitBundle;
+  /**
+   * Same signature/tree/lifetime checks as production external join, with
+   * explicit policy and no commit build/finalize, storage writes or KP use.
+   * Embedded ratchet tree and external_pub are required by that boundary.
+   */
+  static validate_group_info_with_policy(provider: Provider, identity: Identity, group_info: Uint8Array, allow_expired_tree_leaves: boolean): GroupInfoValidation;
+  /**
+   * Export a secret key derived from the group state
+   *
+   * Useful for deriving encryption keys for media streams, etc.
+   */
+  export_key(provider: Provider, label: string, context: Uint8Array, key_length: number): Uint8Array;
+  /**
+   * Check if the group is in operational state
+   *
+   * Returns false if there's a pending commit or the group is inactive
+   */
+  is_operational(): boolean;
+  /**
+   * Get the local member's leaf index
+   */
+  own_leaf_index(): number;
+  /**
+   * Export V2 archive bytes plus canonical member snapshot.
+   */
+  archive_epoch_v2(): ExportedEpochArchiveV2;
+  /**
+   * Export group info for external commits
+   *
+   * # Arguments
+   * * `with_ratchet_tree` - Whether to include the ratchet tree in the group info
+   */
+  export_group_info(provider: Provider, sender: Identity, with_ratchet_tree: boolean): Uint8Array;
+  /**
+   * Get a member by user_id (returns first match)
+   */
+  member_by_user_id(user_id: string): MemberInfo | undefined;
+  /**
+   * Check if there's a pending commit that hasn't been merged
+   */
+  has_pending_commit(): boolean;
+  /**
+   * Get ALL members (leaf nodes) for a given user_id
+   *
+   * A user with N devices will have N entries in the group.
+   * Use this to find all leaf indices for a multi-device user.
+   */
+  members_by_user_id(user_id: string): MemberInfo[];
+  /**
+   * Export the ratchet tree for sharing with new members
+   */
+  export_ratchet_tree(): RatchetTree;
+  /**
+   * Export the current epoch archive for historical message recovery.
+   *
+   * The returned bytes contain MLS secret material. Applications must encrypt
+   * them with their PIN/vault key before uploading or persisting outside the
+   * local device.
+   */
+  archive_current_epoch(): Uint8Array;
+  /**
+   * Get the CID (group_id as string)
+   *
+   * This returns the original cid string used to create the group,
+   * matching the Ermis channel cid format (e.g., "team:channel_abc123")
+   */
+  cid(): string;
+  /**
+   * Get current epoch number
+   *
+   * Epoch increases with each commit
+   */
+  epoch(): bigint;
+  /**
+   * Get all members in the group
+   */
+  members(): MemberInfo[];
+  /**
+   * Get the raw group_id bytes
+   */
+  group_id(): Uint8Array;
   /**
    * Leave the group by creating a self-remove proposal
    *
@@ -683,6 +731,15 @@ export class Group {
    * Context-verified handshake processing for both live and history lanes.
    */
   process_message_with_context(provider: Provider, msg: Uint8Array, context_json: string, event_id: string, cid: string, group_generation: bigint, event_epoch: bigint, defer_secret_persistence: boolean): ProcessedMessage;
+  /**
+   * Decrypt a contiguous batch of encrypted application messages in RAM without
+   * persisting message secrets after every item. Caller must commit decrypted
+   * plaintexts and persist `group.save_state(provider)` durably before publishing.
+   *
+   * Non-application messages (Commit/Proposal/PublicMessage) are rejected BEFORE
+   * touching MLS state, returning the healthy prefix decrypted so far.
+   */
+  decrypt_application_batch_deferred(provider: Provider, ciphertexts: Array<any>): BatchDecryptOutput;
   /**
    * Set Additional Authenticated Data (AAD) for the next outgoing message
    *
@@ -905,6 +962,33 @@ export class Provider {
    */
   rebase_candidate(base: Uint8Array, candidate: Uint8Array): Provider;
   /**
+   * Delete all storage keys belonging to `group_id`, returning the removed key count.
+   */
+  delete_group_bundle(group_id: Uint8Array): number;
+  /**
+   * Export all 15 group-scoped storage key classes belonging to `group_id`.
+   * Returns `StorageError` if no keys exist for `group_id`.
+   */
+  export_group_bundle(group_id: Uint8Array): Uint8Array;
+  /**
+   * Atomically replace all storage keys scoped to `group_id` with `bundle`.
+   * Rejects corrupt bundles and cross-group or account-key injection.
+   */
+  import_group_bundle(group_id: Uint8Array, bundle: Uint8Array): void;
+  /**
+   * Reconstruct a `Provider` from an account bundle and an array of per-group bundles.
+   */
+  static from_sharded_bundles(account_bundle: Uint8Array, group_bundles: Array<any>): Provider;
+  /**
+   * Export only the 4 account-scoped storage key classes (`KeyPackage`, `Psk`,
+   * `EncryptionKeyPair`, `SignatureKeyPair`) as a deterministic binary bundle.
+   */
+  export_account_bundle(): Uint8Array;
+  /**
+   * List all unique group IDs currently persisted in `MemoryStorage` as `Uint8Array[]`.
+   */
+  list_stored_group_ids(): Array<any>;
+  /**
    * Restore a Provider from previously serialized bytes
    *
    * The crypto provider (RNG) is always fresh; only the key store
@@ -988,12 +1072,31 @@ export type InitInput = RequestInfo | URL | Response | BufferSource | WebAssembl
 
 export interface InitOutput {
   readonly memory: WebAssembly.Memory;
+  readonly __wbg_addmessages_free: (a: number, b: number) => void;
+  readonly __wbg_commitbundle_free: (a: number, b: number) => void;
   readonly __wbg_externaljoinresult_free: (a: number, b: number) => void;
   readonly __wbg_group_free: (a: number, b: number) => void;
-  readonly __wbg_groupinfovalidation_free: (a: number, b: number) => void;
-  readonly __wbg_ratchettree_free: (a: number, b: number) => void;
+  readonly __wbg_mlserror_free: (a: number, b: number) => void;
+  readonly addmessages_commit: (a: number) => any;
+  readonly addmessages_group_info: (a: number) => [number, number];
+  readonly addmessages_proposal: (a: number) => any;
+  readonly addmessages_welcome: (a: number) => any;
+  readonly commitbundle_commit: (a: number) => [number, number];
+  readonly commitbundle_commit_as_uint8array: (a: number) => any;
+  readonly commitbundle_group_info: (a: number) => [number, number];
+  readonly commitbundle_has_welcome: (a: number) => number;
+  readonly commitbundle_welcome: (a: number) => [number, number];
+  readonly commitbundle_welcome_as_uint8array: (a: number) => any;
   readonly externaljoinresult_commit: (a: number) => [number, number];
   readonly externaljoinresult_group: (a: number) => number;
+  readonly group_add_members: (a: number, b: number, c: number, d: number, e: number) => [number, number, number];
+  readonly group_add_user: (a: number, b: number, c: number, d: number, e: number) => [number, number, number];
+  readonly group_clear_pending_commit: (a: number, b: number) => [number, number];
+  readonly group_commit_group_changes: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number) => [number, number, number];
+  readonly group_commit_member_add_with_removals: (a: number, b: number, c: number, d: number, e: number, f: number, g: number) => [number, number, number];
+  readonly group_commit_member_removals: (a: number, b: number, c: number, d: number, e: number) => [number, number, number];
+  readonly group_commit_pending_proposals: (a: number, b: number, c: number) => [number, number, number];
+  readonly group_commit_self_update_with_removals: (a: number, b: number, c: number, d: number, e: number) => [number, number, number];
   readonly group_create_new: (a: number, b: number, c: number, d: number) => number;
   readonly group_create_with_cid: (a: number, b: number, c: number, d: number) => [number, number, number];
   readonly group_delete_state: (a: number, b: number) => [number, number];
@@ -1004,28 +1107,26 @@ export interface InitOutput {
   readonly group_join_with_welcome_typed: (a: number, b: number, c: number, d: number) => [number, number, number];
   readonly group_join_with_welcome_with_policy: (a: number, b: number, c: number, d: number, e: number) => [number, number, number];
   readonly group_load: (a: number, b: number, c: number) => [number, number, number];
+  readonly group_merge_pending_commit: (a: number, b: number) => [number, number];
+  readonly group_propose_and_commit_add: (a: number, b: number, c: number, d: number) => [number, number, number];
+  readonly group_remove_members: (a: number, b: number, c: number, d: number, e: number) => [number, number, number];
+  readonly group_remove_user: (a: number, b: number, c: number, d: number, e: number) => [number, number, number];
+  readonly group_remove_users: (a: number, b: number, c: number, d: number, e: number) => [number, number, number];
   readonly group_save_state: (a: number, b: number) => [number, number];
-  readonly group_validate_group_info_with_policy: (a: number, b: number, c: number, d: number, e: number) => [number, number, number];
-  readonly groupinfovalidation_epoch: (a: number) => bigint;
-  readonly groupinfovalidation_group_id: (a: number) => [number, number];
-  readonly groupinfovalidation_ratchet_tree_sha256: (a: number) => [number, number];
-  readonly ratchettree_from_bytes: (a: number, b: number) => [number, number, number];
-  readonly ratchettree_to_bytes: (a: number) => [number, number];
+  readonly group_self_update: (a: number, b: number, c: number) => [number, number, number];
+  readonly mlserror_code: (a: number) => number;
+  readonly mlserror_code_name: (a: number) => [number, number];
+  readonly mlserror_message: (a: number) => [number, number];
+  readonly mlserror_new: (a: number, b: number, c: number) => number;
   readonly group_create_with_group_id: (a: number, b: number, c: number, d: number) => [number, number, number];
   readonly group_load_with_group_id: (a: number, b: number, c: number) => [number, number, number];
-  readonly __wbg_welcomecandidate_free: (a: number, b: number) => void;
-  readonly provider_rebase_candidate: (a: number, b: number, c: number, d: number, e: number) => [number, number, number];
-  readonly welcomecandidate_activate: (a: number, b: number, c: number, d: number) => [number, number, number];
-  readonly welcomecandidate_cid: (a: number) => [number, number, number, number];
-  readonly welcomecandidate_create: (a: number, b: number, c: number, d: number, e: number) => [number, number, number];
-  readonly welcomecandidate_epoch: (a: number) => [bigint, number, number];
-  readonly welcomecandidate_group_id: (a: number) => [number, number, number, number];
-  readonly welcomecandidate_provider_bytes: (a: number) => [number, number, number, number];
   readonly __wbg_archiveblobaad_free: (a: number, b: number) => void;
   readonly __wbg_archivekeywrapinfo_free: (a: number, b: number) => void;
   readonly __wbg_encryptedarchiveblob_free: (a: number, b: number) => void;
+  readonly __wbg_groupinfovalidation_free: (a: number, b: number) => void;
   readonly __wbg_hpkewrappedarchivedatakey_free: (a: number, b: number) => void;
-  readonly __wbg_provider_free: (a: number, b: number) => void;
+  readonly __wbg_identity_free: (a: number, b: number) => void;
+  readonly __wbg_keypackage_free: (a: number, b: number) => void;
   readonly __wbg_recoverykeypair_free: (a: number, b: number) => void;
   readonly __wbg_wrappedrecoverykey_free: (a: number, b: number) => void;
   readonly archiveblobaad_forGeneration: (a: number, b: number, c: bigint, d: bigint, e: number, f: number, g: number, h: number, i: number, j: number) => number;
@@ -1041,117 +1142,16 @@ export interface InitOutput {
   readonly encryptedarchiveblob_ciphertext: (a: number) => [number, number];
   readonly encryptedarchiveblob_nonce: (a: number) => [number, number];
   readonly generate_recovery_keypair: (a: number) => [number, number, number];
-  readonly hash_channel_id: (a: number, b: number, c: number, d: number) => [number, number];
+  readonly group_validate_group_info_with_policy: (a: number, b: number, c: number, d: number, e: number) => [number, number, number];
+  readonly groupinfovalidation_epoch: (a: number) => bigint;
+  readonly groupinfovalidation_group_id: (a: number) => [number, number];
+  readonly groupinfovalidation_ratchet_tree_sha256: (a: number) => [number, number];
   readonly hpkewrappedarchivedatakey_ciphersuite: (a: number) => number;
   readonly hpkewrappedarchivedatakey_ciphertext: (a: number) => [number, number];
   readonly hpkewrappedarchivedatakey_from_bytes: (a: number, b: number) => [number, number, number];
   readonly hpkewrappedarchivedatakey_hpke_info: (a: number) => [number, number];
   readonly hpkewrappedarchivedatakey_kem_output: (a: number) => [number, number];
   readonly hpkewrappedarchivedatakey_to_bytes: (a: number) => [number, number, number, number];
-  readonly provider_from_bytes: (a: number, b: number) => [number, number, number];
-  readonly provider_new: () => number;
-  readonly provider_to_bytes: (a: number) => [number, number, number, number];
-  readonly recoverykeypair_key_id: (a: number) => [number, number];
-  readonly recoverykeypair_private_key: (a: number) => [number, number];
-  readonly recoverykeypair_public_key: (a: number) => [number, number];
-  readonly unwrap_archive_data_key: (a: number, b: number, c: number, d: number) => [number, number, number, number];
-  readonly unwrap_archive_data_key_from_parts: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number) => [number, number, number, number];
-  readonly unwrap_recovery_private_key: (a: number, b: number, c: number, d: number) => [number, number, number, number];
-  readonly wrap_archive_data_key: (a: number, b: number, c: number, d: number, e: number, f: number) => [number, number, number];
-  readonly wrap_recovery_private_key: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number, k: number) => [number, number, number];
-  readonly wrappedrecoverykey_ciphersuite: (a: number) => number;
-  readonly wrappedrecoverykey_from_bytes: (a: number, b: number) => [number, number, number];
-  readonly wrappedrecoverykey_key_id: (a: number) => [number, number];
-  readonly wrappedrecoverykey_public_key: (a: number) => [number, number];
-  readonly wrappedrecoverykey_to_bytes: (a: number) => [number, number, number, number];
-  readonly init: () => void;
-  readonly recoverykeypair_ciphersuite: (a: number) => number;
-  readonly greet: () => void;
-  readonly __wbg_mlserror_free: (a: number, b: number) => void;
-  readonly mlserror_code: (a: number) => number;
-  readonly mlserror_code_name: (a: number) => [number, number];
-  readonly mlserror_message: (a: number) => [number, number];
-  readonly mlserror_new: (a: number, b: number, c: number) => number;
-  readonly __wbg_addmessages_free: (a: number, b: number) => void;
-  readonly __wbg_archivedmessage_free: (a: number, b: number) => void;
-  readonly __wbg_archivedsenderdata_free: (a: number, b: number) => void;
-  readonly __wbg_commitbundle_free: (a: number, b: number) => void;
-  readonly __wbg_exportedepocharchivev2_free: (a: number, b: number) => void;
-  readonly __wbg_identity_free: (a: number, b: number) => void;
-  readonly __wbg_keypackage_free: (a: number, b: number) => void;
-  readonly __wbg_memberinfo_free: (a: number, b: number) => void;
-  readonly __wbg_processedmessage_free: (a: number, b: number) => void;
-  readonly __wbg_proposalmessage_free: (a: number, b: number) => void;
-  readonly addmessages_commit: (a: number) => any;
-  readonly addmessages_group_info: (a: number) => [number, number];
-  readonly addmessages_proposal: (a: number) => any;
-  readonly addmessages_welcome: (a: number) => any;
-  readonly archivedmessage_aad: (a: number) => [number, number];
-  readonly archivedmessage_content: (a: number) => [number, number];
-  readonly archivedmessage_epoch: (a: number) => bigint;
-  readonly archivedmessage_generation: (a: number) => number;
-  readonly archivedmessage_own_message: (a: number) => number;
-  readonly archivedmessage_sender_index: (a: number) => number;
-  readonly archivedsenderdata_content_type: (a: number) => [number, number];
-  readonly archivedsenderdata_generation: (a: number) => number;
-  readonly archivedsenderdata_own_message: (a: number) => number;
-  readonly archivedsenderdata_sender_index: (a: number) => number;
-  readonly commitbundle_commit: (a: number) => [number, number];
-  readonly commitbundle_commit_as_uint8array: (a: number) => any;
-  readonly commitbundle_group_info: (a: number) => [number, number];
-  readonly commitbundle_has_welcome: (a: number) => number;
-  readonly commitbundle_welcome: (a: number) => [number, number];
-  readonly commitbundle_welcome_as_uint8array: (a: number) => any;
-  readonly decrypt_with_epoch_archive: (a: number, b: number, c: number, d: number, e: number, f: number, g: number) => [number, number, number];
-  readonly decrypt_with_epoch_archive_v2: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number) => [number, number, number];
-  readonly exportedepocharchivev2_archive_bytes: (a: number) => [number, number];
-  readonly exportedepocharchivev2_snapshot_bytes: (a: number) => [number, number];
-  readonly exportedepocharchivev2_snapshot_hash: (a: number) => [number, number];
-  readonly group_add_members: (a: number, b: number, c: number, d: number, e: number) => [number, number, number];
-  readonly group_add_user: (a: number, b: number, c: number, d: number, e: number) => [number, number, number];
-  readonly group_archive_current_epoch: (a: number) => [number, number, number, number];
-  readonly group_archive_epoch_v2: (a: number) => [number, number, number];
-  readonly group_cid: (a: number) => [number, number, number, number];
-  readonly group_clear_pending_commit: (a: number, b: number) => [number, number];
-  readonly group_clear_pending_proposals: (a: number, b: number) => [number, number];
-  readonly group_commit_group_changes: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number) => [number, number, number];
-  readonly group_commit_member_add_with_removals: (a: number, b: number, c: number, d: number, e: number, f: number, g: number) => [number, number, number];
-  readonly group_commit_member_removals: (a: number, b: number, c: number, d: number, e: number) => [number, number, number];
-  readonly group_commit_pending_proposals: (a: number, b: number, c: number) => [number, number, number];
-  readonly group_commit_self_update_with_removals: (a: number, b: number, c: number, d: number, e: number) => [number, number, number];
-  readonly group_create_message: (a: number, b: number, c: number, d: number, e: number) => [number, number, number, number];
-  readonly group_create_message_with_aad: (a: number, b: number, c: number, d: number, e: number, f: number, g: number) => [number, number, number, number];
-  readonly group_epoch: (a: number) => bigint;
-  readonly group_export_group_info: (a: number, b: number, c: number, d: number) => [number, number, number, number];
-  readonly group_export_key: (a: number, b: number, c: number, d: number, e: number, f: number, g: number) => [number, number, number, number];
-  readonly group_export_ratchet_tree: (a: number) => number;
-  readonly group_group_id: (a: number) => [number, number];
-  readonly group_has_pending_commit: (a: number) => number;
-  readonly group_is_operational: (a: number) => number;
-  readonly group_leave_group: (a: number, b: number, c: number) => [number, number, number, number];
-  readonly group_member_by_user_id: (a: number, b: number, c: number) => number;
-  readonly group_members: (a: number) => [number, number];
-  readonly group_members_by_user_id: (a: number, b: number, c: number) => [number, number];
-  readonly group_merge_pending_commit: (a: number, b: number) => [number, number];
-  readonly group_own_leaf_index: (a: number) => number;
-  readonly group_pending_proposals_count: (a: number) => number;
-  readonly group_process_application_message: (a: number, b: number, c: number, d: number, e: number, f: number) => [number, number, number];
-  readonly group_process_message: (a: number, b: number, c: number, d: number) => [number, number, number];
-  readonly group_process_message_at: (a: number, b: number, c: number, d: number, e: bigint) => [number, number, number];
-  readonly group_process_message_raw: (a: number, b: number, c: number, d: number) => [number, number, number, number];
-  readonly group_process_message_with_context: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number, k: bigint, l: bigint, m: number) => [number, number, number];
-  readonly group_propose_add_member: (a: number, b: number, c: number, d: number) => [number, number, number];
-  readonly group_propose_add_user: (a: number, b: number, c: number, d: number, e: number) => [number, number, number, number];
-  readonly group_propose_and_commit_add: (a: number, b: number, c: number, d: number) => [number, number, number];
-  readonly group_propose_remove_member: (a: number, b: number, c: number, d: number) => [number, number, number];
-  readonly group_propose_remove_member_by_user_id: (a: number, b: number, c: number, d: number, e: number) => [number, number, number];
-  readonly group_propose_remove_user: (a: number, b: number, c: number, d: number, e: number) => [number, number, number, number];
-  readonly group_propose_self_update: (a: number, b: number, c: number) => [number, number, number];
-  readonly group_remove_members: (a: number, b: number, c: number, d: number, e: number) => [number, number, number];
-  readonly group_remove_user: (a: number, b: number, c: number, d: number, e: number) => [number, number, number];
-  readonly group_remove_users: (a: number, b: number, c: number, d: number, e: number) => [number, number, number];
-  readonly group_self_update: (a: number, b: number, c: number) => [number, number, number];
-  readonly group_set_aad: (a: number, b: number, c: number) => void;
   readonly identity_device_registration_signature: (a: number, b: number, c: number, d: number, e: number, f: bigint) => [number, number, number, number];
   readonly identity_from_bytes: (a: number, b: number, c: number) => [number, number, number];
   readonly identity_key_package: (a: number, b: number) => [number, number, number];
@@ -1167,6 +1167,107 @@ export interface InitOutput {
   readonly keypackage_from_bytes: (a: number, b: number) => [number, number, number];
   readonly keypackage_hash_ref: (a: number, b: number) => [number, number, number, number];
   readonly keypackage_to_bytes: (a: number) => [number, number, number, number];
+  readonly recoverykeypair_key_id: (a: number) => [number, number];
+  readonly recoverykeypair_private_key: (a: number) => [number, number];
+  readonly recoverykeypair_public_key: (a: number) => [number, number];
+  readonly unwrap_archive_data_key: (a: number, b: number, c: number, d: number) => [number, number, number, number];
+  readonly unwrap_archive_data_key_from_parts: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number) => [number, number, number, number];
+  readonly unwrap_recovery_private_key: (a: number, b: number, c: number, d: number) => [number, number, number, number];
+  readonly validate_key_package_bytes: (a: number, b: number) => number;
+  readonly wrap_archive_data_key: (a: number, b: number, c: number, d: number, e: number, f: number) => [number, number, number];
+  readonly wrap_recovery_private_key: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number, k: number) => [number, number, number];
+  readonly wrappedrecoverykey_ciphersuite: (a: number) => number;
+  readonly wrappedrecoverykey_from_bytes: (a: number, b: number) => [number, number, number];
+  readonly wrappedrecoverykey_key_id: (a: number) => [number, number];
+  readonly wrappedrecoverykey_public_key: (a: number) => [number, number];
+  readonly wrappedrecoverykey_to_bytes: (a: number) => [number, number, number, number];
+  readonly recoverykeypair_ciphersuite: (a: number) => number;
+  readonly __wbg_welcomecandidate_free: (a: number, b: number) => void;
+  readonly provider_rebase_candidate: (a: number, b: number, c: number, d: number, e: number) => [number, number, number];
+  readonly welcomecandidate_activate: (a: number, b: number, c: number, d: number) => [number, number, number];
+  readonly welcomecandidate_cid: (a: number) => [number, number, number, number];
+  readonly welcomecandidate_create: (a: number, b: number, c: number, d: number, e: number) => [number, number, number];
+  readonly welcomecandidate_epoch: (a: number) => [bigint, number, number];
+  readonly welcomecandidate_group_id: (a: number) => [number, number, number, number];
+  readonly welcomecandidate_provider_bytes: (a: number) => [number, number, number, number];
+  readonly __wbg_provider_free: (a: number, b: number) => void;
+  readonly hash_channel_id: (a: number, b: number, c: number, d: number) => [number, number];
+  readonly provider_delete_group_bundle: (a: number, b: number, c: number) => [number, number, number];
+  readonly provider_export_account_bundle: (a: number) => [number, number, number, number];
+  readonly provider_export_group_bundle: (a: number, b: number, c: number) => [number, number, number, number];
+  readonly provider_from_bytes: (a: number, b: number) => [number, number, number];
+  readonly provider_from_sharded_bundles: (a: number, b: number, c: any) => [number, number, number];
+  readonly provider_import_group_bundle: (a: number, b: number, c: number, d: number, e: number) => [number, number];
+  readonly provider_list_stored_group_ids: (a: number) => [number, number, number];
+  readonly provider_new: () => number;
+  readonly provider_to_bytes: (a: number) => [number, number, number, number];
+  readonly init: () => void;
+  readonly greet: () => void;
+  readonly __wbg_archivedmessage_free: (a: number, b: number) => void;
+  readonly __wbg_archivedsenderdata_free: (a: number, b: number) => void;
+  readonly __wbg_batchdecryptoutput_free: (a: number, b: number) => void;
+  readonly __wbg_exportedepocharchivev2_free: (a: number, b: number) => void;
+  readonly __wbg_memberinfo_free: (a: number, b: number) => void;
+  readonly __wbg_processedmessage_free: (a: number, b: number) => void;
+  readonly __wbg_proposalmessage_free: (a: number, b: number) => void;
+  readonly __wbg_ratchettree_free: (a: number, b: number) => void;
+  readonly archivedmessage_aad: (a: number) => [number, number];
+  readonly archivedmessage_content: (a: number) => [number, number];
+  readonly archivedmessage_epoch: (a: number) => bigint;
+  readonly archivedmessage_generation: (a: number) => number;
+  readonly archivedmessage_own_message: (a: number) => number;
+  readonly archivedmessage_sender_index: (a: number) => number;
+  readonly archivedsenderdata_content_type: (a: number) => [number, number];
+  readonly archivedsenderdata_generation: (a: number) => number;
+  readonly archivedsenderdata_own_message: (a: number) => number;
+  readonly archivedsenderdata_sender_index: (a: number) => number;
+  readonly batchdecryptoutput_aad_at: (a: number, b: number) => [number, number];
+  readonly batchdecryptoutput_content_at: (a: number, b: number) => [number, number];
+  readonly batchdecryptoutput_epoch_at: (a: number, b: number) => [number, bigint];
+  readonly batchdecryptoutput_error_code: (a: number) => [number, number];
+  readonly batchdecryptoutput_error_message: (a: number) => [number, number];
+  readonly batchdecryptoutput_failed_index: (a: number) => number;
+  readonly batchdecryptoutput_is_empty: (a: number) => number;
+  readonly batchdecryptoutput_len: (a: number) => number;
+  readonly batchdecryptoutput_sender_index_at: (a: number, b: number) => number;
+  readonly batchdecryptoutput_to_js_messages: (a: number) => [number, number, number];
+  readonly decrypt_with_epoch_archive: (a: number, b: number, c: number, d: number, e: number, f: number, g: number) => [number, number, number];
+  readonly decrypt_with_epoch_archive_v2: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number) => [number, number, number];
+  readonly exportedepocharchivev2_archive_bytes: (a: number) => [number, number];
+  readonly exportedepocharchivev2_snapshot_bytes: (a: number) => [number, number];
+  readonly exportedepocharchivev2_snapshot_hash: (a: number) => [number, number];
+  readonly group_archive_current_epoch: (a: number) => [number, number, number, number];
+  readonly group_archive_epoch_v2: (a: number) => [number, number, number];
+  readonly group_cid: (a: number) => [number, number, number, number];
+  readonly group_clear_pending_proposals: (a: number, b: number) => [number, number];
+  readonly group_create_message: (a: number, b: number, c: number, d: number, e: number) => [number, number, number, number];
+  readonly group_create_message_with_aad: (a: number, b: number, c: number, d: number, e: number, f: number, g: number) => [number, number, number, number];
+  readonly group_decrypt_application_batch_deferred: (a: number, b: number, c: any) => [number, number, number];
+  readonly group_epoch: (a: number) => bigint;
+  readonly group_export_group_info: (a: number, b: number, c: number, d: number) => [number, number, number, number];
+  readonly group_export_key: (a: number, b: number, c: number, d: number, e: number, f: number, g: number) => [number, number, number, number];
+  readonly group_export_ratchet_tree: (a: number) => number;
+  readonly group_group_id: (a: number) => [number, number];
+  readonly group_has_pending_commit: (a: number) => number;
+  readonly group_is_operational: (a: number) => number;
+  readonly group_leave_group: (a: number, b: number, c: number) => [number, number, number, number];
+  readonly group_member_by_user_id: (a: number, b: number, c: number) => number;
+  readonly group_members: (a: number) => [number, number];
+  readonly group_members_by_user_id: (a: number, b: number, c: number) => [number, number];
+  readonly group_own_leaf_index: (a: number) => number;
+  readonly group_pending_proposals_count: (a: number) => number;
+  readonly group_process_application_message: (a: number, b: number, c: number, d: number, e: number, f: number) => [number, number, number];
+  readonly group_process_message: (a: number, b: number, c: number, d: number) => [number, number, number];
+  readonly group_process_message_at: (a: number, b: number, c: number, d: number, e: bigint) => [number, number, number];
+  readonly group_process_message_raw: (a: number, b: number, c: number, d: number) => [number, number, number, number];
+  readonly group_process_message_with_context: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number, k: bigint, l: bigint, m: number) => [number, number, number];
+  readonly group_propose_add_member: (a: number, b: number, c: number, d: number) => [number, number, number];
+  readonly group_propose_add_user: (a: number, b: number, c: number, d: number, e: number) => [number, number, number, number];
+  readonly group_propose_remove_member: (a: number, b: number, c: number, d: number) => [number, number, number];
+  readonly group_propose_remove_member_by_user_id: (a: number, b: number, c: number, d: number, e: number) => [number, number, number];
+  readonly group_propose_remove_user: (a: number, b: number, c: number, d: number, e: number) => [number, number, number, number];
+  readonly group_propose_self_update: (a: number, b: number, c: number) => [number, number, number];
+  readonly group_set_aad: (a: number, b: number, c: number) => void;
   readonly memberinfo_encryption_key: (a: number) => [number, number];
   readonly memberinfo_index: (a: number) => number;
   readonly memberinfo_signature_key: (a: number) => [number, number];
@@ -1181,7 +1282,8 @@ export interface InitOutput {
   readonly proposalmessage_bytes: (a: number) => [number, number];
   readonly proposalmessage_bytes_as_uint8array: (a: number) => any;
   readonly proposalmessage_proposal_ref: (a: number) => [number, number];
-  readonly validate_key_package_bytes: (a: number, b: number) => number;
+  readonly ratchettree_from_bytes: (a: number, b: number) => [number, number, number];
+  readonly ratchettree_to_bytes: (a: number) => [number, number];
   readonly archivedsenderdata_epoch: (a: number) => bigint;
   readonly processedmessage_epoch: (a: number) => bigint;
   readonly processedmessage_sender_index: (a: number) => number;

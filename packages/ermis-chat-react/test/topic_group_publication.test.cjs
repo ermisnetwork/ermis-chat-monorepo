@@ -14,7 +14,7 @@ function mount(){
  return{parent,topic,client,render,emit(type,cid){for(const key of ['*:'+type,cid+':'+type])for(const fn of listeners.get(key)||[])fn({type,cid})}};
 }
 for(const event of ['sync.completed','sync.failed','e2ee.sync_state','message.updated'])test(event+' publishes already-decrypted topic state into a memoized group preview',()=>{
- const h=mount();assert.equal(h.render().latestMessagePreview.text,'Encrypted message');
+ const h=mount();assert.equal(h.render().latestMessagePreview.text,'parent');
  h.topic.state.latestMessages[0]={...h.topic.state.latestMessages[0],text:'authenticated fixture'};h.emit(event,h.topic.cid);
  assert.equal(h.render().latestMessagePreview.text,'authenticated fixture');
 });

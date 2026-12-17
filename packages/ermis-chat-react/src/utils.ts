@@ -398,20 +398,46 @@ export function getLastMessagePreview(
   // instead of flashing "This message was deleted".
   const messages = channel.state?.latestMessages;
   if (!messages || messages.length === 0) return {
-    text: channel.data?.mls_enabled ? options?.encryptedMessageLabel ?? 'Tin nhắn được mã hoá' : '',
+    text: '',
     user: '',
+  };
+
+  const isPendingRawEncrypted = (msg: any) => {
+    if (!msg || isDeletedDisplayMessage(msg)) return false;
+    const type = msg.type || 'regular';
+    if (type === 'system' || type === 'signal' || type === 'sticker' || msg.sticker_url) return false;
+    const isEncryptedMsg =
+      msg.content_type === 'mls' || (Boolean(msg.mls_ciphertext) && msg.content_type !== 'standard');
+    if (!isEncryptedMsg) return false;
+    if (msg.e2ee_status === 'unavailable' || msg.e2ee_status === 'failed') return false;
+    const hasText = typeof msg.text === 'string' && msg.text.length > 0;
+    const hasAttachments = Array.isArray(msg.attachments) && msg.attachments.length > 0;
+    return !hasText && !hasAttachments;
   };
 
   let lastMsg: (typeof messages)[number] | undefined;
   for (let i = messages.length - 1; i >= 0; i--) {
-    if (!isDeletedDisplayMessage(messages[i])) {
+    if (!isDeletedDisplayMessage(messages[i]) && !isPendingRawEncrypted(messages[i])) {
       lastMsg = messages[i];
       break;
     }
   }
-  // If every message is deleted, fall back to the most recent one so we still
-  // show *something* (the deleted label) rather than a blank row.
-  if (!lastMsg) lastMsg = messages[messages.length - 1];
+  // Option A: If every non-deleted message in latestMessages is a pending undecrypted
+  // ciphertext (no prior decrypted, system, or terminal-unavailable message exists),
+  // suppress the transient "Encrypted message" preview in the sidebar while preserving timestamp.
+  if (!lastMsg) {
+    let latestNonDeleted: (typeof messages)[number] | undefined;
+    for (let i = messages.length - 1; i >= 0; i--) {
+      if (!isDeletedDisplayMessage(messages[i])) {
+        latestNonDeleted = messages[i];
+        break;
+      }
+    }
+    if (latestNonDeleted && isPendingRawEncrypted(latestNonDeleted)) {
+      return { text: '', user: '', timestamp: latestNonDeleted.created_at };
+    }
+    lastMsg = latestNonDeleted || messages[messages.length - 1];
+  }
 
   const timestamp = lastMsg.created_at;
 
@@ -484,10 +510,12 @@ export function getLastMessagePreview(
     }
   }
   if (!displayText && isEncrypted) {
-    displayText =
-      (lastMsg as any).e2ee_status === 'failed'
-        ? (options?.encryptedMessageUnavailableLabel || 'Encrypted message unavailable')
-        : (options?.encryptedMessageLabel || 'Encrypted message');
+    const e2eeStatus = (lastMsg as any).e2ee_status;
+    if (e2eeStatus === 'failed' || e2eeStatus === 'unavailable') {
+      displayText = options?.encryptedMessageUnavailableLabel || 'Encrypted message unavailable';
+    } else {
+      return { text: '', user: '', timestamp };
+    }
   }
 
   // Format mentions if necessary

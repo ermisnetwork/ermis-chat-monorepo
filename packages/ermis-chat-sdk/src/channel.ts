@@ -2432,9 +2432,11 @@ export class Channel<ErmisChatGenerics extends ExtendableGenerics = DefaultGener
         const hasEncrypted = latest.some((m: any) => Boolean(m?.mls_ciphertext));
         if (!hasEncrypted || typeof topic._hydrateE2eeMessagesFromLocalCache !== 'function') return;
         const hydrated = await topic._hydrateE2eeMessagesFromLocalCache(latest, topic.data, false, false);
+        const latestById = new Map<string, any>(latest.map((m: any) => [m?.id, m]));
         let changed = false;
         for (let i = 0; i < hydrated.length; i++) {
-          if (hydrated[i]?.content_type === 'standard' && latest[i]?.content_type !== 'standard') {
+          const prev = latestById.get(hydrated[i]?.id);
+          if (hydrated[i]?.content_type === 'standard' && prev?.content_type !== 'standard') {
             changed = true;
             break;
           }
@@ -2604,6 +2606,7 @@ export class Channel<ErmisChatGenerics extends ExtendableGenerics = DefaultGener
     }
 
     const combined = { ...options };
+    this.getClient().encryptionManager?.setActiveScope?.(this.cid);
     const state = await this.query(combined, 'latest');
     this.initialized = true;
     // Ensure all members' user info are loaded in state.users
@@ -2764,6 +2767,9 @@ export class Channel<ErmisChatGenerics extends ExtendableGenerics = DefaultGener
     }
 
     this._seedE2eeStateFromLocalCache(options, messageSetToAddToIfDoesNotExist);
+    if (!this._isWindowedQueryOptions(options) && messageSetToAddToIfDoesNotExist !== 'new') {
+      this.getClient().encryptionManager?.setActiveScope?.(this.cid);
+    }
 
     // Pagination belongs to the requested timeline page on encrypted and standard
     // channels alike. Creation artifacts remain fenced separately by _queryDataPayload.
@@ -2833,7 +2839,31 @@ export class Channel<ErmisChatGenerics extends ExtendableGenerics = DefaultGener
     state.pinned_messages = state.pinned_messages ? enrichWithUserInfo(state.pinned_messages, users) : [];
     state.read = enrichWithUserInfo(state.read || [], users);
     state.channel.is_pinned = state.is_pinned || false;
-    state.messages = await this._hydrateE2eeMessagesFromLocalCache(state.messages, state.channel, true, showHistoryProgress);
+    const isLatestPageQuery = !this._isWindowedQueryOptions(options) && messageSetToAddToIfDoesNotExist !== 'new';
+    const hydratedMessagesResult = await this._hydrateE2eeMessagesFromLocalCacheWithMeta(
+      state.messages,
+      state.channel,
+      true,
+      showHistoryProgress,
+    );
+    let preserveLocalTimeline = false;
+    if (isLatestPageQuery && hydratedMessagesResult.pendingCount > 0) {
+      preserveLocalTimeline = true;
+      if (hydratedMessagesResult.messages.length === 0) {
+        const existingDecrypted = (this.state.latestMessages || []).filter(
+          (m: any) => !this._isPendingRawE2eeMessage(m),
+        );
+        if (existingDecrypted.length > 0) {
+          state.messages = existingDecrypted as unknown as MessageResponse<ErmisChatGenerics>[];
+        } else {
+          state.messages = hydratedMessagesResult.messages;
+        }
+      } else {
+        state.messages = hydratedMessagesResult.messages;
+      }
+    } else {
+      state.messages = hydratedMessagesResult.messages;
+    }
     state.pinned_messages = await this._hydrateE2eeMessagesFromLocalCache(state.pinned_messages || [], state.channel);
 
     // Process topics for team channels
@@ -2874,7 +2904,7 @@ export class Channel<ErmisChatGenerics extends ExtendableGenerics = DefaultGener
 
     // add any messages to our channel state
     this.getClient().encryptionManager?.observeChannelE2ee?.(state.channel.e2ee,true);
-    const { messageSet } = this._initializeState(state, messageSetToAddToIfDoesNotExist);
+    const { messageSet } = this._initializeState(state, messageSetToAddToIfDoesNotExist, undefined, preserveLocalTimeline);
 
     const areCapabilitiesChanged =
       [...(state.channel.own_capabilities || [])].sort().join() !==
@@ -3927,7 +3957,10 @@ export class Channel<ErmisChatGenerics extends ExtendableGenerics = DefaultGener
               event.message.device_id === encryptionMgr.deviceId);
 
           if (this.state.isUpToDate || isThreadMessage) {
-            if (!(isEncryptionMessage && isOwnDeviceMessage)) {
+            if (isEncryptionMessage && !isOwnDeviceMessage && encryptionMgr?.initialized) {
+              // Plaintext-First (Option A): never insert raw ciphertext into ChannelState.
+              // Decrypted plaintext is pushed directly after atomic IDB commit below.
+            } else if (!(isEncryptionMessage && isOwnDeviceMessage)) {
               channelState.addMessageSorted(event.message, ownMessage);
             } else {
               let existingLocalMsg = channelState.findMessage(event.message.id);
@@ -4006,24 +4039,24 @@ export class Channel<ErmisChatGenerics extends ExtendableGenerics = DefaultGener
                     ...event.message,
                     ...result,
                     content_type: 'standard',
+                    e2ee_status: undefined,
+                    mls_ciphertext: undefined,
                   };
-                  channelState.addMessageSorted(decryptedMessage as any, false, false);
+                  channelState.addMessageSorted(
+                    decryptedMessage as any,
+                    false,
+                    this.state.isUpToDate || isThreadMessage,
+                    'latest',
+                  );
                   this.getClient().dispatchEvent({
                     type: 'e2ee.message_decrypted' as any,
                     message: decryptedMessage,
                     cid: this.cid,
                   } as any);
-                } else {
-                  this.getClient().dispatchEvent({
-                    type: 'e2ee.message_decrypted' as any,
-                    message: {
-                      id: event.message!.id,
-                      e2ee_status: 'failed',
-                      text: '',
-                    },
-                    cid: this.cid,
-                  } as any);
                 }
+                // Option A: when processE2eeMessage returns null (Gap Gate hold, Commit wait,
+                // post-connect sync deferral), do NOT dispatch e2ee_status: 'failed'.
+                // Confirmed terminal failures emit `e2ee.message_terminal_unavailable` directly.
               })
               .catch((err: unknown) => {
                 this.getClient().logger('error', '[E2EE] Failed to decrypt message', { err, cid: this.cid });
@@ -4088,23 +4121,16 @@ export class Channel<ErmisChatGenerics extends ExtendableGenerics = DefaultGener
               .then((result: Record<string, unknown> | null) => {
                 if (result) {
                   const decryptedMessage = {
+                    ...event.message,
                     ...result,
                     content_type: 'standard',
+                    e2ee_status: undefined,
+                    mls_ciphertext: undefined,
                   };
                   channelState.addMessageSorted(decryptedMessage as any, false, false);
                   this.getClient().dispatchEvent({
                     type: 'e2ee.message_decrypted' as any,
                     message: decryptedMessage,
-                    cid: this.cid,
-                  } as any);
-                } else {
-                  this.getClient().dispatchEvent({
-                    type: 'e2ee.message_decrypted' as any,
-                    message: {
-                      id: event.message!.id,
-                      e2ee_status: 'failed',
-                      text: '',
-                    },
                     cid: this.cid,
                   } as any);
                 }
@@ -4897,15 +4923,65 @@ export class Channel<ErmisChatGenerics extends ExtendableGenerics = DefaultGener
     }
   }
 
+  private _isWindowedQueryOptions(options?: ChannelQueryOptions): boolean {
+    const messageOptions = options?.messages as any;
+    const seqOptions = options?.messages_seq as any;
+    return Boolean(
+      messageOptions?.id_lt ||
+        messageOptions?.id_gt ||
+        messageOptions?.id_around ||
+        seqOptions?.anchor_seq ||
+        seqOptions?.seq,
+    );
+  }
+
+  private _isPendingRawE2eeMessage(message: any): boolean {
+    if (!message) return false;
+    if (
+      String(message.type) === 'deleted' ||
+      message.display_type === 'deleted' ||
+      message.display_type === 'unavailable' ||
+      message.type === 'system' ||
+      message.type === 'signal'
+    ) {
+      return false;
+    }
+    const isEncryptedCarrier =
+      message.content_type === 'mls' || (Boolean(message.mls_ciphertext) && message.content_type !== 'standard');
+    if (!isEncryptedCarrier) return false;
+    if (message.e2ee_status === 'unavailable') return false;
+    const hasPlaintext =
+      (typeof message.text === 'string' && message.text.length > 0) ||
+      Boolean(message.attachments?.length) ||
+      Boolean(message.sticker_url);
+    return !hasPlaintext;
+  }
+
   async _hydrateE2eeMessagesFromLocalCache(
     messages: MessageResponse<ErmisChatGenerics>[] = [],
     channelData?: ChannelResponse<ErmisChatGenerics> | ChannelData<ErmisChatGenerics>,
     restoreHistory = true,
     showHistoryProgress = false,
   ): Promise<MessageResponse<ErmisChatGenerics>[]> {
+    const { messages: hydrated } = await this._hydrateE2eeMessagesFromLocalCacheWithMeta(
+      messages,
+      channelData,
+      restoreHistory,
+      showHistoryProgress,
+    );
+    return hydrated;
+  }
+
+  async _hydrateE2eeMessagesFromLocalCacheWithMeta(
+    messages: MessageResponse<ErmisChatGenerics>[] = [],
+    channelData?: ChannelResponse<ErmisChatGenerics> | ChannelData<ErmisChatGenerics>,
+    restoreHistory = true,
+    showHistoryProgress = false,
+  ): Promise<{ messages: MessageResponse<ErmisChatGenerics>[]; pendingCount: number }> {
     const isE2ee = this._isE2eeChannelData(channelData);
-    const storage = this.getClient().encryptionManager?.storage || (this.getClient() as any).messageStorage;
-    if (!isE2ee || !storage || messages.length === 0) return messages;
+    const manager = this.getClient().encryptionManager;
+    const storage = manager?.storage || (this.getClient() as any).messageStorage;
+    if (!isE2ee || !storage || messages.length === 0) return { messages, pendingCount: 0 };
 
     const lookupIds = messages.flatMap((message: any) => {
       const isEncryptedCarrier = message.content_type === 'mls' || Boolean(message.mls_ciphertext);
@@ -4960,13 +5036,38 @@ export class Channel<ErmisChatGenerics extends ExtendableGenerics = DefaultGener
       );
       return isRenderableQuotedMessage(cachedQuotedMessage) ? cachedQuotedMessage : explicitQuotedMessage;
     };
-    const hydrated: MessageResponse<ErmisChatGenerics>[] = [];
+    let classificationWarmed = false;
+    const fallbackTerminalKeys = new Set<string>();
+    const ensureClassificationWarmed = async () => {
+      if (classificationWarmed) return;
+      classificationWarmed = true;
+      if (this.cid && typeof manager?.warmEncryptedMessageClassification === 'function') {
+        await manager.warmEncryptedMessageClassification(this.cid, channelData as any).catch(() => undefined);
+      } else if (this.cid && typeof storage?.loadTerminalUnavailableMessages === 'function') {
+        const persisted = await storage.loadTerminalUnavailableMessages(this.cid).catch(() => []);
+        if (Array.isArray(persisted)) {
+          for (const key of persisted) {
+            if (typeof key === 'string' && key) fallbackTerminalKeys.add(key);
+          }
+        }
+      }
+    };
+
+    const visible: MessageResponse<ErmisChatGenerics>[] = [];
+    const pending: MessageResponse<ErmisChatGenerics>[] = [];
+    const restoreCandidates: MessageResponse<ErmisChatGenerics>[] = [];
 
     for (const message of messages) {
       const messageAny = message as any;
+      const isDeletedOrSystem =
+        String(messageAny.type) === 'deleted' ||
+        messageAny.display_type === 'deleted' ||
+        messageAny.display_type === 'unavailable' ||
+        messageAny.type === 'system' ||
+        messageAny.type === 'signal';
       const isEncryptedCarrier = messageAny.content_type === 'mls' || Boolean(messageAny.mls_ciphertext);
-      if (!isEncryptedCarrier) {
-        hydrated.push(message);
+      if (!isEncryptedCarrier || isDeletedOrSystem) {
+        visible.push(message);
         continue;
       }
 
@@ -4989,6 +5090,7 @@ export class Channel<ErmisChatGenerics extends ExtendableGenerics = DefaultGener
             ...message,
             ...currentMessage,
             content_type: 'standard',
+            e2ee_status: undefined,
             latest_reactions: messageAny.latest_reactions ?? currentAny.latest_reactions,
             reaction_counts: messageAny.reaction_counts ?? currentAny.reaction_counts,
             reaction_groups: messageAny.reaction_groups ?? currentAny.reaction_groups,
@@ -4998,13 +5100,31 @@ export class Channel<ErmisChatGenerics extends ExtendableGenerics = DefaultGener
           } as any;
           const quotedMessage = resolveQuotedMessage(mergedMessage);
           if (quotedMessage) mergedMessage.quoted_message = quotedMessage;
-          hydrated.push(mergedMessage as MessageResponse<ErmisChatGenerics>);
+          visible.push(mergedMessage as MessageResponse<ErmisChatGenerics>);
           continue;
         }
       }
 
       if (!storedMessage) {
-        hydrated.push(message);
+        restoreCandidates.push(message);
+        await ensureClassificationWarmed();
+        const classification =
+          typeof manager?.classifyEncryptedMessageState === 'function' && this.cid
+            ? manager.classifyEncryptedMessageState(this.cid, messageAny, channelData as any)
+            : messageAny.e2ee_status === 'unavailable' ||
+              Boolean(messageAny.id && fallbackTerminalKeys.has(messageAny.id))
+            ? 'terminal_unavailable'
+            : 'pending';
+        if (classification === 'terminal_unavailable') {
+          visible.push({
+            ...message,
+            e2ee_status: 'unavailable',
+          } as MessageResponse<ErmisChatGenerics>);
+        } else {
+          // Option A: filter pending raw ciphertexts from the returned timeline array
+          // while still scheduling history cache-miss sync below.
+          pending.push(message);
+        }
         continue;
       }
 
@@ -5024,6 +5144,7 @@ export class Channel<ErmisChatGenerics extends ExtendableGenerics = DefaultGener
         ...message,
         ...storedMessage,
         content_type: 'standard',
+        e2ee_status: undefined,
         user: enrichedUser,
         latest_reactions: messageAny.latest_reactions ?? storedMessage.latest_reactions,
         reaction_counts: messageAny.reaction_counts ?? storedMessage.reaction_counts,
@@ -5035,27 +5156,29 @@ export class Channel<ErmisChatGenerics extends ExtendableGenerics = DefaultGener
       } as any;
       const quotedMessage = resolveQuotedMessage(mergedMessage);
       if (quotedMessage) mergedMessage.quoted_message = quotedMessage;
-      hydrated.push(mergedMessage as MessageResponse<ErmisChatGenerics>);
+      visible.push(mergedMessage as MessageResponse<ErmisChatGenerics>);
     }
 
-    const pending = hydrated.filter(row =>
-      String(row.type) !== 'deleted' && row.display_type !== 'deleted' && row.display_type !== 'unavailable' &&
-      (row.content_type === 'mls' || (row.content_type !== 'standard' && !!row.mls_ciphertext)),
-    );
-    const manager=this.getClient().encryptionManager;
+    if (pending.length > 0 && (!manager || !manager.initialized)) {
+      (this as any)._needsPostInitE2eeRequery = true;
+    } else if (manager?.initialized) {
+      (this as any)._needsPostInitE2eeRequery = false;
+    }
     if (pending.length && this.cid && manager?.scheduleHistoryCacheMissSync) {
       manager.scheduleHistoryCacheMissSync(this.cid, pending as any[]);
     }
-    if(restoreHistory && pending.length && manager?.restoreHistoryPage) {
-      for(let offset=0;offset<pending.length;offset+=50) {
-        void manager.restoreHistoryPage(this.type,this.id,pending.slice(offset,offset+50) as any[], {
+    // Preserve Internal Epoch Archive history restoration for all uncached encrypted messages
+    // (including messages classified terminal before Recovery PIN unlock).
+    if(restoreHistory && restoreCandidates.length && manager?.restoreHistoryPage) {
+      for(let offset=0;offset<restoreCandidates.length;offset+=50) {
+        void manager.restoreHistoryPage(this.type,this.id,restoreCandidates.slice(offset,offset+50) as any[], {
           queryChannel: channelData,
           showHistoryProgress,
         })
           .catch(()=>this.getClient().logger('warn','History page restore deferred',{tags:['encryption']}));
       }
     }
-    return hydrated;
+    return { messages: visible, pendingCount: pending.length };
   }
 
   private _seedE2eeStateFromLocalCache(
@@ -5140,7 +5263,7 @@ export class Channel<ErmisChatGenerics extends ExtendableGenerics = DefaultGener
             } as MessageResponse<ErmisChatGenerics>;
           })
           .sort((a: any, b: any) => new Date(a.created_at || 0).getTime() - new Date(b.created_at || 0).getTime());
-        this.state.addMessagesSorted(messages, false, true, true, messageSetToAddToIfDoesNotExist);
+        this.state.addMessagesSorted(messages, false, true, true, messageSetToAddToIfDoesNotExist, true);
         this.getClient().dispatchEvent({
           type: 'e2ee.local_messages_loaded' as any,
           cid: this.cid,
@@ -5157,6 +5280,7 @@ export class Channel<ErmisChatGenerics extends ExtendableGenerics = DefaultGener
     state: ChannelAPIResponse<ErmisChatGenerics>,
     messageSetToAddToIfDoesNotExist: MessageSetType = 'latest',
     updateUserIds?: (id: string) => void,
+    skipGapPrune = false,
   ) {
     const { state: clientState, user, userID } = this.getClient();
     const previousMembership = this.state.membership, previousSelf = userID ? this.state.members[userID] : undefined;
@@ -5215,7 +5339,14 @@ export class Channel<ErmisChatGenerics extends ExtendableGenerics = DefaultGener
     if (!this.state.messages) {
       this.state.initMessages();
     }
-    const { messageSet } = this.state.addMessagesSorted(messages, false, true, true, messageSetToAddToIfDoesNotExist);
+    const { messageSet } = this.state.addMessagesSorted(
+      messages,
+      false,
+      true,
+      true,
+      messageSetToAddToIfDoesNotExist,
+      skipGapPrune,
+    );
 
     if (state.watcher_count !== undefined) {
       this.state.watcher_count = state.watcher_count;

@@ -669,6 +669,8 @@ export type MessageRendererProps = {
   encryptedMessageFailedLabel?: string;
   /** I18n Label for encrypted messages being decrypted (default: 'Decrypting encrypted message...') */
   encryptedMessageDecryptingLabel?: string;
+  /** I18n Label for permanently unavailable encrypted messages (default: 'Encrypted message unavailable') */
+  encryptedMessageUnavailableLabel?: string;
   /** I18n Label for expanding collapsed long messages (default: 'See more') */
   seeMoreLabel?: string;
   /** I18n Label for collapsing expanded long messages (default: 'Show less') */
@@ -832,7 +834,7 @@ export type MessageListProps = {
   encryptedMessageFailedLabel?: string;
   /** I18n Label for encrypted messages being decrypted (default: 'Decrypting encrypted message...') */
   encryptedMessageDecryptingLabel?: string;
-  /** I18n Label for encrypted messages unavailable in sidebar preview (default: 'Encrypted message unavailable') */
+  /** I18n Label for permanently unavailable encrypted messages (default: 'Encrypted message unavailable') */
   encryptedMessageUnavailableLabel?: string;
   /** I18n Label for expanding collapsed long messages (default: 'See more') */
   seeMoreLabel?: string;
@@ -962,6 +964,8 @@ export type MessageItemProps = {
   encryptedMessageFailedLabel?: string;
   /** I18n Label for encrypted messages being decrypted (default: 'Decrypting encrypted message...') */
   encryptedMessageDecryptingLabel?: string;
+  /** I18n Label for permanently unavailable encrypted messages (default: 'Encrypted message unavailable') */
+  encryptedMessageUnavailableLabel?: string;
   /** I18n Label for expanding collapsed long messages (default: 'See more') */
   seeMoreLabel?: string;
   /** I18n Label for collapsing expanded long messages (default: 'Show less') */

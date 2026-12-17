@@ -198,6 +198,20 @@ export class PartialWelcomeJoinCoordinator {
     }
   }
 
+  getCachedState(cid: string): ExternalJoinReadinessState | null {
+    return this.states.get(cid) ?? null;
+  }
+
+  isPreJoinHistoricalSync(cid: string, messageEpoch?: number): boolean {
+    if (messageEpoch === undefined) return false;
+    const state = this.states.get(cid);
+    return (
+      state?.status === 'joined_external' &&
+      state.first_decryptable_epoch !== undefined &&
+      messageEpoch < state.first_decryptable_epoch
+    );
+  }
+
   async isPreJoinHistorical(cid: string, messageEpoch?: number): Promise<boolean> {
     if (messageEpoch === undefined) return false;
     const state = await this.getState(cid);

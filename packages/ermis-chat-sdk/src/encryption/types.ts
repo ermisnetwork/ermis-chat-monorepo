@@ -519,6 +519,154 @@ export interface ApplicationReceiveBatchCheckpoint {
   messages: StoredMessage[];
 }
 
+/** Per-group sharded MLS storage record persisted in IndexedDB `mls_group_states`. */
+export interface ShardedGroupStateRecord {
+  user_id: string;
+  device_id: string;
+  /** Canonical lowercase hex encoding of raw MLS `group_id` bytes (never collides across generations/prefixes). */
+  group_key: string;
+  group_id: Uint8Array;
+  cid?: string;
+  bytes: Uint8Array;
+  sha256: string;
+  revision: string | null;
+  updated_at: number;
+}
+
+/** Authoritative metadata marker for IndexedDB v2 per-group sharded provider storage. */
+export interface ShardedProviderMeta {
+  version: 2;
+  active: true;
+  /** Matches `provider_revision:${userId}:${deviceId}` whenever sharded v2 is authoritative & current. */
+  revision: string | null;
+  group_keys: string[];
+  account_sha256: string;
+  group_sha256s: Record<string, string>;
+  migrated_at: number;
+  updated_at: number;
+}
+
+/** Verbatim monolithic v1 backup retained before activating v2 sharding. */
+export interface ShardedProviderBackupRecord {
+  version: 1;
+  user_id: string;
+  device_id: string;
+  provider_bytes: Uint8Array;
+  sha256: string;
+  revision: string | null;
+  backed_up_at: number;
+}
+
+/** One mutated group shard in an incremental v2 batch checkpoint (~7-25 KB/group). */
+export interface ShardedGroupBundleUpdate {
+  group_key: string;
+  group_id: Uint8Array;
+  cid?: string;
+  bytes: Uint8Array;
+  sha256: string;
+}
+
+/** Atomic sharded v2 receive checkpoint: mutated group shards + decoded plaintexts + optional cursors/account bundle. */
+export interface ShardedGroupBatchCheckpoint {
+  user_id: string;
+  device_id: string;
+  provider_write_guard: ProviderWriteGuard;
+  group_updates: ShardedGroupBundleUpdate[];
+  deleted_group_keys?: string[];
+  account_bundle?: Uint8Array;
+  account_sha256?: string;
+  messages: StoredMessage[];
+  scope_cursors?: Record<string, EventCursor>;
+}
+
+/** Atomic sharded v2 metadata-only sync checkpoint (cursors / pending snapshots / repair states without 15 MB rewrite). */
+export interface ShardedSyncMetadataCheckpoint {
+  user_id: string;
+  device_id: string;
+  provider_write_guard: ProviderWriteGuard;
+  scope_cursors?: Record<string, EventCursor>;
+  pending_snapshots?: Record<string, PendingE2eeSnapshot[]>;
+  repair_states?: ChannelRepairState[];
+}
+
+/** Delta synchronization applied to sharded v2 after a rare monolithic protocol/account commit. */
+export interface ShardedProviderDelta {
+  revision: string | null;
+  account_bundle?: Uint8Array;
+  account_sha256: string;
+  updated_groups: ShardedGroupBundleUpdate[];
+  deleted_group_keys: string[];
+  all_group_keys: string[];
+  all_group_sha256s: Record<string, string>;
+}
+
+export type ShardedProviderLoadResult =
+  | {
+      mode: 'sharded';
+      meta: ShardedProviderMeta;
+      account_bundle: Uint8Array;
+      groups: ShardedGroupStateRecord[];
+      revision: string | null;
+      identity_bytes: Uint8Array | null;
+    }
+  | {
+      mode: 'monolithic';
+      provider_bytes: Uint8Array | null;
+      revision: string | null;
+      identity_bytes: Uint8Array | null;
+      sharded_meta: ShardedProviderMeta | null;
+    };
+
+export interface ShardedMigrationResult {
+  migrated: boolean;
+  alreadySharded?: boolean;
+  rolledBack?: boolean;
+  corruptSource?: boolean;
+  groupCount: number;
+  revision: string | null;
+  meta?: ShardedProviderMeta;
+  account_sha256?: string;
+  group_sha256s?: Record<string, string>;
+  error?: string;
+}
+
+export interface ShardedExternalJoinWitness {
+  accepted: ExternalJoinReceipt | null;
+  rejected: ExternalJoinReceipt | null;
+  welcome_primary: Record<string, WelcomeRecoveryCheckpoint>;
+  welcome_pending: Record<string, WelcomeRecoveryCheckpoint>;
+  welcome_history_work?: import('./welcome_history').WelcomeHistoryWorkBase;
+}
+
+export interface ShardedMlsReadyBase {
+  account_bundle: Uint8Array | null;
+  group_bundle: Uint8Array | null;
+  group_key: string;
+  sharded_revision: string | null;
+  revision: string | null;
+  identity_bytes: Uint8Array | null;
+  cleanup: MlsCleanupState;
+  control: RecoveryControlCheckpoint | null;
+  ack: GroupInfoValidationAckCheckpoint | null;
+  admission: GroupInfoValidationAdmission | null;
+  admission_pending: GroupInfoValidationAdmission | null;
+  admission_paused: { job_id: string; reason: 'manual_intervention_required' } | null;
+  ready: import('./common_state').E2eeStateSnapshot | null;
+  external_join_witness?: ShardedExternalJoinWitness | null;
+}
+
+export interface ShardedMlsReadyCheckpoint {
+  user_id: string;
+  device_id: string;
+  cid: string;
+  group_key: string;
+  expected: ShardedMlsReadyBase;
+  provider_write_guard: ProviderWriteGuard;
+  snapshot: import('./common_state').MlsReadyCheckpoint['snapshot'];
+  admission: GroupInfoValidationAdmission | null;
+  provider_observation: true;
+}
+
 export interface EncryptionStorageAdapter {
   /** Local storage connection/format owner. A versionchange retires captured continuations. */
   readonly storageScopeRevision?: unknown;
@@ -556,6 +704,8 @@ export interface EncryptionStorageAdapter {
   verifyApplicationReceiveCheckpoint?(checkpoint: ApplicationReceiveCheckpoint): Promise<boolean>;
   saveApplicationReceiveBatchCheckpoint?(checkpoint: ApplicationReceiveBatchCheckpoint): Promise<void>;
   verifyApplicationReceiveBatchCheckpoint?(checkpoint: ApplicationReceiveBatchCheckpoint): Promise<boolean>;
+  loadTerminalUnavailableMessages?(cid: string): Promise<string[]>;
+  saveTerminalUnavailableMessages?(cid: string, keys: string[]): Promise<void>;
   loadMessage(messageId: string): Promise<StoredMessage | null>;
   /** Bulk display read; unresolved outgoing outcomes must retain sending/error presentation. */
   loadMessages?(messageIds: string[]): Promise<Map<string, StoredMessage>>;
@@ -598,9 +748,48 @@ export interface EncryptionStorageAdapter {
   // ---- Provider State ----
   /** When advertised, every provider-writing method must honor ProviderWriteGuard. */
   readonly providerCheckpointCASVersion?: 1;
+  /** Per-group sharded IndexedDB v2 provider storage with atomic v1 -> v2 migration. */
+  readonly providerShardingVersion?: 2;
   /** Atomic provider + pending send/edit save and readback, including operation dispatch. */
   readonly applicationSendCheckpointVersion?: 1;
   loadProviderCheckpoint?(userId: string, deviceId: string): Promise<ProviderStorageCheckpoint>;
+  loadShardedProviderMeta?(userId: string, deviceId: string): Promise<ShardedProviderMeta | null>;
+  loadShardedProviderBackup?(userId: string, deviceId: string): Promise<ShardedProviderBackupRecord | null>;
+  loadShardedProviderState?(userId: string, deviceId: string): Promise<ShardedProviderLoadResult>;
+  migrateMonolithicProviderToShardedV2?(
+    userId: string,
+    deviceId: string,
+    wasmModule: any,
+    hooks?: { beforeCommit?: () => void; beforeVerify?: () => void },
+  ): Promise<ShardedMigrationResult>;
+  activateFreshShardedProviderV2?(
+    userId: string,
+    deviceId: string,
+    provider: any,
+    expectedRevision: string | null,
+  ): Promise<boolean>;
+  saveShardedGroupBatchCheckpoint?(checkpoint: ShardedGroupBatchCheckpoint): Promise<void>;
+  verifyShardedGroupBatchCheckpoint?(checkpoint: ShardedGroupBatchCheckpoint): Promise<boolean>;
+  saveShardedSyncMetadataCheckpoint?(checkpoint: ShardedSyncMetadataCheckpoint): Promise<void>;
+  verifyShardedSyncMetadataCheckpoint?(checkpoint: ShardedSyncMetadataCheckpoint): Promise<boolean>;
+  syncShardedProviderDelta?(userId: string, deviceId: string, delta: ShardedProviderDelta): Promise<boolean>;
+  materializeMonolithicProviderAtRevision?(
+    userId: string,
+    deviceId: string,
+    expectedRevision: string | null,
+    providerBytes: Uint8Array,
+  ): Promise<boolean>;
+  loadShardedMlsReadyBase?(
+    userId: string,
+    deviceId: string,
+    cid: string,
+    groupKey: string,
+  ): Promise<ShardedMlsReadyBase>;
+  saveShardedMlsReadyCheckpoint?(
+    checkpoint: ShardedMlsReadyCheckpoint,
+    assertOwner: () => void,
+  ): Promise<void>;
+  verifyShardedMlsReadyCheckpoint?(checkpoint: ShardedMlsReadyCheckpoint): Promise<boolean>;
   saveProviderState(userId: string, deviceId: string, providerBytes: Uint8Array, guard?: ProviderWriteGuard): Promise<void>;
   loadProviderState(userId: string, deviceId: string): Promise<Uint8Array | null>;
   // ---- Receive-Only Pre-Batch Checkpoint (0% AEAD nonce reuse) ----
@@ -1964,6 +2153,31 @@ export interface EncryptionManagerOptions {
   onMlsRolloutMetric?: (observation: MlsRolloutMetricObservation) => void;
   /** Upload bounded rollout observations through the authenticated E2EE transport. Defaults to false. */
   enableMlsRolloutTelemetry?: boolean;
+  /**
+   * Maximum concurrent Web Workers for offline E2EE batch decryption (clamped 1..4).
+   * Defaults to `min(4, max(2, cores - 1))`. Set to `1` for instant single-thread fallback.
+   */
+  maxDecryptWorkers?: number;
+  /** Optional factory to create module Web Workers (e.g. Vite `new Worker(new URL(...), { type: 'module' })`). */
+  decryptWorkerFactory?: () => Worker;
+  /** Optional explicit URL for the OpenMLS decrypt Web Worker script. */
+  decryptWorkerUrl?: string | URL;
+  /** Optional injectable worker task runner (primarily for deterministic Node concurrency tests). */
+  decryptWorkerRunner?: (task: {
+    jobId: number;
+    scopeCid: string;
+    groupIdBytes: ArrayBuffer;
+    groupBundle: ArrayBuffer;
+    ciphertexts: ArrayBuffer[];
+  }) => Promise<{
+    jobId: number;
+    scopeCid: string;
+    messages: Array<{ content: ArrayBuffer; senderIndex: number; epoch: number; aad: ArrayBuffer }>;
+    failedIndex?: number;
+    errorCode?: string;
+    errorMessage?: string;
+    updatedGroupBundle: ArrayBuffer | null;
+  }>;
 }
 
 /**

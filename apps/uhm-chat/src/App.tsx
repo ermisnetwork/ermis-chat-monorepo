@@ -43,6 +43,7 @@ const E2EE_ALLOW_EXPIRED_JOIN_TREE_LEAVES = selectUhmJoinTreePolicy(
   import.meta.env.DEV ? import.meta.env.VITE_QA_DATA_SCOPE : undefined,
 );
 const E2EE_MLS_ROLLOUT_TELEMETRY_ENABLED = import.meta.env.VITE_E2EE_MLS_ROLLOUT_TELEMETRY !== 'false';
+const E2EE_MAX_DECRYPT_WORKERS = parseOptionalPositiveInteger(import.meta.env.VITE_E2EE_MAX_DECRYPT_WORKERS);
 
 function parseOptionalPositiveInteger(value: unknown): number | undefined {
   if (typeof value !== 'string' || value.trim() === '') return undefined;
@@ -126,6 +127,9 @@ async function initializeE2ee(userId: string) {
         enableGroupInfoRepair: E2EE_GROUP_INFO_REPAIR_ENABLED,
         allowExpiredJoinTreeLeaves: E2EE_ALLOW_EXPIRED_JOIN_TREE_LEAVES,
         enableMlsRolloutTelemetry: E2EE_MLS_ROLLOUT_TELEMETRY_ENABLED,
+        ...(E2EE_MAX_DECRYPT_WORKERS !== undefined ? { maxDecryptWorkers: E2EE_MAX_DECRYPT_WORKERS } : {}),
+        decryptWorkerFactory: () =>
+          new Worker(new URL('./e2eeDecryptWorker.ts', import.meta.url), { type: 'module' }),
       });
     })().catch((err) => {
       if (e2eeInitPromise === work) e2eeInitPromise = null;

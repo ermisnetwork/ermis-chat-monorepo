@@ -64,6 +64,7 @@ export const EVENT_MAP = {
   'e2ee.state_changed': true,
   'e2ee.bootstrap_progress': true,
   'e2ee.message_decrypted': true,
+  'e2ee.message_terminal_unavailable': true,
   'e2ee.local_messages_loaded': true,
   'e2ee.restore_progress': true,
   'e2ee.group_info_repair_state': true,

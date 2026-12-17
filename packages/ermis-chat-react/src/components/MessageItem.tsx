@@ -104,6 +104,7 @@ export const MessageItem: React.FC<MessageItemProps> = React.memo(({
   encryptedMessageLabel,
   encryptedMessageFailedLabel,
   encryptedMessageDecryptingLabel,
+  encryptedMessageUnavailableLabel,
   seeMoreLabel,
   showLessLabel,
   expandStage,
@@ -274,6 +275,7 @@ export const MessageItem: React.FC<MessageItemProps> = React.memo(({
               encryptedMessageLabel={encryptedMessageLabel}
               encryptedMessageFailedLabel={encryptedMessageFailedLabel}
               encryptedMessageDecryptingLabel={encryptedMessageDecryptingLabel}
+              encryptedMessageUnavailableLabel={encryptedMessageUnavailableLabel}
               seeMoreLabel={seeMoreLabel}
               showLessLabel={showLessLabel}
               expandStage={expandStage}

@@ -808,6 +808,7 @@ export const VirtualMessageList: React.FC<MessageListProps> = React.memo(({
                       encryptedMessageLabel={encryptedMessageLabel}
                       encryptedMessageFailedLabel={encryptedMessageFailedLabel}
                       encryptedMessageDecryptingLabel={encryptedMessageDecryptingLabel}
+                      encryptedMessageUnavailableLabel={encryptedMessageUnavailableLabel}
                       seeMoreLabel={seeMoreLabel}
                       showLessLabel={showLessLabel}
                       expandStage={ge.message.id ? (expandedMessageStages[ge.message.id] ?? 0) : 0}
@@ -889,6 +890,7 @@ export const VirtualMessageList: React.FC<MessageListProps> = React.memo(({
     encryptedMessageLabel,
     encryptedMessageFailedLabel,
     encryptedMessageDecryptingLabel,
+    encryptedMessageUnavailableLabel,
     seeMoreLabel,
     showLessLabel,
     expandedMessageStages,

@@ -24,6 +24,8 @@ export interface RecoveryWorkOwner {
   provider_bytes: Uint8Array;
   identity_bytes: Uint8Array;
   revision: string | null;
+  /** Optional sharded v2 account-bundle SHA-256 proof when sharded storage is active at `revision`. */
+  account_sha256?: string;
   signer: string;
   artifact: string;
   controls: Record<string, RecoveryControlCheckpoint | null>;

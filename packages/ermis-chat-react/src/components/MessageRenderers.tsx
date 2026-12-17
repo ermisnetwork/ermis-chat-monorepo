@@ -2005,6 +2005,7 @@ export const RegularMessage: React.FC<MessageRendererProps> = React.memo(
     encryptedMessageLabel = 'Encrypted message',
     encryptedMessageFailedLabel = 'Encrypted message could not be decrypted',
     encryptedMessageDecryptingLabel = 'Decrypting encrypted message...',
+    encryptedMessageUnavailableLabel = 'Encrypted message unavailable',
     seeMoreLabel = 'See more',
     showLessLabel = 'Show less',
     expandStage: controlledExpandStage,
@@ -2021,7 +2022,8 @@ export const RegularMessage: React.FC<MessageRendererProps> = React.memo(
       hasRawAttachments &&
       (rawText === 'Encrypted message' ||
         rawText === 'Encrypted message unavailable' ||
-        rawText === encryptedMessageLabel);
+        rawText === encryptedMessageLabel ||
+        rawText === encryptedMessageUnavailableLabel);
 
     const [uncontrolledStage, setUncontrolledStage] = useState<MessageExpandStage>(0);
     const currentStage: MessageExpandStage = controlledExpandStage ?? uncontrolledStage;
@@ -2323,7 +2325,9 @@ export const RegularMessage: React.FC<MessageRendererProps> = React.memo(
     const encryptedPlaceholder =
       isEncrypted && !message.text && !hasAttachments ? (
         <span className="ermis-message-list__item-text ermis-message-list__item-text--encrypted">
-          {(message as any).e2ee_status === 'failed'
+          {(message as any).e2ee_status === 'unavailable'
+            ? encryptedMessageUnavailableLabel
+            : (message as any).e2ee_status === 'failed'
             ? encryptedMessageFailedLabel
             : (message as any).e2ee_status === 'decrypting'
             ? encryptedMessageDecryptingLabel
@@ -2375,6 +2379,7 @@ export const RegularMessage: React.FC<MessageRendererProps> = React.memo(
       prev.expandStage === next.expandStage &&
       prev.seeMoreLabel === next.seeMoreLabel &&
       prev.showLessLabel === next.showLessLabel &&
+      prev.encryptedMessageUnavailableLabel === next.encryptedMessageUnavailableLabel &&
       prev.onExpandStageChange === next.onExpandStageChange
     );
   },

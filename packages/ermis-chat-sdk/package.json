@@ -9,15 +9,15 @@
     "url": "git+https://github.com/ermisnetwork/ermis-chat-monorepo.git"
   },
   "openmlsBuild": {
-    "commit": "5dd32b839312116182e946e77e67c024ba2fc63e",
-    "sourceDiffSha256": "780942be6573af3b2c2e6e0d4738cb20f137dd4b3863c689f548e368d409b37a",
+    "commit": "3f48fbabac54e11be06795ab382a706bc646d0c8",
+    "sourceDiffSha256": "febd9235ccda681b472caa9b6042ac49b32084c36f9bb88426d67868047fb87a",
     "patches": [],
     "cargoLockSha256": "ce58625488f14f67b8391802e066191dd5ea2f4bed846a1f5cebecd6d46f6c0b",
     "wasmPack": "wasm-pack 0.13.1",
     "cargo": "cargo 1.94.1 (29ea6fb6a 2026-03-24)",
     "rustc": "rustc 1.94.1 (e408947bf 2026-03-25)",
-    "wasmSha256": "1d0852a733c94c04da1b9bb80a7a71d73ea75efc4bf1f06d3c696ee676d25a35",
-    "wasmSize": 2661334,
+    "wasmSha256": "d57fb3706c9f00a4f100f8e1ea6d526f1e4fce798b1c8482985cb91a5416bdd9",
+    "wasmSize": 2723936,
     "contracts": [
       "recovery_pin",
       "epoch_archive",
@@ -35,9 +35,11 @@
       "device_registration_proof",
       "mls_control_request_proof_v1",
       "three_way_candidate_rebase",
-      "readonly_group_info_validation"
+      "readonly_group_info_validation",
+      "per_group_sharding_19_labels",
+      "decrypt_application_batch_deferred"
     ],
-    "sourceFilesSha256": "456cf8742020e625dcf8b7f2e9c8fff2c7f105c7b7a0baf194e90f16ee7e81bc",
+    "sourceFilesSha256": "7122520fde8b54ff7a0459f5c4084fff57fd12a53afe510d46d7b4cf28029810",
     "localOnly": true
   },
   "main": "./dist/index.cjs",
@@ -65,6 +67,10 @@
       "types": "./dist/encryption/index.d.ts",
       "import": "./dist/encryption/index.mjs",
       "require": "./dist/encryption/index.cjs"
+    },
+    "./encryption/wasm_worker": {
+      "types": "./dist/encryption/index.d.ts",
+      "import": "./dist/encryption/wasm_worker.worker.mjs"
     },
     "./public/*": "./public/*"
   },

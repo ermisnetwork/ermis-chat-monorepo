@@ -58,6 +58,7 @@ const getSdkMessagesRevision = (messages: any[] = []) =>
       message?.last_event_seq,
       message?.type,
       message?.display_type,
+      message?.e2ee_status,
       message?.status,
       message?.text,
       message?.updated_at,
@@ -220,8 +221,34 @@ export function useChannelMessages({
       }, 600);
     };
 
+    const isPendingRawE2eeMessage = (message: any) => {
+      if (!message) return false;
+      if (isDeletedMessage(message) || message.type === 'system' || message.type === 'signal') return false;
+      const isMls =
+        message.content_type === 'mls' ||
+        (Boolean(message.mls_ciphertext) && message.content_type !== 'standard');
+      if (!isMls) return false;
+      if (message.e2ee_status === 'unavailable') return false;
+      const hasPlaintext =
+        (typeof message.text === 'string' && message.text.length > 0) ||
+        Boolean(message.attachments?.length) ||
+        Boolean(message.sticker_url) ||
+        Boolean(message.poll_type) ||
+        Boolean(message.poll_choice_counts) ||
+        Boolean(message.latest_poll_choices);
+      return !hasPlaintext;
+    };
+
     const isDecryptedPlaintextMessage = (message: any) => {
-      if (!message || message.e2ee_status === 'failed' || message.e2ee_status === 'decrypting') return false;
+      if (
+        !message ||
+        message.e2ee_status === 'failed' ||
+        message.e2ee_status === 'decrypting' ||
+        message.e2ee_status === 'unavailable'
+      ) {
+        return false;
+      }
+      if (isPendingRawE2eeMessage(message)) return false;
       return (
         typeof message.text === 'string' ||
         Boolean(message.attachments?.length) ||
@@ -290,13 +317,24 @@ export function useChannelMessages({
       options: { includeMissing?: boolean } = {},
     ) => {
       const includeMissing = options.includeMissing ?? true;
-      const byId = new Map(
-        baseMessages
-          .filter((message: any) => !isUnavailableDisplayMessage(message) && !isHiddenPlaintextMessage(message))
-          .map((message: any) => [message.id, message]),
-      );
+      const baseIds = new Set<string>();
+      const byId = new Map<string, any>();
+      for (const message of baseMessages) {
+        if (!message || isUnavailableDisplayMessage(message) || isHiddenPlaintextMessage(message)) continue;
+        if (message.id) baseIds.add(message.id);
+        // Option A: filter out pending raw E2EE ciphertexts; keep plaintext, deleted, system, and terminal unavailable.
+        if (isPendingRawE2eeMessage(message)) continue;
+        byId.set(message.id, message);
+      }
       for (const decrypted of decryptedMessages) {
-        if (isUnavailableDisplayMessage(decrypted) || isHiddenPlaintextMessage(decrypted)) continue;
+        if (
+          !decrypted ||
+          isUnavailableDisplayMessage(decrypted) ||
+          isHiddenPlaintextMessage(decrypted) ||
+          isPendingRawE2eeMessage(decrypted)
+        ) {
+          continue;
+        }
 
         const normalized = normalizeDecryptedMessage(decrypted);
         const hasPlaintext = isDecryptedPlaintextMessage(normalized);
@@ -304,13 +342,16 @@ export function useChannelMessages({
         // A cache read can resolve after message_deleted was applied. Never let
         // that older plaintext replace the tombstone already present in state.
         if (isDeletedMessage(current) && !isDeletedMessage(normalized)) continue;
-        if (!includeMissing && !current) continue;
+        // Never let a terminal placeholder overwrite already-decrypted plaintext.
+        if (normalized.e2ee_status === 'unavailable' && current && isDecryptedPlaintextMessage(current)) continue;
+        if (!includeMissing && !current && !baseIds.has(decrypted.id)) continue;
         byId.set(decrypted.id, {
           ...(current || {}),
           ...normalized,
           content_type: hasPlaintext
             ? normalized.content_type || current?.content_type || 'standard'
             : normalized.content_type || current?.content_type,
+          e2ee_status: hasPlaintext ? undefined : normalized.e2ee_status ?? current?.e2ee_status,
           status: normalized.status ?? (hasPlaintext ? 'received' : current?.status ?? null),
         });
       }
@@ -385,9 +426,19 @@ export function useChannelMessages({
                 mergeBase = Array.from(byId.values());
               }
 
-              return mergeAndFilterE2eeMessages(mergeBase, decryptedMessages, {
+              const next = mergeAndFilterE2eeMessages(mergeBase, decryptedMessages, {
                 includeMissing: options.includeStoredWindow === true || Boolean(targetIds),
               });
+              // No-Blank-Timeline Guard: preserve existing decrypted React timeline when
+              // incoming baseMessages only carried pending ciphertexts awaiting scope_sync.
+              if (
+                next.length === 0 &&
+                prev.length > 0 &&
+                baseMessages.some((m: any) => isPendingRawE2eeMessage(m))
+              ) {
+                return prev;
+              }
+              return next;
             });
           })
           .catch((err: any) => {
@@ -641,6 +692,10 @@ export function useChannelMessages({
     }
 
     const handleNewMessage = (event: Event) => {
+      // Plaintext-First (Option A): ignore raw undecrypted E2EE ciphertexts so
+      // we never flash "Encrypted message" or fire a redundant cache read.
+      if (isPendingRawE2eeMessage(event.message)) return;
+
       // Capture scroll state BEFORE sync causes re-render
       const wasAtBottom = shouldAutoScroll();
       const isOwnMessage = event.message?.user?.id === client.userID || event.message?.user_id === client.userID;
@@ -662,6 +717,9 @@ export function useChannelMessages({
       message.attachments.some((a: any) => typeof a.upload_status === 'string');
 
     const handleMessageChange = (event: Event) => {
+      if (event.type === 'message.updated' && isPendingRawE2eeMessage(event.message)) {
+        return;
+      }
       const deletedMessageId = event.message?.id || event.message_id;
       const removeCompletely = event.hard_delete === true || isUnavailableDisplayMessage(event.message);
 
@@ -831,9 +889,30 @@ export function useChannelMessages({
     };
 
     const handleE2eeDecrypted = (event: any) => {
-      if (!event?.message?.id || event.cid !== activeChannel.cid) return;
+      if (event?.cid !== activeChannel.cid) return;
+      const incoming = Array.isArray(event.messages)
+        ? event.messages.filter((m: any) => m?.id && !isPendingRawE2eeMessage(m))
+        : event?.message?.id && !isPendingRawE2eeMessage(event.message)
+        ? [event.message]
+        : [];
+      if (incoming.length === 0) return;
       const wasAtBottom = shouldAutoScroll();
-      mergeDecryptedMessages([event.message], true);
+      mergeDecryptedMessages(incoming, true);
+      lastSdkMessagesRevision = getSdkMessagesRevision(activeChannel.state.latestMessages);
+      if (wasAtBottom) {
+        followBottomAfterRender(true);
+      }
+    };
+
+    const handleE2eeTerminalUnavailable = (event: any) => {
+      if (event?.cid !== activeChannel.cid) return;
+      const incoming = (Array.isArray(event.messages) ? event.messages : event?.message ? [event.message] : [])
+        .filter((m: any) => m?.id)
+        .map((m: any) => ({ ...m, e2ee_status: 'unavailable' }));
+      if (incoming.length === 0) return;
+      const wasAtBottom = shouldAutoScroll();
+      mergeDecryptedMessages(incoming, true);
+      lastSdkMessagesRevision = getSdkMessagesRevision(activeChannel.state.latestMessages);
       if (wasAtBottom) {
         followBottomAfterRender(true);
       }
@@ -851,7 +930,15 @@ export function useChannelMessages({
     const handleE2eeRefresh = (event: any) => {
       if (event?.cid === activeChannel.cid) {
         if (Array.isArray(event.messages) && event.messages.length > 0) {
+          // Layer 4 Direct Push: event.messages already carries the IDB-committed
+          // plaintext; merge directly into React state without a redundant IDB re-read.
+          const wasAtBottom = shouldAutoScroll();
           mergeDecryptedMessages(event.messages, true);
+          lastSdkMessagesRevision = getSdkMessagesRevision(activeChannel.state.latestMessages);
+          if (wasAtBottom) {
+            followBottomAfterRender(true);
+          }
+          return;
         }
         syncStoredE2eeMessages();
       }
@@ -922,6 +1009,7 @@ export function useChannelMessages({
     const sub14 = eventClient.on('member.joined', refreshAfterOwnInviteMembership);
     const sub15 = eventClient.on('connection.recovered', handleRecovery);
     const sub16 = eventClient.on('e2ee.message_decrypted' as any, handleE2eeDecrypted);
+    const sub16b = eventClient.on('e2ee.message_terminal_unavailable' as any, handleE2eeTerminalUnavailable);
     const sub17 = eventClient.on('e2ee.post_join_sync' as any, handleE2eeRefresh);
     const sub18 = eventClient.on('e2ee.channel_ready' as any, handleE2eeRefresh);
     const sub18a = client.encryptionManager?.subscribeE2eeState(effectCid, (snapshot: E2eeStateSnapshot) => {
@@ -934,6 +1022,17 @@ export function useChannelMessages({
     const initializedSub = eventClient.on('e2ee.initialized' as any, () => {
       ensureE2eeChannelReady();
       handleRecoveryUnlocked();
+      if (isCurrentEffect() && isE2eeChannel(activeChannel, client) && (activeChannel as any)._needsPostInitE2eeRequery) {
+        const previousRevision = getSdkMessagesRevision(activeChannel.state?.latestMessages);
+        queryLatestPage(activeChannel)
+          .then(() => {
+            if (!isCurrentEffect()) return;
+            if (getSdkMessagesRevision(activeChannel.state?.latestMessages) !== previousRevision) {
+              syncMessagesPreservingViewport({ includeStoredWindow: true });
+            }
+          })
+          .catch(() => {});
+      }
     });
     const sub19a = eventClient.on('e2ee.repair_started' as any, handleE2eeRepairStarted);
     const sub19b = eventClient.on('e2ee.repair_completed' as any, handleE2eeRepairCompleted);
@@ -972,6 +1071,7 @@ export function useChannelMessages({
       sub14.unsubscribe();
       sub15.unsubscribe();
       sub16.unsubscribe();
+      sub16b.unsubscribe();
       sub17.unsubscribe();
       sub18.unsubscribe();
       sub18a?.unsubscribe();

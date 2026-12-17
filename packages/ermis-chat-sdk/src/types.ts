@@ -275,6 +275,11 @@ export type ErmisChatOptions = AxiosRequestConfig & {
   /** Maximum text length in Unicode characters permitted per message (default 10000). */
   maxMessageLength?: number;
   /**
+   * Maximum number of parallel Web Workers used for offline E2EE MLS batch decryption.
+   * Clamped to 1..4. Defaults to `min(4, max(2, cores - 1))`. Set to `1` as an instant kill-switch.
+   */
+  maxDecryptWorkers?: number;
+  /**
    * Used to disable warnings that are triggered by using connectUser or connectAnonymousUser server-side.
    */
   allowServerSideConnect?: boolean;

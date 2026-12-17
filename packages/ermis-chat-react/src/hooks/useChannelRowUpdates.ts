@@ -87,6 +87,7 @@ export function useChannelRowUpdates(channel: Channel, currentUserId?: string) {
     const subDmDeletedMe = channel.on('chat_dm.deleted_for_me' as any, handleUpdate);
     const client = channel.getClient();
     const sub15 = client.on('e2ee.message_decrypted' as any, handleE2eePreviewUpdate);
+    const sub15b = client.on('e2ee.message_terminal_unavailable' as any, handleE2eePreviewUpdate);
     const sub16 = client.on('e2ee.local_messages_loaded' as any, handleE2eePreviewUpdate);
     const sub17 = client.on('e2ee.post_join_sync' as any, handleE2eePreviewUpdate);
 
@@ -128,6 +129,7 @@ export function useChannelRowUpdates(channel: Channel, currentUserId?: string) {
       subDmDeletedEveryone.unsubscribe();
       subDmDeletedMe.unsubscribe();
       sub15.unsubscribe();
+      sub15b.unsubscribe();
       sub16.unsubscribe();
       sub17.unsubscribe();
       if (sub18) sub18.unsubscribe();

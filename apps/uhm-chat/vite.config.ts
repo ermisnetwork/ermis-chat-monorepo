@@ -31,6 +31,14 @@ export default defineConfig({
         projectDir,
         '../../packages/ermis-chat-react/src/index.ts',
       ),
+      '@ermis-network/ermis-chat-sdk/encryption/wasm_worker': path.resolve(
+        projectDir,
+        '../../packages/ermis-chat-sdk/src/encryption/wasm_worker.ts',
+      ),
+      '@ermis-network/ermis-chat-sdk/encryption': path.resolve(
+        projectDir,
+        '../../packages/ermis-chat-sdk/src/encryption/index.ts',
+      ),
       '@ermis-network/ermis-chat-sdk': path.resolve(
         projectDir,
         '../../packages/ermis-chat-sdk/src/index.ts',
@@ -40,6 +48,9 @@ export default defineConfig({
   },
   optimizeDeps: {
     exclude: ['@ermis-network/ermis-chat-react', '@ermis-network/ermis-chat-sdk'],
+  },
+  worker: {
+    format: 'es',
   },
   css: {
     devSourcemap: true,
