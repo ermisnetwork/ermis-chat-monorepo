@@ -347,31 +347,82 @@ test('_drainForegroundReadiness isolates per-channel membership recovery_scope_c
   manager.destroy();
 });
 
-test('uhm-021: createE2eeChannel attaches structured missingUserIds when recipients lack KeyPackages', async () => {
+test('uhm-021 (Option B2): createE2eeChannel & addMembers support partial-KP and zero-KP recipients for deferred External Join', async () => {
   const h = await makeMlsHarness();
-  const { manager } = h;
-  manager.e2eeClient = {
-    getKeyPackagesByUserIds: async () => ({
-      members: [
-        { user_id: 'alice', key_packages: [] },
-        { user_id: 'bob', key_packages: [{ device_id: 'b-1', key_package: new Uint8Array([1, 2, 3]) }] },
-        { user_id: 'carol', key_packages: [] },
-      ],
-    }),
-  };
+  const { cid, manager, storage } = h;
+  const bobProvider = new wasm.Provider();
+  const bobIdentity = new wasm.Identity(bobProvider, 'bob');
+  const bobKpBytes = bobIdentity.key_package(bobProvider).to_bytes();
 
-  await assert.rejects(
-    manager.createE2eeChannel('team', 'proj:uhm021', 'team:proj:uhm021', [manager.userId, 'alice', 'bob', 'carol']),
-    (err) =>
-      err?.code === 'missing_key_packages' &&
-      Array.isArray(err.missingUserIds) &&
-      err.missingUserIds.length === 2 &&
-      err.missingUserIds[0] === 'alice' &&
-      err.missingUserIds[1] === 'carol' &&
-      /Cannot create E2EE channel/.test(err.message),
-  );
+  try {
+    // Case 1: Mixed recipients (bob has KP, alice & carol have 0 KPs) -> creates real Welcome without throwing
+    manager.e2eeClient = {
+      getKeyPackagesByUserIds: async () => ({
+        members: [
+          { user_id: 'alice', key_packages: [] },
+          { user_id: 'bob', key_packages: [{ device_id: 'b-1', key_package: bobKpBytes }] },
+          { user_id: 'carol', key_packages: [] },
+        ],
+      }),
+    };
+    const mixedCid = `team:proj:uhm021-mixed-${++seq}`;
+    const mixedBundle = await manager.createE2eeChannel('team', mixedCid.slice(5), mixedCid, [
+      manager.userId,
+      'alice',
+      'bob',
+      'carol',
+    ]);
+    assert.ok(mixedBundle.welcome instanceof Uint8Array && mixedBundle.welcome.length > 0, 'mixed KP create should produce non-empty Welcome');
+    assert.ok(mixedBundle.ratchet_tree instanceof Uint8Array && mixedBundle.ratchet_tree.length > 0);
+    assert.ok(mixedBundle.group_info instanceof Uint8Array && mixedBundle.group_info.length > 0);
+    assert.equal(mixedBundle.epoch, 0);
 
-  manager.destroy();
+    // Case 2: All recipients have 0 KPs -> creates solo epoch-0 bootstrap with empty welcome + valid GroupInfo for External Join
+    manager.e2eeClient = {
+      getKeyPackagesByUserIds: async () => ({
+        members: [
+          { user_id: '0x2ee2180fdbe0bd0c7b3c6f5a6cc6cb0889c5e2e7', key_packages: [] },
+        ],
+      }),
+    };
+    const soloCid = `team:proj:uhm021-solo-${++seq}`;
+    const soloBundle = await manager.createE2eeChannel('team', soloCid.slice(5), soloCid, [
+      manager.userId,
+      '0x2ee2180fdbe0bd0c7b3c6f5a6cc6cb0889c5e2e7',
+    ]);
+    assert.ok(soloBundle.welcome instanceof Uint8Array && soloBundle.welcome.length === 0, 'all-0-KP solo create should emit empty welcome');
+    assert.ok(soloBundle.ratchet_tree instanceof Uint8Array && soloBundle.ratchet_tree.length > 0);
+    assert.ok(soloBundle.group_info instanceof Uint8Array && soloBundle.group_info.length > 0);
+    assert.equal(soloBundle.epoch, 0);
+
+    // Case 3: addMembers to an existing E2EE group when target has 0 KPs -> calls channel.addMembers (membership invite) without throwing
+    const addedPlainMembers = [];
+    let addMembersE2eeCalls = 0;
+    manager.client = {
+      activeChannels: {
+        [cid]: {
+          addMembers: async (ids) => {
+            addedPlainMembers.push(...ids);
+            return { ok: true };
+          },
+          addMembersE2ee: async () => {
+            addMembersE2eeCalls += 1;
+            return { ok: true };
+          },
+        },
+      },
+    };
+    const addRes = await manager.addMembers('team', cid.slice(5), cid, ['0x2ee2180fdbe0bd0c7b3c6f5a6cc6cb0889c5e2e7']);
+    assert.equal(addRes.deferred_external_join, true);
+    assert.equal(addRes.epoch, 0);
+    assert.deepEqual(addedPlainMembers, ['0x2ee2180fdbe0bd0c7b3c6f5a6cc6cb0889c5e2e7']);
+    assert.equal(addMembersE2eeCalls, 0);
+  } finally {
+    bobIdentity.free();
+    bobProvider.free();
+    manager.destroy();
+    await storage.close();
+  }
 });
 
 async function makeOfflineReconnectMlsChannelHarness() {
@@ -475,6 +526,9 @@ async function makeOfflineReconnectMlsChannelHarness() {
     channel,
     manager,
     storage,
+    peerGroup,
+    peerProvider,
+    peerIdentity,
     calls,
     serverAccepted,
     setOnline(value) { online = value; },
@@ -649,5 +703,791 @@ test('uhm-022: real membership removal during _prepareApplicationSend still fail
     assert.equal(h.serverAccepted.size, 0);
   } finally {
     await h.cleanup();
+  }
+});
+
+test('uhm-024: deleting local-only failed standard attachment message removes it locally without HTTP DELETE', async () => {
+  const client = new ErmisChat('test-key', 'project-id', 'https://example.invalid', { browser: false });
+  client.userID = 'user-a';
+  client.user = { id: 'user-a', name: 'User A' };
+  const storage = new IndexedDBEncryptionStorage(`uhm024-std-${++seq}`);
+  client.messageStorage = storage;
+
+  let deleteHttpCalls = 0;
+  client.delete = async () => {
+    deleteHttpCalls += 1;
+    throw Object.assign(new Error('404 Not Found'), { response: { status: 404 } });
+  };
+
+  let persistedDeletedId = null;
+  client.standardAttachmentUploadStorage = {
+    delete: async (id) => {
+      persistedDeletedId = id;
+    },
+  };
+
+  const channel = client.channel('team', `uhm024-${seq}`);
+  const failedMsg = {
+    id: 'msg-programdata-err-1',
+    cid: channel.cid,
+    type: 'regular',
+    text: '',
+    status: 'error',
+    created_at: new Date().toISOString(),
+    user: client.user,
+    user_id: client.userID,
+    attachments: [{ id: 'a1', title: 'system.dat', upload_status: 'failed', local_object_url: 'blob:test-1' }],
+  };
+  channel.state.addMessageSorted(failedMsg);
+  await storage.saveMessage({ ...failedMsg, status: 'received' });
+
+  const deletedEvents = [];
+  channel.on('message.deleted', (ev) => deletedEvents.push(ev));
+
+  await channel.deleteMessage(failedMsg.id);
+  assert.equal(deleteHttpCalls, 0, 'local-only failed message must never hit DELETE /messages');
+  assert.equal(channel.state.findMessage(failedMsg.id), undefined);
+  assert.equal(persistedDeletedId, failedMsg.id);
+  assert.equal(await storage.loadMessage(failedMsg.id), null);
+  assert.equal(deletedEvents.length, 1);
+  assert.equal(deletedEvents[0].message_id, failedMsg.id);
+  assert.equal(deletedEvents[0].hard_delete, true);
+  await storage.close();
+});
+
+test('uhm-024: deleting failed E2EE message preserves outcome_unknown durable record and falls through to server DELETE if already sent', async () => {
+  const h = await makeOfflineReconnectMlsChannelHarness();
+  try {
+    let deleteHttpCalls = 0;
+    h.client.delete = async () => {
+      deleteHttpCalls += 1;
+      return { duration: '1ms', message: { id: 'msg-already-sent' } };
+    };
+
+    // Case 1: outcome_unknown (sealed ciphertext present in PendingE2eeSend) -> cancel preserves durable record, no HTTP DELETE
+    const unknownId = 'msg-e2ee-unknown-1';
+    await h.storage.savePendingE2eeSend({
+      message_id: unknownId,
+      cid: h.cid,
+      e2ee_group_id: h.cid,
+      channel_type: 'team',
+      channel_id: h.cid.slice(5),
+      operation_kind: 'send',
+      text: 'uncertain',
+      mls_ciphertext: new Uint8Array([1, 2, 3]),
+      application_http_started: true,
+      retry_count: 1,
+      status: 'failed_retryable',
+      created_at: Date.now(),
+      updated_at: Date.now(),
+    });
+    h.channel.state.addMessageSorted({
+      id: unknownId,
+      cid: h.cid,
+      type: 'regular',
+      text: 'uncertain',
+      status: 'failed_offline',
+      created_at: new Date().toISOString(),
+      user: h.client.user,
+      user_id: h.client.userID,
+    });
+
+    await h.channel.deleteMessageForMe(unknownId);
+    assert.equal(deleteHttpCalls, 0);
+    assert.equal(h.channel.state.findMessage(unknownId), undefined);
+    const canceledRecord = await h.storage.loadPendingE2eeSend(unknownId);
+    assert.ok(canceledRecord, 'outcome_unknown durable record must be preserved as canceled');
+    assert.equal(canceledRecord.status, 'canceled');
+    assert.equal(canceledRecord.last_error, 'acceptance_unknown_after_cancel');
+
+    // Case 2: pending record already marked 'sent' -> must use server DELETE
+    const sentId = 'msg-already-sent';
+    await h.storage.savePendingE2eeSend({
+      message_id: sentId,
+      cid: h.cid,
+      e2ee_group_id: h.cid,
+      channel_type: 'team',
+      channel_id: h.cid.slice(5),
+      operation_kind: 'send',
+      text: 'actually sent',
+      mls_ciphertext: new Uint8Array([4, 5, 6]),
+      application_http_started: true,
+      retry_count: 0,
+      status: 'sent',
+      created_at: Date.now(),
+      updated_at: Date.now(),
+    });
+    h.channel.state.addMessageSorted({
+      id: sentId,
+      cid: h.cid,
+      type: 'regular',
+      text: 'actually sent',
+      status: 'error',
+      created_at: new Date().toISOString(),
+      user: h.client.user,
+      user_id: h.client.userID,
+    });
+
+    await h.channel.deleteMessage(sentId);
+    assert.equal(deleteHttpCalls, 1, 'confirmed-sent E2EE message must call server DELETE');
+  } finally {
+    await h.cleanup();
+  }
+});
+
+test('uhm-005: queryE2eeAttachmentMessages extracts www. links, ignores failed messages, and falls back to local links on server error', async () => {
+  const storage = new IndexedDBEncryptionStorage(`e2ee-links-www-${++seq}`);
+  const cid = `team:links-www-${seq}`;
+  await storage.saveMessage({
+    id: 'msg-www-1',
+    cid,
+    user_id: 'user-a',
+    text: 'Visit www.ermis.network/pricing and https://uhm.chat/docs.',
+    created_at: '2026-12-03T10:02:00.000Z',
+    type: 'regular',
+  });
+
+  const manager = new EncryptionManager();
+  manager.storage = storage;
+  manager.e2eeClient = {
+    queryE2eeAttachments: async () => {
+      throw new Error('temporary network outage');
+    },
+  };
+  manager.client = {
+    activeChannels: {
+      [cid]: {
+        state: {
+          latestMessages: [
+            {
+              id: 'msg-failed-link',
+              cid,
+              user_id: 'user-a',
+              text: 'https://failed.invalid/never-sent',
+              status: 'error',
+              created_at: '2026-12-03T10:05:00.000Z',
+              type: 'regular',
+            },
+          ],
+        },
+      },
+    },
+  };
+
+  const result = await manager.queryE2eeAttachmentMessages('team', `links-www-${seq}`);
+  const links = result.attachments.filter((a) => a.attachment_type === 'linkPreview');
+  assert.deepEqual(
+    links.map((l) => l.url),
+    ['https://www.ermis.network/pricing', 'https://uhm.chat/docs'],
+  );
+
+  // Live edited or live deleted message in activeChannel overrides stale IndexedDB text
+  manager.client.activeChannels[cid].state.latestMessages.push({
+    id: 'msg-www-1',
+    cid,
+    user_id: 'user-a',
+    text: 'Edited to https://updated.ermis.network/new-link',
+    created_at: '2026-12-03T10:02:00.000Z',
+    type: 'regular',
+  });
+  const afterEdit = await manager.queryE2eeAttachmentMessages('team', `links-www-${seq}`);
+  assert.deepEqual(
+    afterEdit.attachments.filter((a) => a.attachment_type === 'linkPreview').map((l) => l.url),
+    ['https://updated.ermis.network/new-link'],
+  );
+
+  manager.client.activeChannels[cid].state.latestMessages[1] = {
+    id: 'msg-www-1',
+    cid,
+    user_id: 'user-a',
+    text: '',
+    type: 'deleted',
+    deleted_at: '2026-12-03T10:06:00.000Z',
+  };
+  const afterDelete = await manager.queryE2eeAttachmentMessages('team', `links-www-${seq}`);
+  assert.deepEqual(
+    afterDelete.attachments.filter((a) => a.attachment_type === 'linkPreview'),
+    [],
+  );
+  await storage.close();
+});
+
+test('uhm-020: stale settled pending_external_join and dropped hot-ready swap recover to ready via subscribed revalidation', async () => {
+  const h = await makeMlsHarness();
+  const { cid, manager, storage } = h;
+  try {
+    const snapshots = [];
+    const sub = manager.subscribeE2eeState(cid, (s) => snapshots.push(s));
+    const initial = await manager.refreshE2eeState(cid);
+    assert.equal(initial.state, 'ready');
+
+    // Simulate settled mutation whose snapshot stayed pending_external_join after _refreshE2eeStateAfterMutation deferred
+    manager._publishCommonState(manager._commonSnapshot(cid, 'pending_external_join', 'mls_mutation_outcome_pending'));
+    assert.equal(manager.getE2eeState(cid)?.state, 'pending_external_join');
+
+    manager._queueSubscribedReadyRevalidation(cid);
+    manager._wakeSubscribedReadyRevalidation();
+
+    const deadline = Date.now() + 3000;
+    while (Date.now() < deadline && manager.getE2eeState(cid)?.state !== 'ready') {
+      await new Promise((r) => setTimeout(r, 20));
+    }
+    assert.equal(
+      manager.getE2eeState(cid)?.state,
+      'ready',
+      `expected subscribed revalidation to clear stale pending_external_join, got ${JSON.stringify(manager.getE2eeState(cid))}`,
+    );
+
+    // Simulate hot-ready deferral while channel ready lock is held — preserves original owner and recovers once lock releases
+    manager._publishCommonState(manager._commonSnapshot(cid, 'repairing', 'local_checkpoint_pending'));
+    const owned = manager._captureReadyReproofOwner(cid);
+    let releaseLock;
+    manager._channelReadyLocks.set(cid, new Promise((r) => { releaseLock = r; }));
+    manager._retiredHotReady.set(cid, owned);
+    manager._hotReadyScopes = [cid];
+    await manager._reproveHotReady({ assertCurrent: () => {}, provider: manager._activeProvider });
+    manager._channelReadyLocks.delete(cid);
+    releaseLock();
+
+    const deadline2 = Date.now() + 3000;
+    while (Date.now() < deadline2 && manager.getE2eeState(cid)?.state !== 'ready') {
+      await new Promise((r) => setTimeout(r, 20));
+    }
+    assert.equal(
+      manager.getE2eeState(cid)?.state,
+      'ready',
+      `expected deferred hot-ready fallback with original owner to restore ready, got ${JSON.stringify(manager.getE2eeState(cid))}`,
+    );
+
+    sub.unsubscribe();
+  } finally {
+    manager.destroy();
+    await storage.close();
+  }
+});
+
+test('uhm-023: blocked user state respects directionality, suppresses group unread/links/search, and preserves MLS decrypt + unblock restoration', async () => {
+  const client = new ErmisChat('test-key', 'project-id', 'https://example.invalid', { browser: false });
+  client.userID = 'user-a';
+  client.user = { id: 'user-a', name: 'User A' };
+  client.projectId = 'proj-1';
+
+  // Directional check on /contacts/list:
+  // - (user-a -> user-b, blocked): user-a blocked user-b => isUserBlocked('user-b') === true
+  // - (user-c -> user-a, blocked): user-c blocked user-a => isUserBlocked('user-c') === false
+  client.post = async (url) => {
+    if (String(url).endsWith('/contacts/list')) {
+      return {
+        project_id_user_ids: {
+          'proj-1': [
+            { user_id: 'user-a', other_id: 'user-b', relation_status: 'blocked' },
+            { user_id: 'user-c', other_id: 'user-a', relation_status: 'blocked' },
+            { user_id: 'user-a', other_id: 'user-d', relation_status: 'normal' },
+          ],
+        },
+      };
+    }
+    return {};
+  };
+
+  const blockedUpdates = [];
+  client.on('contacts.blocked_updated', (ev) => blockedUpdates.push(ev));
+
+  await client.refreshBlockedUsers();
+  assert.equal(client.isUserBlocked('user-b'), true);
+  assert.equal(client.isUserBlocked('user-c'), false, 'being blocked by user-c must not mark user-c as blocked by self');
+  assert.equal(client.isUserBlocked('user-d'), false);
+  assert.equal(blockedUpdates.length, 1);
+
+  // Group channel: incoming message from blocked user-b must NOT increment unreadCount
+  const groupChannel = client.channel('team', `uhm023-grp-${++seq}`);
+  groupChannel.data = { cid: groupChannel.cid, type: 'team', id: groupChannel.id, mls_enabled: true };
+  client.activeChannels[groupChannel.cid] = groupChannel;
+
+  await groupChannel._handleChannelEvent({
+    type: 'message.new',
+    cid: groupChannel.cid,
+    user: { id: 'user-b', name: 'User B' },
+    message: {
+      id: 'msg-blocked-1',
+      cid: groupChannel.cid,
+      type: 'regular',
+      text: 'https://blocked.example/secret hello from B',
+      user: { id: 'user-b', name: 'User B' },
+      user_id: 'user-b',
+      created_at: '2026-12-17T10:00:00.000Z',
+    },
+  });
+  assert.equal(groupChannel.state.unreadCount, 0, 'blocked sender message must not increment unread count');
+  assert.equal(
+    groupChannel._countMessageAsUnread({ id: 'm-b', user: { id: 'user-b' }, type: 'regular' }),
+    false,
+  );
+  assert.equal(
+    groupChannel._countMessageAsUnread({ id: 'm-d', user: { id: 'user-d' }, type: 'regular' }),
+    true,
+  );
+
+  // E2EE local links extraction must skip blocked user-b while blocked, then include after unblock
+  const storage = new IndexedDBEncryptionStorage(`uhm023-links-${seq}`);
+  await storage.saveMessage({
+    id: 'msg-blocked-link',
+    cid: groupChannel.cid,
+    user_id: 'user-b',
+    text: 'Check https://from-b.example/link',
+    created_at: '2026-12-17T10:01:00.000Z',
+    type: 'regular',
+  });
+  await storage.saveMessage({
+    id: 'msg-normal-link',
+    cid: groupChannel.cid,
+    user_id: 'user-d',
+    text: 'Check https://from-d.example/link',
+    created_at: '2026-12-17T10:00:30.000Z',
+    type: 'regular',
+  });
+  const mgr = new EncryptionManager();
+  mgr.storage = storage;
+  mgr.client = client;
+  mgr.e2eeClient = {
+    queryE2eeAttachments: async () => ({ attachments: [], has_more: false }),
+  };
+
+  const linksWhileBlocked = (await mgr.queryE2eeAttachmentMessages('team', groupChannel.id))
+    .attachments.filter((a) => a.attachment_type === 'linkPreview')
+    .map((a) => a.url);
+  assert.deepEqual(linksWhileBlocked, ['https://from-d.example/link']);
+
+  // Unblock via DM member.unblocked event -> restores visibility (consistent with DM uhm-007)
+  const dm = client.channel('messaging', `dm-ab-${seq}`);
+  dm.state.members = {
+    'user-a': { user_id: 'user-a', channel_role: 'owner', blocked: true },
+    'user-b': { user_id: 'user-b', channel_role: 'owner', blocked: false },
+  };
+  client.activeChannels[dm.cid] = dm;
+  client._handleClientEvent({
+    type: 'member.unblocked',
+    cid: dm.cid,
+    channel_type: 'messaging',
+    member: { user_id: 'user-a', blocked: false },
+    user: { id: 'user-a' },
+  });
+  assert.equal(client.isUserBlocked('user-b'), false);
+
+  const linksAfterUnblock = (await mgr.queryE2eeAttachmentMessages('team', groupChannel.id))
+    .attachments.filter((a) => a.attachment_type === 'linkPreview')
+    .map((a) => a.url);
+  assert.ok(linksAfterUnblock.includes('https://from-b.example/link'));
+  assert.ok(linksAfterUnblock.includes('https://from-d.example/link'));
+
+  await storage.close();
+});
+
+test('uhm-020: realtime message.new at epoch N+1 waits on in-flight processCommit and decrypts immediately without F5', async () => {
+  const h = await makeOfflineReconnectMlsChannelHarness();
+  try {
+    // Peer creates an epoch-advancing commit (self_update) and immediately sends an application message at the new epoch.
+    const commitBundle = h.peerGroup.self_update(h.peerProvider, h.peerIdentity);
+    h.peerGroup.merge_pending_commit(h.peerProvider);
+    h.peerGroup.save_state(h.peerProvider);
+    const nextEpoch = Number(h.peerGroup.epoch());
+    const plaintext = JSON.stringify({ text: 'after-reinvite-realtime-msg', attachments: [] });
+    const ctBytes = h.peerGroup.create_message(h.peerProvider, h.peerIdentity, new TextEncoder().encode(plaintext));
+
+    // Hold processCommit mid-flight so the realtime application message arrives before commit finishes.
+    let releaseCommit;
+    const commitGate = new Promise((r) => { releaseCommit = r; });
+    const origProcessCommitLeased = h.manager._processCommitLeased.bind(h.manager);
+    let commitEntered;
+    const commitStarted = new Promise((r) => { commitEntered = r; });
+    h.manager._processCommitLeased = async (...args) => {
+      commitEntered();
+      await commitGate;
+      return origProcessCommitLeased(...args);
+    };
+
+    const { sha256Hex } = require('../dist/index.cjs');
+    const eventId = '00000000-0000-4000-8000-000000000099';
+    const acceptanceContext = {
+      version: 1,
+      event_id: eventId,
+      cid: h.cid,
+      group_generation: 0,
+      epoch: nextEpoch,
+      accepted_at: Math.floor(Date.now() / 1000),
+      payload_sha256: sha256Hex(commitBundle.commit),
+      provenance: 'bellboy_transition_v1',
+    };
+    const acceptanceEnvelope = {
+      event_id: eventId,
+      cid: h.cid,
+      group_generation: 0,
+      epoch: nextEpoch,
+    };
+
+    const commitPromise = h.manager.processCommit(h.cid, commitBundle.commit, nextEpoch, 'peer-member', {
+      acceptanceContext,
+      acceptanceEnvelope,
+    });
+    await commitStarted;
+
+    const incomingMsg = {
+      id: 'uhm020-post-commit-msg-1',
+      cid: h.cid,
+      type: 'regular',
+      text: '',
+      mls_epoch: nextEpoch,
+      mls_ciphertext: ctBytes,
+      user: { id: 'peer-member', name: 'Peer' },
+      user_id: 'peer-member',
+      created_at: new Date().toISOString(),
+    };
+    const decryptPromise = h.manager._processE2eeMessageInternal(h.cid, incomingMsg);
+    releaseCommit();
+
+    await commitPromise;
+    const decrypted = await decryptPromise;
+    assert.ok(decrypted, 'message arriving during in-flight commit must decrypt without F5');
+    assert.equal(decrypted.text, 'after-reinvite-realtime-msg');
+  } finally {
+    await h.cleanup();
+  }
+});
+
+test('uhm-025: stale WASM artifact_sha256 and deferred/upgrade discovery work rows upgrade cleanly and execute HTTP discovery', async () => {
+  const h = await makeMlsHarness();
+  const { cid, user, manager, storage } = h;
+  try {
+    const wasmBytes = fs.readFileSync(
+      new URL('../src/encryption/wasm/openmls_wasm_bg.wasm', import.meta.url),
+    );
+    const { sha256Hex } = require('../dist/index.cjs');
+    const currentArtifact = sha256Hex(wasmBytes);
+    const oldDeployArtifact = '1'.repeat(64);
+    assert.notEqual(oldDeployArtifact, currentArtifact);
+    manager._wasmArtifactSha256 = currentArtifact;
+    manager.client = {
+      activeChannels: {
+        [cid]: {
+          data: { mls_enabled: true },
+          state: { members: { [user]: { user_id: user, created_at: '2026-12-01T00:00:00Z' } } },
+        },
+      },
+      dispatchEvent: () => {},
+    };
+
+    let discoverCalls = 0;
+    manager.e2eeClient = {
+      discoverMlsRecovery: async (cids) => {
+        discoverCalls += 1;
+        return {
+          protocol_version: 1,
+          capability: { protocol_version: 1 },
+          states: Object.fromEntries(
+            cids.map((c) => [
+              c,
+              {
+                result: 'state',
+                generation: {
+                  group_generation: 0,
+                  group_id: null,
+                  current_epoch: 0,
+                  membership_version: '1',
+                  state: 'ready',
+                  reason: 'ok',
+                  retryable: false,
+                },
+                group_info_refresh: null,
+              },
+            ]),
+          ),
+        };
+      },
+    };
+
+    // Seed an idle persisted discovery row from an older Web build (different artifact_sha256)
+    // that had also been poisoned into disposition='deferred', reason='upgrade'.
+    const coordinator = manager._getRecoveryDiscoveryCoordinator();
+    coordinator.arm = () => {};
+    const guard = coordinator.context.captureOwner([cid]);
+    const oldRow = {
+      version: 1,
+      user_id: user,
+      device_id: 'device-1',
+      cid,
+      job_id: crypto.randomUUID(),
+      signing_identity_sha256: sha256Hex(manager.identity.signature_public_key()),
+      artifact_sha256: oldDeployArtifact,
+      hint: null,
+      retry_at: Date.now() - 10_000,
+      attempts: 3,
+      lease_id: null,
+      disposition: 'deferred',
+      reason: 'upgrade',
+    };
+    await storage.saveRecoveryDiscoveryWork(
+      user,
+      'device-1',
+      [{ cid, expected: null, next: oldRow }],
+      guard.owner,
+      guard.assertOwner,
+    );
+
+    const result = await coordinator.request([cid]);
+    assert.equal(discoverCalls, 1, 'upgraded Web build must execute HTTP discovery instead of silently failing');
+    assert.equal(result.states[cid]?.result, 'state');
+    const saved = (await storage.loadRecoveryDiscoveryWork('device-1', [cid]))[cid];
+    assert.equal(saved.artifact_sha256, currentArtifact);
+    assert.equal(saved.disposition, 'settled');
+    coordinator.stop();
+  } finally {
+    manager.destroy();
+    await storage.close();
+  }
+});
+
+test('uhm-023: hydrated group unread count subtracts blocked messages, survives block/unblock/markRead, and filters E2EE projections & search', async () => {
+  const client = new ErmisChat('test-key', 'project-id', 'https://example.invalid', { browser: false });
+  client.userID = 'user-a';
+  client.user = { id: 'user-a', name: 'Alice' };
+  client.projectId = 'proj-1';
+  client.post = async (url) => {
+    if (String(url).endsWith('/contacts/list')) {
+      return {
+        project_id_user_ids: {
+          'proj-1': [
+            { user_id: 'user-a', other_id: 'user-b', relation_status: 'blocked' },
+            { user_id: 'user-c', other_id: 'user-a', relation_status: 'blocked' },
+          ],
+        },
+      };
+    }
+    return {};
+  };
+
+  // Hydrate group channel BEFORE refreshBlockedUsers() resolves (realistic cold-start race):
+  // Server reports 3 unread messages after m0: 1 from Carol (user-c) + 2 from Blocked B (user-b).
+  const grp = client.channel('team', `uhm023-hydrated-${++seq}`);
+  grp.data = { cid: grp.cid, type: 'team', id: grp.id, mls_enabled: true };
+  client.activeChannels[grp.cid] = grp;
+  grp._initializeState({
+    channel: {
+      cid: grp.cid,
+      type: 'team',
+      id: grp.id,
+      mls_enabled: true,
+      members: [
+        { user_id: 'user-a', user: { id: 'user-a', name: 'Alice' } },
+        { user_id: 'user-b', user: { id: 'user-b', name: 'Blocked B' } },
+        { user_id: 'user-c', user: { id: 'user-c', name: 'Carol' } },
+      ],
+    },
+    membership: { user_id: 'user-a', channel_role: 'member' },
+    messages: [
+      { id: 'm0', type: 'regular', text: 'already read', user_id: 'user-c', user: { id: 'user-c' }, created_at: '2026-12-17T09:59:00.000Z' },
+      { id: 'm1', type: 'regular', text: 'carol unread', user_id: 'user-c', user: { id: 'user-c' }, created_at: '2026-12-17T10:01:00.000Z' },
+      { id: 'm2', type: 'regular', text: 'blocked unread 1', user_id: 'user-b', user: { id: 'user-b' }, created_at: '2026-12-17T10:02:00.000Z' },
+      { id: 'm3', type: 'regular', text: 'blocked unread 2', user_id: 'user-b', user: { id: 'user-b' }, created_at: '2026-12-17T10:03:00.000Z' },
+    ],
+    read: [
+      {
+        user: { id: 'user-a', name: 'Alice' },
+        last_read: '2026-12-17T10:00:00.000Z',
+        last_read_message_id: 'm0',
+        unread_messages: 3,
+      },
+    ],
+  });
+  assert.equal(grp.state.unreadCount, 3, 'before contacts refresh resolves, raw server unread is shown');
+
+  // Once blocked list loads, hydrated group unread count immediately drops from 3 to 1 (only Carol)
+  await client.refreshBlockedUsers();
+  assert.equal(client.isUserBlocked('user-b'), true);
+  assert.equal(client.isUserBlocked('user-c'), false);
+  assert.equal(grp.state.unreadCount, 1, 'blocked unread messages subtracted from hydrated unread badge');
+
+  // Partial DM channel payload without boolean membership.blocked must NOT wipe blocked state
+  const partialDm = client.channel('messaging', `uhm023-partial-dm-${seq}`);
+  partialDm.state.members = {
+    'user-a': { user_id: 'user-a', channel_role: 'owner' },
+    'user-b': { user_id: 'user-b', channel_role: 'owner' },
+  };
+  partialDm.state.membership = { user_id: 'user-a', channel_role: 'owner' };
+  client._syncBlockedUsersFromChannels([partialDm]);
+  assert.equal(client.isUserBlocked('user-b'), true, 'partial DM membership without blocked boolean must not clear blocked set');
+
+  // E2EE attachment projection filtering & local E2EE search filtering
+  const storage = new IndexedDBEncryptionStorage(`uhm023-proj-${seq}`);
+  try {
+    await storage.saveMessage({
+      id: 'm2',
+      cid: grp.cid,
+      user_id: 'user-b',
+      text: 'secret keyword from blocked B',
+      created_at: '2026-12-17T10:02:00.000Z',
+      type: 'regular',
+    });
+    await storage.saveMessage({
+      id: 'm1',
+      cid: grp.cid,
+      user_id: 'user-c',
+      text: 'secret keyword from Carol',
+      created_at: '2026-12-17T10:01:00.000Z',
+      type: 'regular',
+    });
+    const mgr = new EncryptionManager();
+    mgr.initialized = true;
+    mgr.storage = storage;
+    mgr.client = client;
+    mgr.e2eeClient = {
+      queryE2eeAttachments: async () => ({
+        attachments: [
+          {
+            attachment_id: 'att-b',
+            message_id: 'm2',
+            cid: grp.cid,
+            created_by_user_id: 'user-b',
+            created_at: '2026-12-17T10:02:00.000Z',
+            updated_at: '2026-12-17T10:02:00.000Z',
+            assets: [{ kind: 'original', cipher_size: 123 }],
+          },
+          {
+            attachment_id: 'att-c',
+            message_id: 'm1',
+            cid: grp.cid,
+            created_by_user_id: 'user-c',
+            created_at: '2026-12-17T10:01:00.000Z',
+            updated_at: '2026-12-17T10:01:00.000Z',
+            assets: [{ kind: 'original', cipher_size: 456 }],
+          },
+        ],
+        has_more: false,
+      }),
+    };
+    client.encryptionManager = mgr;
+
+    const projWhileBlocked = (await mgr.queryE2eeAttachmentMessages('team', grp.id)).attachments.map((a) => a.id);
+    assert.deepEqual(projWhileBlocked, ['att-c'], 'E2EE attachment projection from blocked user must be hidden');
+
+    const searchWhileBlocked = await grp.searchMessage('secret keyword', 0);
+    assert.deepEqual(
+      searchWhileBlocked.messages.map((m) => m.id),
+      ['m1'],
+      'E2EE local search must exclude blocked user in group',
+    );
+
+    // Unblock restores unread count (3), E2EE attachment projection, and E2EE search results
+    client._setUserBlocked('user-b', false);
+    assert.equal(grp.state.unreadCount, 3, 'unblocking restores hydrated unread count before markRead');
+    const projAfterUnblock = (await mgr.queryE2eeAttachmentMessages('team', grp.id)).attachments.map((a) => a.id);
+    assert.deepEqual(projAfterUnblock, ['att-b', 'att-c']);
+    const searchAfterUnblock = await grp.searchMessage('secret keyword', 0);
+    assert.deepEqual(searchAfterUnblock.messages.map((m) => m.id), ['m2', 'm1']);
+
+    // markRead zeroes both unreadCount and self read baseline so subsequent block/unblock stays 0
+    await grp.markRead();
+    assert.equal(grp.state.unreadCount, 0);
+    client._setUserBlocked('user-b', true);
+    client._setUserBlocked('user-b', false);
+    assert.equal(grp.state.unreadCount, 0, 'markRead must stay 0 across subsequent block/unblock');
+  } finally {
+    await storage.close();
+  }
+});
+
+test('uhm-020: newly joined/re-invited scope is not starved by unrelated background sync for realtime decrypt or Ready revalidation', async () => {
+  const h = await makeMlsHarness();
+  const { cid: rejoinedCid, manager, storage } = h;
+  const bgCid = `team:uhm020-bg-${++seq}`;
+  try {
+    const sub = manager.subscribeE2eeState(rejoinedCid, () => {});
+    const initial = await manager.refreshE2eeState(rejoinedCid);
+    assert.equal(initial.state, 'ready');
+
+    // Simulate a long-running global startup sync covering ONLY unrelated background channel `bgCid`
+    manager._startSyncGate();
+    let releaseBgSync;
+    manager._syncWorkPromise = new Promise((resolve) => { releaseBgSync = resolve; });
+    manager._setCycleTargetScopes([bgCid]);
+
+    // 1. Background channel remains safely gated, while rejoined channel (not in bg target set) must NOT block realtime decrypt!
+    assert.equal(manager.isSyncingScope(bgCid), true, 'background target scope must remain gated until synced');
+    assert.equal(manager.isSyncingScope(rejoinedCid), false, 're-invited channel outside active sync cycle must NOT be gated');
+    let rejoinedWaitResolved = false;
+    await Promise.race([
+      manager.waitForScopeSync(rejoinedCid).then(() => { rejoinedWaitResolved = true; }),
+      new Promise((_, rej) => setTimeout(() => rej(new Error('waitForScopeSync starved on unrelated bg sync')), 300)),
+    ]);
+    assert.equal(rejoinedWaitResolved, true);
+
+    // 2. If an unrelated background commit downgrades rejoinedCid to local_checkpoint_pending while _syncWorkPromise is still pending,
+    //    _wakeSubscribedReadyRevalidation MUST re-prove rejoinedCid immediately without awaiting _syncWorkPromise!
+    manager._publishCommonState(manager._commonSnapshot(rejoinedCid, 'repairing', 'local_checkpoint_pending'));
+    assert.equal(manager.getE2eeState(rejoinedCid)?.state, 'repairing');
+    manager._queueSubscribedReadyRevalidation(rejoinedCid);
+    manager._wakeSubscribedReadyRevalidation();
+
+    const deadline = Date.now() + 2000;
+    while (Date.now() < deadline && manager.getE2eeState(rejoinedCid)?.state !== 'ready') {
+      await new Promise((r) => setTimeout(r, 20));
+    }
+    assert.equal(
+      manager.getE2eeState(rejoinedCid)?.state,
+      'ready',
+      `expected rejoined channel Ready revalidation to finish while bg sync is still in-flight, got ${JSON.stringify(manager.getE2eeState(rejoinedCid))}`,
+    );
+
+    // 3. Even if rejoinedCid WAS initially in _cycleTargetScopes, an explicit waiter must wake immediately once _markCycleScopeSynced fires
+    manager._setCycleTargetScopes([bgCid, rejoinedCid]);
+    assert.equal(manager.isSyncingScope(rejoinedCid), true);
+    let woken = false;
+    const waitP = manager.waitForScopeSync(rejoinedCid).then(() => { woken = true; });
+    manager._markCycleScopeSynced(rejoinedCid);
+    await waitP;
+    assert.equal(woken, true);
+    assert.equal(manager.isSyncingScope(rejoinedCid), false);
+
+    sub.unsubscribe();
+    manager._finishSyncGate();
+    releaseBgSync();
+  } finally {
+    manager.destroy();
+    await storage.close();
+  }
+});
+
+test('uhm-020: owned sharded receive group-handle reload keeps subscribed channel Ready without stranding local_checkpoint_pending', async () => {
+  const h = await makeMlsHarness();
+  const { cid, manager, storage } = h;
+  try {
+    const sub = manager.subscribeE2eeState(cid, () => {});
+    const initial = await manager.refreshE2eeState(cid);
+    assert.equal(initial.state, 'ready');
+
+    // Simulate sharded receive path inside _withProviderMutation:
+    // reload native group handle on the same active provider, retire proof, adopt owned group swap, and verify hot reproof succeeds.
+    await manager._withProviderMutation(async (provider, assertCurrent) => {
+      const prior = manager.groups.get(cid);
+      const reloaded = wasm.Group.load(provider, cid);
+      const guard = manager._providerWriteGuard();
+      const bytes = new Uint8Array(provider.to_bytes());
+      await storage.saveProviderState(manager.userId, manager.deviceId, bytes, guard);
+      assertCurrent();
+      manager.groups.set(cid, reloaded);
+      prior.free?.();
+      manager._advanceProviderRevision(guard);
+      manager._adoptOwnedGroupHandleSwap(cid, prior, reloaded);
+    });
+
+    assert.equal(
+      manager.getE2eeState(cid)?.state,
+      'ready',
+      `expected owned sharded handle reload to re-prove Ready immediately, got ${JSON.stringify(manager.getE2eeState(cid))}`,
+    );
+    assert.equal(manager.canEnqueueApplicationSend(cid), true);
+    sub.unsubscribe();
+  } finally {
+    manager.destroy();
+    await storage.close();
   }
 });

@@ -95,7 +95,11 @@ export function useNotification(activeChannel: ChannelType | null | undefined) {
 
     const handleNewMessage = (event: any) => {
       // Ignore messages from the current user
-      if (event.user?.id === client.userID) return;
+      const senderId = event.user?.id || event.message?.user?.id || event.message?.user_id;
+      if (senderId === client.userID) return;
+
+      // Ignore messages from users blocked by the current user (group/topic E2EE & standard)
+      if (event.message?.type !== 'system' && senderId && client.isUserBlocked?.(senderId)) return;
 
       // Ignore if no channel info
       const channelCid = event.cid;

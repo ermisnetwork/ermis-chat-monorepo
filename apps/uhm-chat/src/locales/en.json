@@ -303,6 +303,8 @@
     "toggle_label": "End-to-end encrypted",
     "toggle_description": "Messages and attachments are encrypted for channel members.",
     "unavailable": "E2EE is unavailable until encryption is initialized.",
+    "missing_key_packages": "Cannot create encrypted channel. These members haven't activated end-to-end encryption yet: {{names}}. Ask them to sign in once on an updated app, or remove them to continue.",
+    "recipient_recovery_required": "A selected member must open the app to refresh their encryption keys before joining an encrypted channel.",
     "recovery_history_gap": "Some older messages are unavailable",
     "recovery_view_history": "View history",
     "recovery_icon": "Sending unavailable",

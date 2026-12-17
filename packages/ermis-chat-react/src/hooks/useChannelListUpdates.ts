@@ -35,11 +35,28 @@ const isPendingRawE2eeMessage = (message: any) => {
   );
 };
 
+const latestVisibleMessage = (channel: Channel): any => {
+  const messages = channel.state?.latestMessages;
+  if (!messages || messages.length === 0) return undefined;
+  const client = (channel as any).getClient?.() || (channel as any).client;
+  const isDirect = channel.type === 'messaging';
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const msg: any = messages[i];
+    if (!msg) continue;
+    const senderId = msg.user?.id || msg.user_id;
+    if (!isDirect && msg.type !== 'system' && senderId && typeof client?.isUserBlocked === 'function' && client.isUserBlocked(senderId)) {
+      continue;
+    }
+    return msg;
+  }
+  return undefined;
+};
+
 const getChannelListRevision = (channels: Channel[]) =>
   JSON.stringify(
     channels.map((channel) => {
       const membership = channel.state?.membership as Record<string, unknown> | undefined;
-      const lastMessage = channel.state?.latestMessages?.[channel.state.latestMessages.length - 1] as any;
+      const lastMessage = latestVisibleMessage(channel);
       return [
         channel.cid,
         getLastMessageTime(channel),
@@ -64,7 +81,7 @@ const getChannelListRevision = (channels: Channel[]) =>
         lastMessage?.deleted_at,
         (channel.state?.topics || []).map((topic) => {
           const current = channel.getClient?.()?.activeChannels?.[topic.cid] || topic;
-          const head = current.state?.latestMessages?.slice(-1)[0] as any;
+          const head = latestVisibleMessage(current);
           return [current.cid, getLastMessageTime(current), head?.id, head?.text,
             head?.type, head?.display_type, head?.content_type, head?.e2ee_status, head?.updated_at, head?.deleted_at];
         }),
@@ -124,6 +141,14 @@ export function useChannelListUpdates(
       if (!eventCid) return;
 
       const isOwnMessage = event.user?.id === client.userID;
+      const senderId = event.user?.id || event.message?.user?.id || (event.message as any)?.user_id;
+      const isBlockedSender =
+        event.message?.type !== 'system' &&
+        !eventCid.startsWith('messaging:') &&
+        Boolean(senderId && typeof (client as any).isUserBlocked === 'function' && (client as any).isUserBlocked(senderId));
+      if (isBlockedSender) {
+        return;
+      }
 
       // If the new message is on the active channel and from someone else,
       // mark it as read immediately so unreadCount resets to 0.
@@ -545,6 +570,7 @@ export function useChannelListUpdates(
     const sub24 = client.on('message.updated', publishCurrentChannels);
     const sub25 = client.on('channels.queried', publishCurrentChannels);
     const sub26 = client.on('channel.updated', handleGenericUpdate);
+    const sub27 = client.on('contacts.blocked_updated' as any, handleGenericUpdate);
 
     return () => {
       sub1.unsubscribe();
@@ -574,6 +600,7 @@ export function useChannelListUpdates(
       sub24.unsubscribe();
       sub25.unsubscribe();
       sub26.unsubscribe();
+      sub27.unsubscribe();
     };
   }, [client, setChannelsRaw, setActiveChannel, sortByRecency]);
 }

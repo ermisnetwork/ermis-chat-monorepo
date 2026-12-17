@@ -70,6 +70,9 @@ export function useTotalUnreadCount(): number {
       'notification.invite_accepted',
       'notification.message_new',
       'notification.mark_read',
+      'member.blocked',
+      'member.unblocked',
+      'contacts.blocked_updated',
     ];
 
     eventsToListen.forEach((event) => client.on(event, handleEvent));

@@ -119,6 +119,34 @@ export const useMessageSearch = ({ channel, isOpen, debounceMs = 500 }: UseMessa
 
   const { client } = useChatCore();
 
+  // Refresh active search results when the blocked-user set changes (block hides, unblock restores).
+  useEffect(() => {
+    if (!client || !channel || !isOpen) return;
+    let cancelled = false;
+    const sub = client.on('contacts.blocked_updated' as any, async () => {
+      const currentQuery = queryRef.current;
+      if (!currentQuery.trim()) return;
+      offsetRef.current = 0;
+      try {
+        const response = await channel.searchMessage(currentQuery, 0);
+        if (cancelled || queryRef.current !== currentQuery) return;
+        if (!response) {
+          setResults([]);
+          setHasMore(false);
+        } else {
+          setResults(response.messages || []);
+          setHasMore((response.messages?.length || 0) >= 25);
+        }
+      } catch {
+        // Keep current state if re-query fails transiently.
+      }
+    });
+    return () => {
+      cancelled = true;
+      sub.unsubscribe();
+    };
+  }, [client, channel, isOpen]);
+
   // Derived userMap for resolving mentions, with a lowercase variant for fast lookup
   const userMaps = useMemo(() => {
     const original = buildUserMap(channel.state, client?.state?.users);

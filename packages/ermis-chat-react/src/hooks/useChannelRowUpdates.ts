@@ -90,6 +90,7 @@ export function useChannelRowUpdates(channel: Channel, currentUserId?: string) {
     const sub15b = client.on('e2ee.message_terminal_unavailable' as any, handleE2eePreviewUpdate);
     const sub16 = client.on('e2ee.local_messages_loaded' as any, handleE2eePreviewUpdate);
     const sub17 = client.on('e2ee.post_join_sync' as any, handleE2eePreviewUpdate);
+    const subBlockedContacts = client.on('contacts.blocked_updated' as any, handleUpdate);
 
     // Topic support: listen for ban events on parent channel too
     let sub18: { unsubscribe: () => void } | undefined;
@@ -132,6 +133,7 @@ export function useChannelRowUpdates(channel: Channel, currentUserId?: string) {
       sub15b.unsubscribe();
       sub16.unsubscribe();
       sub17.unsubscribe();
+      subBlockedContacts.unsubscribe();
       if (sub18) sub18.unsubscribe();
       if (sub19) sub19.unsubscribe();
       subMemberUpdated.unsubscribe();

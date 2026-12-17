@@ -76,6 +76,7 @@ export function CollapsedChannelSidebar({
       client.on('member.removed', bumpAfterCleanup),
       client.on('channel.deleted', bumpAfterCleanup),
       client.on('notification.channel_deleted', bumpAfterCleanup),
+      client.on('contacts.blocked_updated' as any, bump),
     ]
     return () => {
       if (cleanupTimer) clearTimeout(cleanupTimer)

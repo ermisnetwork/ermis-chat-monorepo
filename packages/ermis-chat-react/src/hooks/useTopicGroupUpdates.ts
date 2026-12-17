@@ -88,6 +88,7 @@ export function useTopicGroupUpdates(
     subs.push(client.on('sync.failed', bump));
     subs.push(client.on('channel.deleted', handleE2eePreviewUpdate));
     subs.push(client.on('notification.channel_deleted', handleE2eePreviewUpdate));
+    subs.push(client.on('contacts.blocked_updated' as any, bump));
 
     // Topic children events
     const currentTopics = channel.state?.topics || [];

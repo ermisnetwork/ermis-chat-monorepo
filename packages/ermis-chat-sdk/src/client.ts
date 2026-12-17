@@ -211,6 +211,7 @@ export class ErmisChat<ErmisChatGenerics extends ExtendableGenerics = DefaultGen
   private _refreshScopeIsCurrent: (() => boolean) | null = null;
   private _connectAttempt: { userId: string; promise: ConnectAPIResponse<ErmisChatGenerics>; isCurrent: () => boolean } | null = null;
   private endUserApi!: EndUserClientApi<ErmisChatGenerics>;
+  private _blockedUserIds = new Set<string>();
 
   private eventSource: EventSourcePolyfill | null = null;
 
@@ -649,6 +650,14 @@ export class ErmisChat<ErmisChatGenerics extends ExtendableGenerics = DefaultGen
             if (profileScope.isCurrent()) this.logger('error', 'client:connectUser() - failed to fetch full user profile', { err });
           });
 
+        // Refresh blocked-user list in the background so group/topic filtering has
+        // current state even before the user opens the Contacts panel.
+        this.refreshBlockedUsers().catch((err) => {
+          if (profileScope.isCurrent()) {
+            this.logger('warn', 'client:connectUser() - failed to refresh blocked users', { err });
+          }
+        });
+
         await this._restorePendingStandardAttachmentUploads(); assertCurrent();
         return result;
       } catch (err) {
@@ -673,6 +682,7 @@ export class ErmisChat<ErmisChatGenerics extends ExtendableGenerics = DefaultGen
   _setUser(user: UserResponse<ErmisChatGenerics>) {
     if (this.userID !== user.id) {
       this._presentedHistoryCids.clear();
+      this._blockedUserIds.clear();
       if (this._historyProgress) {
         this._historyProgress = null;
         this._sessionProgressSnapshot = null;
@@ -830,7 +840,7 @@ export class ErmisChat<ErmisChatGenerics extends ExtendableGenerics = DefaultGen
     const userId = this.userID, deviceId = this.deviceId, uploads = this.standardAttachmentUploadStorage;
     const interval = this.cleaningIntervalRef;
     const epoch = ++this._hostSyncScopeEpoch;
-    this._sessionReadiness = undefined; this._dismissedSessionProgress = undefined; this._sessionEncryptionInitialization = undefined; this._sessionProgressSnapshot = null; this._progressJobs.clear(); this._progressCycle = null; this._historyProgress = null; this._presentedHistoryCids.clear(); this._mlsRemovalQueues.clear(); this._startupMetadata.clear(); this._metadataQueries.clear(); this.pendingGroupInfoRefreshEvents = []; this.latestKeyPackagesRemaining = undefined; this.latestKeyPackageRefill = undefined;
+    this._sessionReadiness = undefined; this._dismissedSessionProgress = undefined; this._sessionEncryptionInitialization = undefined; this._sessionProgressSnapshot = null; this._progressJobs.clear(); this._progressCycle = null; this._historyProgress = null; this._presentedHistoryCids.clear(); this._blockedUserIds.clear(); this._mlsRemovalQueues.clear(); this._startupMetadata.clear(); this._metadataQueries.clear(); this.pendingGroupInfoRefreshEvents = []; this.latestKeyPackagesRemaining = undefined; this.latestKeyPackageRefill = undefined;
     const ownsHost = () => epoch === this._hostSyncScopeEpoch && this.userID === userId && this.deviceId === deviceId &&
       this.encryptionManager === manager && this.messageStorage === storage && this.userCache === cache &&
       this.activeChannels === channels && this.wsConnection === connection && this.tokenManager === tokens &&
@@ -1722,6 +1732,24 @@ export class ErmisChat<ErmisChatGenerics extends ExtendableGenerics = DefaultGen
       }
     }
 
+    if ((event.type === 'member.blocked' || event.type === 'member.unblocked') && event.cid) {
+      const currentUserId = this.userID || this.user?.id;
+      const actorId = event.member?.user_id || event.member?.user?.id || event.user?.id;
+      const isDirect = event.channel_type === 'messaging' || event.cid.startsWith('messaging:');
+      if (isDirect && actorId && currentUserId && actorId === currentUserId) {
+        const channel = this.activeChannels[event.cid];
+        const peerId = this._resolveDirectPeerUserId(channel, (event as any).channel?.members);
+        if (peerId) {
+          this._setUserBlocked(peerId, event.type === 'member.blocked');
+        } else {
+          // Multi-device fallback when DM channel isn't hydrated in activeChannels yet.
+          this.refreshBlockedUsers().catch((err) => {
+            this.logger('warn', 'client:_handleClientEvent() - failed to refresh blocked users', { err });
+          });
+        }
+      }
+    }
+
     if ((event.type === 'channel.deleted' || event.type === 'notification.channel_deleted') && event.cid) {
       client.state.deleteAllChannelReference(event.cid);
       this.activeChannels[event.cid]?.state.clearMessages();
@@ -2227,8 +2255,148 @@ export class ErmisChat<ErmisChatGenerics extends ExtendableGenerics = DefaultGen
     return usersResponse;
   }
 
+  isUserBlocked(userId?: string | null): boolean {
+    const currentUserId = this.userID || this.user?.id;
+    if (!userId || userId === currentUserId) return false;
+    return this._blockedUserIds.has(userId);
+  }
+
+  getBlockedUserIds(): string[] {
+    return Array.from(this._blockedUserIds);
+  }
+
+  private _recomputeActiveChannelsUnreadCounts(): void {
+    for (const channel of Object.values(this.activeChannels || {})) {
+      if (channel && typeof (channel as any)._recomputeVisibleUnreadCount === 'function') {
+        (channel as any)._recomputeVisibleUnreadCount();
+      }
+    }
+  }
+
+  setBlockedUserIds(userIds: Iterable<string>): boolean {
+    const currentUserId = this.userID || this.user?.id;
+    const next = new Set<string>();
+    for (const id of userIds) {
+      if (typeof id === 'string' && id && id !== currentUserId) next.add(id);
+    }
+    let changed = next.size !== this._blockedUserIds.size;
+    if (!changed) {
+      for (const id of next) {
+        if (!this._blockedUserIds.has(id)) {
+          changed = true;
+          break;
+        }
+      }
+    }
+    if (!changed) return false;
+    this._blockedUserIds = next;
+    this._recomputeActiveChannelsUnreadCounts();
+    this.dispatchEvent({
+      type: 'contacts.blocked_updated' as any,
+      blocked_user_ids: Array.from(next),
+    } as unknown as Event<ErmisChatGenerics>);
+    return true;
+  }
+
+  _setUserBlocked(userId: string | undefined | null, blocked: boolean): boolean {
+    const currentUserId = this.userID || this.user?.id;
+    if (!userId || userId === currentUserId) return false;
+    const had = this._blockedUserIds.has(userId);
+    if (blocked === had) return false;
+    if (blocked) this._blockedUserIds.add(userId);
+    else this._blockedUserIds.delete(userId);
+    this._recomputeActiveChannelsUnreadCounts();
+    this.dispatchEvent({
+      type: 'contacts.blocked_updated' as any,
+      user_id: userId,
+      blocked,
+      blocked_user_ids: Array.from(this._blockedUserIds),
+    } as unknown as Event<ErmisChatGenerics>);
+    return true;
+  }
+
+  _resolveDirectPeerUserId(channel?: Channel<ErmisChatGenerics>, fallbackMembers?: unknown[]): string | undefined {
+    const selfId = this.userID || this.user?.id;
+    const memberIds: string[] = [];
+    if (channel?.state?.members) {
+      for (const [key, m] of Object.entries(channel.state.members)) {
+        const id = (m as any)?.user_id || (m as any)?.user?.id || key;
+        if (typeof id === 'string' && id) memberIds.push(id);
+      }
+    }
+    const rawList = Array.isArray(channel?.data?.members)
+      ? channel.data.members
+      : Array.isArray(fallbackMembers)
+      ? fallbackMembers
+      : [];
+    for (const m of rawList) {
+      const id = typeof m === 'string' ? m : (m as any)?.user_id || (m as any)?.user?.id;
+      if (typeof id === 'string' && id) memberIds.push(id);
+    }
+    return memberIds.find((id) => id && id !== selfId);
+  }
+
+  _syncBlockedUsersFromChannels(channels: Array<Channel<ErmisChatGenerics>>): void {
+    const selfId = this.userID || this.user?.id;
+    let changed = false;
+    for (const ch of channels) {
+      if (!ch || ch.type !== 'messaging') continue;
+      const peerId = this._resolveDirectPeerUserId(ch);
+      if (!peerId) continue;
+      const membership = ch.state?.membership as Record<string, unknown> | undefined;
+      const selfMember =
+        membership && typeof membership.blocked === 'boolean'
+          ? membership
+          : selfId && typeof (ch.state?.members?.[selfId] as any)?.blocked === 'boolean'
+          ? (ch.state.members[selfId] as Record<string, unknown>)
+          : undefined;
+      if (!selfMember) continue;
+      const isBlocked = Boolean(selfMember.blocked);
+      if (isBlocked && !this._blockedUserIds.has(peerId)) {
+        this._blockedUserIds.add(peerId);
+        changed = true;
+      } else if (!isBlocked && this._blockedUserIds.has(peerId)) {
+        this._blockedUserIds.delete(peerId);
+        changed = true;
+      }
+    }
+    if (changed) {
+      this._recomputeActiveChannelsUnreadCounts();
+      this.dispatchEvent({
+        type: 'contacts.blocked_updated' as any,
+        blocked_user_ids: Array.from(this._blockedUserIds),
+      } as unknown as Event<ErmisChatGenerics>);
+    }
+  }
+
+  async refreshBlockedUsers(): Promise<string[]> {
+    const scope = this._captureAuthScope();
+    const contactResponse = await this.post<ContactResponse>(this.baseURL + '/contacts/list', this._withProjectId({}));
+    scope.assertCurrent();
+    const currentUserId = this.userID || this.user?.id;
+    const contactGroups = this.projectId
+      ? contactResponse?.project_id_user_ids?.[this.projectId]
+      : Object.values(contactResponse?.project_id_user_ids || {}).flat();
+    const contacts = contactGroups || [];
+    const blockedIds = new Set<string>();
+    for (const contact of contacts) {
+      if (
+        contact?.relation_status === 'blocked' &&
+        Boolean(currentUserId) &&
+        contact.user_id === currentUserId &&
+        contact.other_id &&
+        contact.other_id !== currentUserId
+      ) {
+        blockedIds.add(contact.other_id);
+      }
+    }
+    this.setBlockedUserIds(blockedIds);
+    return Array.from(this._blockedUserIds);
+  }
+
   async queryContacts(): Promise<ContactResult> {
     const contactResponse = await this.post<ContactResponse>(this.baseURL + '/contacts/list', this._withProjectId({}));
+    const currentUserId = this.userID || this.user?.id;
     const contactGroups = this.projectId
       ? contactResponse.project_id_user_ids[this.projectId]
       : Object.values(contactResponse.project_id_user_ids).flat();
@@ -2238,7 +2406,9 @@ export class ErmisChat<ErmisChatGenerics extends ExtendableGenerics = DefaultGen
     // The contacts API only returns user IDs, so we must resolve full profiles separately.
     // getBatchUsers() also upserts into state.users, the IndexedDB cache, and updates
     // all active channel member/watcher references via _updateMemberWatcherReferences().
-    const contactUserIds = userIds.map((c: Contact) => c.other_id);
+    const contactUserIds = userIds
+      .map((c: Contact) => (c.user_id && c.user_id !== currentUserId ? c.user_id : c.other_id))
+      .filter((id): id is string => Boolean(id && id !== currentUserId));
     if (contactUserIds.length > 0) {
       try {
         await this.getBatchUsers(contactUserIds);
@@ -2249,21 +2419,31 @@ export class ErmisChat<ErmisChatGenerics extends ExtendableGenerics = DefaultGen
 
     const contact_users: UserResponse<ErmisChatGenerics>[] = [];
     const block_users: UserResponse<ErmisChatGenerics>[] = [];
+    const selfBlockedIds = new Set<string>();
 
     userIds.forEach((contact: Contact) => {
-      const userID = contact.other_id;
+      const isInitiatedBySelf = Boolean(currentUserId) && contact.user_id === currentUserId;
+      const userID = isInitiatedBySelf ? contact.other_id : contact.user_id;
+      if (!userID || userID === currentUserId) return;
       const state_user = this.state.users[userID];
       const user = state_user ? state_user : { id: userID };
       switch (contact.relation_status) {
         case 'blocked':
-          block_users.push(user);
+          if (isInitiatedBySelf) {
+            block_users.push(user);
+            selfBlockedIds.add(userID);
+          }
           break;
         case 'normal':
-          contact_users.push(user);
+          if (isInitiatedBySelf) {
+            contact_users.push(user);
+          }
           break;
         default:
       }
     });
+
+    this.setBlockedUserIds(selfBlockedIds);
 
     return {
       contact_users,
@@ -2900,6 +3080,7 @@ export class ErmisChat<ErmisChatGenerics extends ExtendableGenerics = DefaultGen
 
     assertQueryOwner();
     const { channels, userIds } = this.hydrateChannels(data.channels, stateOptions);
+    this._syncBlockedUsersFromChannels(channels);
     //   await this.getBatchUsers(userIds);
     // }
 

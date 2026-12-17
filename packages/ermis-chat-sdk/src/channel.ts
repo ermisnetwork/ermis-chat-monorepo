@@ -2033,6 +2033,12 @@ export class Channel<ErmisChatGenerics extends ExtendableGenerics = DefaultGener
         (this.state.members[currentUserId] as any).blocked = true;
       }
     }
+    if (this.type === 'messaging') {
+      const peerId = this.getClient()._resolveDirectPeerUserId(this);
+      if (peerId) {
+        this.getClient()._setUserBlocked(peerId, true);
+      }
+    }
     this.getClient().dispatchEvent({
       type: 'member.blocked',
       cid: this.cid,
@@ -2053,6 +2059,12 @@ export class Channel<ErmisChatGenerics extends ExtendableGenerics = DefaultGener
       }
       if (this.state.members?.[currentUserId]) {
         (this.state.members[currentUserId] as any).blocked = false;
+      }
+    }
+    if (this.type === 'messaging') {
+      const peerId = this.getClient()._resolveDirectPeerUserId(this);
+      if (peerId) {
+        this.getClient()._setUserBlocked(peerId, false);
       }
     }
     this.getClient().dispatchEvent({
@@ -2165,11 +2177,19 @@ export class Channel<ErmisChatGenerics extends ExtendableGenerics = DefaultGener
       // E2EE `/e2ee_attachments/query` returns one chronological stream across all types
       // (images, videos, files, voice) capped at 100/page. Paginate across pages so a 50-photo
       // message does not crowd out older files and voice recordings in Channel Info.
+      const filterBlockedAttachments = (items: any[]) =>
+        this.type === 'messaging'
+          ? items
+          : items.filter((item) => {
+              const senderId = item?.user_id || item?.user?.id;
+              return !senderId || !this.getClient().isUserBlocked(senderId);
+            });
       const e2eeResult = await manager.queryE2eeAttachmentMessages(this.type, this.id, {
         limit: 100,
         fetchAllPages: true,
         maxPages: 10,
       });
+      e2eeResult.attachments = filterBlockedAttachments(e2eeResult.attachments || []);
       const hasPreE2eeHistory = Boolean((this.data as any)?.mls_enabled_at);
       if (!hasPreE2eeHistory) {
         return e2eeResult;
@@ -2181,7 +2201,7 @@ export class Channel<ErmisChatGenerics extends ExtendableGenerics = DefaultGener
             attachment_types: ['image', 'video', 'file', 'voiceRecording', 'linkPreview'],
           },
         );
-        const standardItems = standardResponse?.attachments || [];
+        const standardItems = filterBlockedAttachments(standardResponse?.attachments || []);
         if (standardItems.length === 0) {
           return e2eeResult;
         }
@@ -2214,8 +2234,14 @@ export class Channel<ErmisChatGenerics extends ExtendableGenerics = DefaultGener
       },
     );
 
-    // Sort newest first
+    // Sort newest first & exclude blocked users' attachments in group/topic channels
     if (response.attachments) {
+      if (this.type !== 'messaging') {
+        response.attachments = response.attachments.filter((item: any) => {
+          const senderId = item?.user_id || item?.user?.id;
+          return !senderId || !this.getClient().isUserBlocked(senderId);
+        });
+      }
       response.attachments.sort(
         (a: any, b: any) => new Date(b.created_at).getTime() - new Date(a.created_at).getTime(),
       );
@@ -2286,9 +2312,19 @@ export class Channel<ErmisChatGenerics extends ExtendableGenerics = DefaultGener
       return { ...message, user };
     });
 
+    const hydrated = await this._hydrateE2eeMessagesFromLocalCache(messages);
+    const filtered =
+      this.type === 'messaging'
+        ? hydrated
+        : hydrated.filter((msg: any) => {
+            if (msg?.type === 'system') return true;
+            const senderId = msg?.user_id || msg?.user?.id;
+            return !senderId || !this.getClient().isUserBlocked(senderId);
+          });
     return {
       ...response?.search_result,
-      messages: await this._hydrateE2eeMessagesFromLocalCache(messages),
+      total: filtered.length,
+      messages: filtered,
     };
   }
 
@@ -2296,8 +2332,16 @@ export class Channel<ErmisChatGenerics extends ExtendableGenerics = DefaultGener
     const encryptionManager = this.getClient().encryptionManager;
     if (!encryptionManager?.storage) return null;
 
-    const matches = await encryptionManager.storage.searchMessagesByCid(this.cid, search_term, 100);
-    if (!matches || matches.length === 0) return null;
+    const rawMatches = await encryptionManager.storage.searchMessagesByCid(this.cid, search_term, 100);
+    const matches =
+      this.type === 'messaging'
+        ? rawMatches || []
+        : (rawMatches || []).filter((msg: any) => {
+            if (msg?.type === 'system') return true;
+            const senderId = msg?.user_id || msg?.user?.id;
+            return !senderId || !this.getClient().isUserBlocked(senderId);
+          });
+    if (matches.length === 0) return null;
 
     const stateUsers = Object.values(this.getClient().state.users);
     const messages = matches.slice(offset, offset + 25).map((message: any) => {
@@ -2563,6 +2607,18 @@ export class Channel<ErmisChatGenerics extends ExtendableGenerics = DefaultGener
     if (this.disconnected || role === 'pending' || role === 'rejected' || role === 'skipped') {
       return {} as APIResponse;
     }
+    const selfId = this.getClient().userID || this.getClient().user?.id;
+    const latestMsg = this.state?.latestMessages?.[this.state.latestMessages.length - 1];
+    if (selfId && this.state?.read?.[selfId]) {
+      this.state.read[selfId].unread_messages = 0;
+      const latestTime = latestMsg?.created_at ? new Date(latestMsg.created_at) : new Date();
+      if (Number.isFinite(latestTime.getTime())) {
+        this.state.read[selfId].last_read = latestTime;
+      }
+      if (latestMsg?.id) {
+        this.state.read[selfId].last_read_message_id = latestMsg.id;
+      }
+    }
     if (this.state.unreadCount > 0) {
       this.state.unreadCount = 0;
       this.getClient().dispatchEvent({
@@ -2647,8 +2703,10 @@ export class Channel<ErmisChatGenerics extends ExtendableGenerics = DefaultGener
   // TODO: KhoaKheu Add mute Users later, confict here
   _countMessageAsUnread(message: FormatMessageResponse<ErmisChatGenerics> | MessageResponse<ErmisChatGenerics>) {
     if (message.parent_id && !message.show_in_channel) return false;
-    if (message.user?.id === this.getClient().userID) return false;
+    const senderId = message.user?.id || (message as any).user_id;
+    if (senderId === this.getClient().userID) return false;
     if (message.type === 'system') return false;
+    if (senderId && this.getClient().isUserBlocked(senderId)) return false;
 
     // Return false if channel doesn't allow read events.
     if (Array.isArray(this.data?.own_capabilities) && !this.data?.own_capabilities.includes('read-events'))
@@ -2668,6 +2726,62 @@ export class Channel<ErmisChatGenerics extends ExtendableGenerics = DefaultGener
       }
     }
     return count;
+  }
+
+  /**
+   * Recomputes the visible unread badge count for group/topic channels by subtracting
+   * unread messages sent by currently-blocked users from the server/raw read baseline.
+   * Restores automatically when the user unblocks (unless already marked read).
+   */
+  _recomputeVisibleUnreadCount(): void {
+    const client = this.getClient();
+    const selfId = client.userID || client.user?.id;
+    if (!selfId || !this.state?.read?.[selfId]) return;
+    const selfRead = this.state.read[selfId];
+    const rawUnread = Math.max(0, Number(selfRead.unread_messages) || 0);
+    if (this.type === 'messaging' || rawUnread === 0) {
+      this.state.unreadCount = rawUnread;
+      return;
+    }
+    const messages = this.state.latestMessages || [];
+    if (messages.length === 0) {
+      this.state.unreadCount = rawUnread;
+      return;
+    }
+
+    const lastReadId = selfRead.last_read_message_id;
+    const lastReadIndex = lastReadId ? messages.findIndex((m) => m?.id === lastReadId) : -1;
+    const lastReadTime = selfRead.last_read instanceof Date
+      ? selfRead.last_read.getTime()
+      : selfRead.last_read
+      ? new Date(selfRead.last_read).getTime()
+      : 0;
+
+    let blockedUnreadInWindow = 0;
+    const startIdx = lastReadIndex >= 0 ? lastReadIndex + 1 : 0;
+    for (let i = startIdx; i < messages.length; i += 1) {
+      const msg: any = messages[i];
+      if (!msg) continue;
+      if (lastReadIndex < 0 && Number.isFinite(lastReadTime) && lastReadTime > 0) {
+        const msgTime = msg.created_at instanceof Date
+          ? msg.created_at.getTime()
+          : msg.created_at
+          ? new Date(msg.created_at).getTime()
+          : 0;
+        if (!(msgTime > lastReadTime)) continue;
+      }
+      if (msg.parent_id && !msg.show_in_channel) continue;
+      if (msg.type === 'system' || msg.type === 'deleted' || msg.display_type === 'deleted' || msg.deleted_at) {
+        continue;
+      }
+      const senderId = msg.user?.id || msg.user_id;
+      if (!senderId || senderId === selfId) continue;
+      if (client.isUserBlocked(senderId)) {
+        blockedUnreadInWindow += 1;
+      }
+    }
+
+    this.state.unreadCount = Math.max(0, rawUnread - blockedUnreadInWindow);
   }
 
   getUnreadMemberCount() {
@@ -3261,11 +3375,108 @@ export class Channel<ErmisChatGenerics extends ExtendableGenerics = DefaultGener
     ]);
   }
 
+  private _isLocalOnlyFailedMessage(
+    message?: MessageResponse<ErmisChatGenerics> | FormatMessageResponse<ErmisChatGenerics> | null,
+  ): boolean {
+    if (!message) return false;
+    const status = (message as any).status;
+    if (status !== 'error' && status !== 'failed_offline' && status !== 'failed') return false;
+    const msgSeq = Number((message as any).msg_seq);
+    return !(Number.isFinite(msgSeq) && msgSeq > 0);
+  }
+
+  private async _deleteLocalOnlyFailedMessage(
+    messageId: string,
+    target: MessageResponse<ErmisChatGenerics> | FormatMessageResponse<ErmisChatGenerics>,
+  ): Promise<APIResponse & { message: MessageResponse<ErmisChatGenerics> }> {
+    const client = this.getClient();
+    const encryptionMgr = client.encryptionManager;
+    const pendingE2ee = await encryptionMgr?.storage?.loadPendingE2eeSend?.(messageId).catch(() => null);
+
+    // Preserve outcome_unknown invariant: if the message already confirmed sent on the server,
+    // callers must delete via the server endpoint instead of local-only cleanup.
+    if (pendingE2ee?.status === 'sent') {
+      throw Object.assign(new Error('Pending E2EE message already sent'), { code: 'pending_e2ee_already_sent' });
+    }
+
+    // Cancel durable E2EE pending send if present:
+    // - When application_http_started / mls_ciphertext exists, cancelPendingE2eeSend keeps a
+    //   durable 'canceled' ('acceptance_unknown_after_cancel') record rather than wiping outcome proof.
+    // - Otherwise it removes the pre-HTTP pending record cleanly.
+    if (pendingE2ee && encryptionMgr?.cancelPendingE2eeSend) {
+      try {
+        await encryptionMgr.cancelPendingE2eeSend(messageId);
+      } catch (err: any) {
+        if (err?.code === 'pending_send_conflict') {
+          const latest = await encryptionMgr.storage?.loadPendingE2eeSend?.(messageId).catch(() => null);
+          if (latest?.status === 'sent') {
+            throw Object.assign(new Error('Pending E2EE message already sent'), { code: 'pending_e2ee_already_sent' });
+          }
+        }
+        throw err;
+      }
+    }
+
+    const pendingStandard = this._pendingStandardAttachmentSends.get(messageId);
+    if (pendingStandard) {
+      pendingStandard.cancelled = true;
+      pendingStandard.abortController.abort();
+      this._pendingStandardAttachmentSends.delete(messageId);
+      this._revokePendingLocalAttachments(pendingStandard.localAttachments);
+    }
+    await this._deletePersistedStandardAttachment(messageId);
+
+    const pendingE2eeUpload = this._pendingE2eeAttachmentSends.get(messageId);
+    this._pendingE2eeAttachmentSends.delete(messageId);
+    this._revokePendingLocalAttachments(
+      pendingE2eeUpload?.localAttachments ||
+        (Array.isArray((target as any)?.attachments) ? ((target as any).attachments as any[]) : []),
+    );
+
+    this._removeLocalMessageById(messageId);
+    this.state.removePinnedMessage(target as unknown as MessageResponse<ErmisChatGenerics>);
+
+    const storages = [encryptionMgr?.storage, this._client.messageStorage].filter(Boolean);
+    await Promise.all(
+      storages.map((storage) =>
+        storage?.deleteMessage ? storage.deleteMessage(messageId).catch(() => {}) : Promise.resolve(),
+      ),
+    );
+
+    const deletedEvent = {
+      type: 'message.deleted',
+      cid: this.cid,
+      channel_id: this.id,
+      channel_type: this.type,
+      message_id: messageId,
+      hard_delete: true,
+      message: target,
+    } as unknown as Event<ErmisChatGenerics>;
+    this._callChannelListeners(deletedEvent);
+    client._callClientListeners(deletedEvent);
+
+    return {
+      duration: '0ms',
+      message: target as unknown as MessageResponse<ErmisChatGenerics>,
+    };
+  }
+
   private async _deleteMessageWithOptimisticState(
     messageId: string,
     forMe: boolean,
     fallbackMessage?: MessageResponse<ErmisChatGenerics> | FormatMessageResponse<ErmisChatGenerics>,
   ) {
+    const localTarget = this.state.findMessage(messageId) || fallbackMessage;
+    if (localTarget && this._isLocalOnlyFailedMessage(localTarget)) {
+      try {
+        return await this._deleteLocalOnlyFailedMessage(messageId, localTarget);
+      } catch (err: any) {
+        if (err?.code !== 'pending_e2ee_already_sent') {
+          throw err;
+        }
+      }
+    }
+
     const request = this.getClient().delete<APIResponse & { message: MessageResponse<ErmisChatGenerics> }>(
       this.getClient().baseURL + `/messages/${this.type}/${this.id}/${messageId}`,
       forMe ? { for_me: true } : undefined,
@@ -3817,7 +4028,15 @@ export class Channel<ErmisChatGenerics extends ExtendableGenerics = DefaultGener
               if (!wasSentByUser && !isSystem) {
                 userRead.unread_messages = Math.max(0, userRead.unread_messages - 1);
                 if (userId === this.getClient().userID) {
-                  channelState.unreadCount = Math.max(0, channelState.unreadCount - 1);
+                  const deletedSenderId = event.message.user?.id || event.message.user_id;
+                  const deletedWasBlocked =
+                    this.type !== 'messaging' &&
+                    Boolean(deletedSenderId && this.getClient().isUserBlocked(deletedSenderId));
+                  if (deletedWasBlocked) {
+                    this._recomputeVisibleUnreadCount();
+                  } else {
+                    channelState.unreadCount = Math.max(0, channelState.unreadCount - 1);
+                  }
                 }
               }
             }
@@ -4071,21 +4290,33 @@ export class Channel<ErmisChatGenerics extends ExtendableGenerics = DefaultGener
           // do not increase the unread count - the back-end does not increase the count neither in the following cases:
           // 1. the message is mine
           // 2. the message is a thread reply from any user
+          // 3. the sender is blocked by the current user (group/topic E2EE & standard)
+          const incomingSenderId = event.user?.id || event.message?.user?.id || (event.message as any)?.user_id;
+          const isSystemIncoming = event.message?.type === 'system';
+          const isSenderBlocked =
+            !isSystemIncoming && Boolean(incomingSenderId && this.getClient().isUserBlocked(incomingSenderId));
           const preventUnreadCountUpdate = ownMessage || isThreadMessage;
           if (preventUnreadCountUpdate) break;
 
-          if (event.user?.id) {
+          if (incomingSenderId && !isSystemIncoming) {
             for (const userId in channelState.read) {
-              if (userId === event.user.id) {
-                channelState.read[event.user.id] = {
+              if (userId === incomingSenderId) {
+                channelState.read[incomingSenderId] = {
                   last_read: new Date(event.created_at as string),
-                  user: event.user,
+                  user: (event.user || event.message.user || { id: incomingSenderId }) as UserResponse<ErmisChatGenerics>,
                   unread_messages: 0,
                 };
               } else {
                 channelState.read[userId].unread_messages += 1;
               }
             }
+          }
+
+          if (isSenderBlocked) {
+            const prevUnread = channelState.unreadCount;
+            this._recomputeVisibleUnreadCount();
+            channelState.unreadCount = Math.min(prevUnread, channelState.unreadCount);
+            break;
           }
 
           if (this._countMessageAsUnread(event.message)) {
@@ -4240,6 +4471,12 @@ export class Channel<ErmisChatGenerics extends ExtendableGenerics = DefaultGener
         }
 
         channelState.unreadCount = 0;
+        const truncateSelfId = this.getClient().userID || this.getClient().user?.id;
+        if (truncateSelfId && channelState.read[truncateSelfId]) {
+          channelState.read[truncateSelfId].unread_messages = 0;
+          channelState.read[truncateSelfId].last_read = truncateDate ? new Date(truncateDate) : new Date();
+          channelState.read[truncateSelfId].last_read_message_id = undefined;
+        }
         // system messages don't increment unread counts
         if (event.message) {
           channelState.addMessageSorted(event.message);
@@ -5391,6 +5628,7 @@ export class Channel<ErmisChatGenerics extends ExtendableGenerics = DefaultGener
           this.state.unreadCount = this.state.read[read.user.id].unread_messages;
         }
       }
+      this._recomputeVisibleUnreadCount();
     }
 
     if (state.channel.members) {

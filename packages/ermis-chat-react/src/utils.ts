@@ -415,9 +415,16 @@ export function getLastMessagePreview(
     return !hasText && !hasAttachments;
   };
 
+  const client = (channel as any).getClient?.() || (channel as any).client;
+  const isBlockedMessage = (msg: any) => {
+    if (!msg || channel.type === 'messaging' || msg.type === 'system') return false;
+    const senderId = msg.user?.id || msg.user_id;
+    return Boolean(senderId && typeof client?.isUserBlocked === 'function' && client.isUserBlocked(senderId));
+  };
+
   let lastMsg: (typeof messages)[number] | undefined;
   for (let i = messages.length - 1; i >= 0; i--) {
-    if (!isDeletedDisplayMessage(messages[i]) && !isPendingRawEncrypted(messages[i])) {
+    if (!isBlockedMessage(messages[i]) && !isDeletedDisplayMessage(messages[i]) && !isPendingRawEncrypted(messages[i])) {
       lastMsg = messages[i];
       break;
     }
@@ -428,15 +435,28 @@ export function getLastMessagePreview(
   if (!lastMsg) {
     let latestNonDeleted: (typeof messages)[number] | undefined;
     for (let i = messages.length - 1; i >= 0; i--) {
-      if (!isDeletedDisplayMessage(messages[i])) {
+      if (!isBlockedMessage(messages[i]) && !isDeletedDisplayMessage(messages[i])) {
         latestNonDeleted = messages[i];
         break;
       }
     }
-    if (latestNonDeleted && isPendingRawEncrypted(latestNonDeleted)) {
+    if (!latestNonDeleted) {
+      let latestVisible: (typeof messages)[number] | undefined;
+      for (let i = messages.length - 1; i >= 0; i--) {
+        if (!isBlockedMessage(messages[i])) {
+          latestVisible = messages[i];
+          break;
+        }
+      }
+      if (!latestVisible) {
+        return { text: '', user: '' };
+      }
+      lastMsg = latestVisible;
+    } else if (isPendingRawEncrypted(latestNonDeleted)) {
       return { text: '', user: '', timestamp: latestNonDeleted.created_at };
+    } else {
+      lastMsg = latestNonDeleted;
     }
-    lastMsg = latestNonDeleted || messages[messages.length - 1];
   }
 
   const timestamp = lastMsg.created_at;
@@ -446,7 +466,6 @@ export function getLastMessagePreview(
   const rawText = lastMsg.text ?? '';
   const isEncrypted = lastMsg.content_type === 'mls' || Boolean((lastMsg as any).mls_ciphertext);
 
-  const client = (channel as any).getClient?.() || (channel as any).client;
   const userMap = buildUserMap(channel.state, client?.state?.users);
 
   if (isDeleted) {
@@ -462,7 +481,7 @@ export function getLastMessagePreview(
     return { text: result?.text || rawText, user: '', timestamp };
   }
 
-  const userId = lastMsg.user_id || '';
+  const userId = lastMsg.user_id || lastMsg.user?.id || '';
   const currentUser = userId && userId === myUserId ? client?.user : undefined;
   const senderName = getUserDisplayName(lastMsg.user, userId, currentUser, client?.state?.users?.[userId], {
     id: userId,

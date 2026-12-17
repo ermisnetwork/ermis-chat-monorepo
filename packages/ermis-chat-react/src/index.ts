@@ -27,7 +27,7 @@ export { useContactCount } from './hooks/useContactCount';
 export { useChannel } from './hooks/useChannel';
 export type { UseChannelReturn } from './hooks/useChannel';
 export { useChannelListUpdates } from './hooks/useChannelListUpdates';
-export { getChannelListTime } from './channelListActivity';
+export { getChannelListTime, getChannelMessageTime } from './channelListActivity';
 export { useChannelRowUpdates } from './hooks/useChannelRowUpdates';
 export { useBannedState } from './hooks/useBannedState';
 export { useBlockedState } from './hooks/useBlockedState';
@@ -246,7 +246,7 @@ export type {
   RecoveryStatusInfo,
 } from './hooks/useRecoveryPin';
 
-export { QuotedMessagePreview } from './components/QuotedMessagePreview';
+export { QuotedMessagePreview, isQuotedMessageFromBlockedUser } from './components/QuotedMessagePreview';
 export type { QuotedMessagePreviewProps } from './components/QuotedMessagePreview';
 export { ReplyPreview } from './components/ReplyPreview';
 export type { ReplyPreviewProps } from './types';

@@ -76,6 +76,10 @@ export const MessageActionsBox: React.FC<MessageActionsBoxProps> = ({
       }
     });
 
+  const isLocalFailedMessage =
+    isOwnMessage &&
+    (message.status === 'error' || message.status === 'failed_offline' || (message as any).status === 'failed') &&
+    !(Number((message as any).msg_seq) > 0);
   const isOpen = anchorRect !== null;
   const onClose = useCallback(() => setAnchorRect(null), []);
 
@@ -114,7 +118,9 @@ export const MessageActionsBox: React.FC<MessageActionsBoxProps> = ({
             </svg>
           </button>
         )}
-        <MessageQuickReactions message={message} isOwnMessage={isOwnMessage} disabled={!actions.hasCapReact} />
+        {!isLocalFailedMessage && (
+          <MessageQuickReactions message={message} isOwnMessage={isOwnMessage} disabled={!actions.hasCapReact} />
+        )}
         {actions.canForward && (
           <button
             className="ermis-message-list__actions-trigger"

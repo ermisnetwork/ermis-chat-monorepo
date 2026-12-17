@@ -364,6 +364,8 @@ export function CustomCreateChannelModal({ isOpen, onClose }: { isOpen: boolean,
       e2eeLabel={t('e2ee.toggle_label', 'End-to-end encrypted')}
       e2eeDescription={t('e2ee.toggle_description', 'Messages and attachments are encrypted for channel members.')}
       e2eeUnavailableLabel={t('e2ee.unavailable', 'E2EE is unavailable until encryption is initialized.')}
+      missingKeyPackagesLabel={t('e2ee.missing_key_packages', "Cannot create encrypted channel. These members haven't activated end-to-end encryption yet: {{names}}. Ask them to sign in once on an updated app, or remove them to continue.")}
+      recipientRecoveryRequiredLabel={t('e2ee.recipient_recovery_required', 'A selected member must open the app to refresh their encryption keys before joining an encrypted channel.')}
       e2eeRecoveryPolicy={e2eeRecoveryPolicy}
       TabsComponent={CustomTabsComponent}
       FooterComponent={CustomFooterComponent}

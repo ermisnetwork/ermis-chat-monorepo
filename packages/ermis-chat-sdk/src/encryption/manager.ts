@@ -588,7 +588,11 @@ type MlsMutationOwner = {
   isSettledAccepted: () => boolean;
 };
 
-interface ReadyReproofOwner { assertCurrent: () => void; afterOwnedSwap: (previous:any,next:any) => void; }
+interface ReadyReproofOwner {
+  assertCurrent: () => void;
+  afterOwnedSwap: (previous: any, next: any) => void;
+  afterOwnedGroupSwap?: (previousGroup: any, nextGroup: any) => void;
+}
 
 interface OwnedReadyProviderContext {
   provider: () => any;
@@ -607,6 +611,7 @@ export class EncryptionManager<ErmisChatGenerics extends ExtendableGenerics = De
   private _providerMutationQueued = 0;
   private _providerMutationAdmissionWake: { promise: Promise<void>; release: () => void } | null = null;
   private _realtimeReceiveQueues = new Map<string, Promise<void>>();
+  private _activeCommitPromises = new Map<string, Promise<unknown>>();
   private _providerCheckpointInFlight = false;
   private _providerPersistenceUncertainFlag = false;
   private get _providerPersistenceUncertain(): boolean {
@@ -629,10 +634,7 @@ export class EncryptionManager<ErmisChatGenerics extends ExtendableGenerics = De
   private _lkgBackupInFlight: Promise<boolean> | null = null;
   private _lkgBackupPendingTrigger: LkgBackupTrigger | null = null;
   private _lkgBackupTrailingTimer: ReturnType<typeof setTimeout> | null = null;
-  private _subscribedReadyRequests = new Map<string, {
-    assertCurrent: () => void;
-    afterOwnedSwap: (previous: any, next: any) => void;
-  }>();
+  private _subscribedReadyRequests = new Map<string, ReadyReproofOwner>();
   private _subscribedReadyRevalidation: Promise<void> | null = null;
   private _providerDurableBase?: {storage: EncryptionStorageAdapter; userId: string; deviceId: string; revision: string | null};
   private _initializationOwner: object | null = null;
@@ -679,6 +681,30 @@ export class EncryptionManager<ErmisChatGenerics extends ExtendableGenerics = De
     this._wakeSubscribedReadyRevalidation();
   }
 
+  private _requeueOwnedHotReadyFallback(cid: string, owner: ReadyReproofOwner | undefined): void {
+    if (
+      !owner ||
+      !this.initialized ||
+      this._providerPersistenceUncertain ||
+      this.storage.readyObservationVersion !== 1 ||
+      !this.groups.has(cid) ||
+      this._groupGenerations.get(cid)?.status !== 'active' ||
+      this._pendingMlsMutations.has(cid) ||
+      this._externalJoinCandidates.has(cid) ||
+      !this._commonStateSubscribers.get(cid)?.size
+    ) {
+      return;
+    }
+    try {
+      // Preserve the original ReadyReproofOwner so membership/unowned handle changes stay strictly fail-closed.
+      owner.assertCurrent();
+      this._subscribedReadyRequests.set(cid, owner);
+      this._wakeSubscribedReadyRevalidation();
+    } catch {
+      // Original owner retired; leave fail-closed.
+    }
+  }
+
   /** Bounded local observations under the writer that committed the new provider, never a competing writer. */
   private async _reproveHotReady(context: OwnedReadyProviderContext): Promise<void> {
     const recent=this._hotReadyScopes.filter(cid=>this._retiredHotReady.has(cid)).slice(-6);
@@ -694,12 +720,25 @@ export class EncryptionManager<ErmisChatGenerics extends ExtendableGenerics = De
       if(!this.initialized || this.storage.readyObservationVersion!==1 || !this.groups.has(cid))continue;
       // Foreground admission owns its own final proof after catch-up/evidence.
       // Revalidating it after each internal page write repeats native validation.
-      if(this._channelReadyAdmissions.get(cid)?.size || this._channelReadyLocks.has(cid))continue;
+      if(this._channelReadyAdmissions.get(cid)?.size || this._channelReadyLocks.has(cid)){
+        if(this._retiredHotReady.get(cid)===owner)this._retiredHotReady.delete(cid);
+        this._requeueOwnedHotReadyFallback(cid, owner);
+        continue;
+      }
       const record=this._commonStates.get(cid);
       if(record?.snapshot.state!=='repairing' || record.snapshot.reason!=='local_checkpoint_pending')continue;
-      try{if(!owner)continue;owner.assertCurrent();await this._refreshE2eeStateOnce(cid,false,undefined,context);context.assertCurrent();}
-      catch(error){context.assertCurrent();sdkLog('warn','[Encryption] Hot Ready observation deferred',{code:(error as {code?:string})?.code});}
-      finally{if(this._retiredHotReady.get(cid)===owner)this._retiredHotReady.delete(cid);}
+      let reproved=false;
+      let ownerRetired=false;
+      try{if(!owner)continue;owner.assertCurrent();await this._refreshE2eeStateOnce(cid,false,undefined,context);context.assertCurrent();reproved=true;}
+      catch(error){
+        context.assertCurrent();
+        if((error as {code?:string})?.code==='recovery_scope_changed')ownerRetired=true;
+        sdkLog('warn','[Encryption] Hot Ready observation deferred',{code:(error as {code?:string})?.code});
+      }
+      finally{
+        if(this._retiredHotReady.get(cid)===owner)this._retiredHotReady.delete(cid);
+        if(!reproved && !ownerRetired)this._requeueOwnedHotReadyFallback(cid, owner);
+      }
     }
   }
 
@@ -725,14 +764,37 @@ export class EncryptionManager<ErmisChatGenerics extends ExtendableGenerics = De
           !bytesEqual(current.group_id || new Uint8Array(), groupId) || epoch === undefined || current.current_epoch < epoch)
         throw recoveryControlError('recovery_scope_changed');
       provider = next; group = installed; marker = current;
+    }, afterOwnedGroupSwap: (previousGroup, nextGroup) => {
+      scope();
+      if (group === nextGroup) { assertCurrent(); return; }
+      const installed = this.groups.get(cid), current = this._groupGenerations.get(cid);
+      if (this._activeProvider !== provider || group !== previousGroup || installed !== nextGroup ||
+          !installed || !current || current.status !== 'active' || current.group_generation !== generation ||
+          !bytesEqual(current.group_id || new Uint8Array(), groupId) || epoch === undefined || current.current_epoch < epoch)
+        throw recoveryControlError('recovery_scope_changed');
+      group = installed; marker = current;
     }};
+  }
+
+  private _adoptOwnedGroupHandleSwap(cid: string, previousGroup: any, nextGroup: any): void {
+    for (const requests of [this._subscribedReadyRequests, this._retiredHotReady]) {
+      const request = requests.get(cid);
+      if (!request) continue;
+      try {
+        request.afterOwnedGroupSwap?.(previousGroup, nextGroup);
+      } catch {
+        if (requests.get(cid) === request) requests.delete(cid);
+      }
+    }
   }
 
   private _adoptReadyProviderSwap(previous:any,next:any):void {
     for(const requests of [this._subscribedReadyRequests,this._retiredHotReady]){
       for(const [cid,request] of requests){
         try{request.afterOwnedSwap(previous,next);}
-        catch{if(requests.get(cid)===request)requests.delete(cid);}
+        catch{
+          if(requests.get(cid)===request)requests.delete(cid);
+        }
       }
     }
   }
@@ -773,13 +835,29 @@ export class EncryptionManager<ErmisChatGenerics extends ExtendableGenerics = De
         this._subscribedReadyRequests.delete(cid);
         try {
           // Wait outside the private queue for existing catchup/admission owners.
-          await Promise.allSettled([this._syncWorkPromise, this._channelReadyLocks.get(cid),
+          // Do not block a freshly-joined or already-synced channel behind unrelated
+          // background scopes still running inside global _syncWorkPromise.
+          const scopeSyncWait = this.isSyncingScope(cid)
+            ? this.waitForScopeSync(cid)
+            : this._syncing
+              ? null
+              : this._syncWorkPromise;
+          await Promise.allSettled([scopeSyncWait, this._channelReadyLocks.get(cid),
             ...this._channelReadyAdmissions.get(cid) || []].filter((work): work is Promise<any> => !!work));
           await this._providerMutationTail;
           request.assertCurrent();
           if (!this.initialized || !this._commonStateSubscribers.get(cid)?.size) continue;
           const current = this.getE2eeState(cid) || this._commonSnapshot(cid, 'repairing', 'local_checkpoint_pending');
-          if (current?.state !== 'repairing' || current.reason !== 'local_checkpoint_pending') continue;
+          const staleSettledMutation =
+            current?.state === 'pending_external_join' &&
+            current.reason === 'mls_mutation_outcome_pending' &&
+            !this._pendingMlsMutations.has(cid) &&
+            !this._externalJoinCandidates.has(cid) &&
+            !this.groups.get(cid)?.has_pending_commit?.();
+          if (
+            !staleSettledMutation &&
+            (current?.state !== 'repairing' || current.reason !== 'local_checkpoint_pending')
+          ) continue;
           await this.refreshE2eeState(cid);
         } catch (error) {
           try { request.assertCurrent(); } catch { continue; }
@@ -965,6 +1043,7 @@ export class EncryptionManager<ErmisChatGenerics extends ExtendableGenerics = De
   private _syncing = false;
   private _syncPromise: Promise<void> | null = null;
   private _cycleSyncedScopes = new Set<string>();
+  private _cycleTargetScopes: Set<string> | null = null;
   private _scopeSyncReadyWaiters = new Map<string, Set<() => void>>();
   private _preSyncedForegroundCids: Set<string> | null = null;
   private _syncWorkPromise: Promise<void> | null = null;
@@ -9429,10 +9508,26 @@ export class EncryptionManager<ErmisChatGenerics extends ExtendableGenerics = De
 
   private _clearCycleScopeSyncState(): void {
     this._cycleSyncedScopes.clear();
+    this._cycleTargetScopes = null;
     for (const waiters of this._scopeSyncReadyWaiters.values()) {
       for (const resolve of waiters) resolve();
     }
     this._scopeSyncReadyWaiters.clear();
+  }
+
+  private _setCycleTargetScopes(cids: Iterable<string>): void {
+    if (!this._syncing) return;
+    const targets = new Set<string>();
+    for (const cid of cids) {
+      targets.add(this._resolveChannelE2eeGroupId(cid, this._getActiveChannel(cid)));
+    }
+    this._cycleTargetScopes = targets;
+    for (const [scope, waiters] of Array.from(this._scopeSyncReadyWaiters.entries())) {
+      if (!targets.has(scope)) {
+        this._scopeSyncReadyWaiters.delete(scope);
+        for (const resolve of waiters) resolve();
+      }
+    }
   }
 
   private _markCycleScopeSynced(cid: string): void {
@@ -10438,7 +10533,9 @@ export class EncryptionManager<ErmisChatGenerics extends ExtendableGenerics = De
     if (!this._syncing) return false;
     if (!cid) return true;
     const scope = this._resolveChannelE2eeGroupId(cid, this._getActiveChannel(cid));
-    return !this._cycleSyncedScopes.has(scope);
+    if (this._cycleSyncedScopes.has(scope)) return false;
+    if (this._cycleTargetScopes !== null && !this._cycleTargetScopes.has(scope)) return false;
+    return true;
   }
 
   /** Whether global catch-up or an on-demand per-scope sync is currently running for `cid`. */
@@ -10464,6 +10561,7 @@ export class EncryptionManager<ErmisChatGenerics extends ExtendableGenerics = De
     if (!cid) return this.waitForSync();
     const scope = this._resolveChannelE2eeGroupId(cid, this._getActiveChannel(cid));
     if (this._cycleSyncedScopes.has(scope)) return Promise.resolve();
+    if (this._cycleTargetScopes !== null && !this._cycleTargetScopes.has(scope)) return Promise.resolve();
     const globalWait = this._syncPromise;
     if (!globalWait) return Promise.resolve();
     return new Promise<void>((resolve) => {
@@ -10693,6 +10791,7 @@ export class EncryptionManager<ErmisChatGenerics extends ExtendableGenerics = De
         const channel = (this.client as any)?.activeChannels?.[cid];
         syncCursors[cid] = this._membershipBoundedEventCursor(channel, savedCursors[cid]);
       }
+      this._setCycleTargetScopes(Object.keys(syncCursors));
 
       if (Object.keys(syncCursors).length === 0) {
         sdkLog('info', '[Encryption] No existing channels to sync — will check for external join');
@@ -11653,11 +11752,25 @@ export class EncryptionManager<ErmisChatGenerics extends ExtendableGenerics = De
       // Necessary protocol-gap repair precedes the final local proof. The normal
       // session path has already joined and finished multi-scope transport.
       const replayStates: Record<string, MlsRecoveryDiscoveryAppliedItem> = { ...recoveryDiscovery.states };
-      const extraDiscoveryCids = Array.from(epochGapScopeCids).filter(
-        (cid) => this.groups.has(cid) && replayStates[cid]?.result !== 'state',
+      const advertisedLaggingCids = Array.from(this.groups.keys()).filter((cid) => {
+        if (replayStates[cid]?.result === 'state') return false;
+        const channel = this._getActiveChannel(cid);
+        const advertisedEpoch =
+          this._channelE2ee.get(cid)?.epoch ??
+          (channel?.data as any)?.e2ee?.epoch ??
+          (channel?.data as any)?.mls_epoch;
+        return typeof advertisedEpoch === 'number' && Number.isSafeInteger(advertisedEpoch) && advertisedEpoch > this.getEpoch(cid);
+      });
+      const extraDiscoveryCids = Array.from(
+        new Set([
+          ...Array.from(epochGapScopeCids).filter(
+            (cid) => this.groups.has(cid) && replayStates[cid]?.result !== 'state',
+          ),
+          ...advertisedLaggingCids,
+        ]),
       );
       if (extraDiscoveryCids.length > 0) {
-        const extraDiscovery = await this._discoverMlsRecoveryStates(extraDiscoveryCids).catch(() => ({
+        const extraDiscovery = await this._discoverMlsRecoveryStates(extraDiscoveryCids, { forceManualRetry: true }).catch(() => ({
           states: {} as Record<string, MlsRecoveryDiscoveryAppliedItem>,
           unsupported: true,
         }));
@@ -13323,8 +13436,16 @@ export class EncryptionManager<ErmisChatGenerics extends ExtendableGenerics = De
     let pendingSync = this._syncWorkPromise;
     try { this._syncWorkScope?.(); } catch { pendingSync = null; }
     const coldStart=options.source==='open'?this.client?._getPendingHydratedColdStartSync?.():null;
-    if (options.source === 'open' && (coldStart || pendingSync || this._bootstrapContinuation?.accepting)) {
-      const scope = this._resolveChannelE2eeGroupId(cid, this._getActiveChannel(cid));
+    const openScope = options.source === 'open' ? this._resolveChannelE2eeGroupId(cid, this._getActiveChannel(cid)) : null;
+    const openOutsideActiveCycle =
+      options.source === 'open' &&
+      !coldStart &&
+      !this._bootstrapContinuation?.accepting &&
+      openScope !== null &&
+      this._cycleTargetScopes !== null &&
+      !this._cycleTargetScopes.has(openScope);
+    if (options.source === 'open' && !openOutsideActiveCycle && (coldStart || pendingSync || this._bootstrapContinuation?.accepting)) {
+      const scope = openScope!;
       const admitted = this._channelReadyAdmissions.get(scope);
       for (const work of admitted || []) {
         try { work.assertOwner(); } catch { continue; }
@@ -13350,7 +13471,7 @@ export class EncryptionManager<ErmisChatGenerics extends ExtendableGenerics = De
       assertScope();
       return scope === cid ? result : {...result, cid};
     }
-    if ((!options.source || ['open', 'startup', 'reconnect', 'manual_retry'].includes(options.source)) && pendingSync) {
+    if ((!options.source || ['open', 'startup', 'reconnect', 'manual_retry'].includes(options.source)) && pendingSync && !openOutsideActiveCycle) {
       try { await pendingSync; }
       catch (error) { assertScope(); this._scheduleScopeSyncRetry(error); throw error; }
       assertScope();
@@ -13366,7 +13487,11 @@ export class EncryptionManager<ErmisChatGenerics extends ExtendableGenerics = De
     try {
       const result = await work;
       assertScope();
-      if (result.status === 'ready') await this._checkpointBootstrap(cid);
+      if (result.status === 'ready') {
+        await this._checkpointBootstrap(cid);
+        assertScope();
+        if (this._syncing) this._markCycleScopeSynced(cid);
+      }
       assertScope();
       try { progressOwner?.assertCurrent(); this._recordSessionReadiness(cid, result); } catch { /* Retired presentation owner. */ }
       return result;
@@ -14770,6 +14895,13 @@ export class EncryptionManager<ErmisChatGenerics extends ExtendableGenerics = De
     await this._settleMlsMutation(cid, pending, owner, true);
     owner.assertCurrent();
     await this._refreshE2eeStateAfterMutation(cid);
+    if (
+      this._syncing &&
+      ['bootstrap_channel', 'bootstrap_topic', 'enable', 'topic_join', 'external_join'].includes(pending.request.kind) &&
+      this.getE2eeState(cid)?.state === 'ready'
+    ) {
+      this._markCycleScopeSynced(cid);
+    }
   }
 
   private async _settleMlsMutation(cid: string, original: PendingMlsMutation,
@@ -14867,6 +14999,12 @@ export class EncryptionManager<ErmisChatGenerics extends ExtendableGenerics = De
         this._pendingMlsMutations.delete(cid); this._channelReadyUntil.delete(cid);
         this._partialWelcomeJoin?.invalidateCachedState(cid);
         if (!nextGroups.has(cid)) group.free();
+        else if (
+          !this._externalJoinCandidates.has(cid) &&
+          this._commonStates.get(cid)?.snapshot.state === 'pending_external_join'
+        ) {
+          this._publishCommonState(this._commonSnapshot(cid, 'repairing', 'local_checkpoint_pending'));
+        }
         owner.advance(!reject);
       } finally {
         if (!installed) { for (const handle of loaded) handle.free(); candidate.free(); }
@@ -14878,9 +15016,21 @@ export class EncryptionManager<ErmisChatGenerics extends ExtendableGenerics = De
   private async _finishMlsMutation(cid: string, pending = this._pendingMlsMutations.get(cid)): Promise<void> {
     if (!pending) return;
     const existing = this._settlingMlsMutations.get(cid);
-    if (existing && existing.owns(pending)) { existing.assertCurrent(); return existing.work; }
+    if (existing && existing.owns(pending)) {
+      existing.assertCurrent();
+      await existing.work;
+      if (this.getE2eeState(cid)?.state !== 'ready') {
+        await this._refreshE2eeStateAfterMutation(cid);
+      }
+      return;
+    }
     const owner = this._captureMlsMutationOwner(cid, pending);
-    if (owner.isSettledAccepted()) return;
+    if (owner.isSettledAccepted()) {
+      if (this.getE2eeState(cid)?.state !== 'ready') {
+        await this._refreshE2eeStateAfterMutation(cid);
+      }
+      return;
+    }
     const work = Promise.resolve().then(async () => {
       await this._settleMlsMutation(cid, pending, owner, false); owner.assertCurrent();
       await this._cleanupEvictedGhosts(cid, pending.ghost_user_ids); owner.assertCurrent();
@@ -14895,6 +15045,13 @@ export class EncryptionManager<ErmisChatGenerics extends ExtendableGenerics = De
     try { await work; owner.assertCurrent(); }
     finally { if (this._settlingMlsMutations.get(cid) === entry) this._settlingMlsMutations.delete(cid); }
     await this._refreshE2eeStateAfterMutation(cid);
+    if (
+      this._syncing &&
+      ['bootstrap_channel', 'bootstrap_topic', 'enable', 'topic_join', 'external_join'].includes(pending.request.kind) &&
+      this.getE2eeState(cid)?.state === 'ready'
+    ) {
+      this._markCycleScopeSynced(cid);
+    }
   }
 
   /** Welcome is the durable bootstrap artifact; the creator's Commit is not relayed. */
@@ -15501,13 +15658,11 @@ export class EncryptionManager<ErmisChatGenerics extends ExtendableGenerics = De
     const missingKeyPackageUserIds = requestedRecipientIds.filter((userId) => !membersWithKeyPackages.has(userId));
 
     if (missingKeyPackageUserIds.length > 0) {
-      throw Object.assign(
-        new Error(
-          `[Encryption] Cannot create E2EE channel. The following members have no uploaded KeyPackages: ${missingKeyPackageUserIds.join(
-            ', ',
-          )}. Ask them to sign in once with E2EE enabled, then try again.`,
-        ),
-        { code: 'missing_key_packages', missingUserIds: missingKeyPackageUserIds },
+      sdkLog(
+        'info',
+        '[Encryption] createE2eeChannel: members without uploaded KeyPackages will join via External Join after sign-in:',
+        cid,
+        missingKeyPackageUserIds,
       );
     }
 
@@ -15520,9 +15675,11 @@ export class EncryptionManager<ErmisChatGenerics extends ExtendableGenerics = De
       }
     }
 
-    if (allKeyPackages.length === 0 && requestedRecipientIds.length === 0) {
-      // Channel has only the creator. Proceed with a solo commit.
-      sdkLog('info', '[Encryption] createE2eeChannel: no other member KPs found, creating solo group for:', cid);
+    if (allKeyPackages.length === 0) {
+      // Either channel has only the creator or all recipients currently have 0 KeyPackages.
+      // Proceed with a solo epoch 0 -> 1 bootstrap commit + GroupInfo so recipients can
+      // External Join once they sign in and accept the invite.
+      sdkLog('info', '[Encryption] createE2eeChannel: no recipient KPs found, creating solo bootstrap group for:', cid);
     }
 
     const pending = await this._prepareBootstrapMutation(cid, assertTarget, allKeyPackages, {
@@ -15711,7 +15868,7 @@ export class EncryptionManager<ErmisChatGenerics extends ExtendableGenerics = De
     cid: string,
     newUserIds: string[],
     isRetry = false,
-  ): Promise<{ epoch: number; delivery_pending?: boolean; operation_id?: string }> {
+  ): Promise<{ epoch: number; delivery_pending?: boolean; operation_id?: string; deferred_external_join?: boolean }> {
     const assertScope = this._captureSyncScopeGuard(), assertTarget = this._captureMlsPreparation(cid);
     newUserIds = [...newUserIds];
     const group = this.groups.get(cid);
@@ -15731,8 +15888,22 @@ export class EncryptionManager<ErmisChatGenerics extends ExtendableGenerics = De
       allKeyPackages.push({ userId: leaf.userId, kp });
     }
 
+    const channel = (this.client as any)?.activeChannels?.[cid];
+    if (!channel) throw new Error(`[Encryption] No active channel found for cid: ${cid}`);
+
     if (allKeyPackages.length === 0) {
-      throw new Error('[Encryption] No key packages available for any target user');
+      // Zero-KP deferred-join invite: none of the target users have uploaded KeyPackages yet.
+      // Invite them at the membership layer without mutating MLS epoch; once they sign in and
+      // accept the invite, Bellboy GET /group_info authorizes active_member_recovery External Join.
+      sdkLog(
+        'info',
+        '[Encryption] addMembers: no KeyPackages available for targets; inviting with deferred External Join:',
+        cid,
+        newUserIds,
+      );
+      await channel.addMembers([...newUserIds]);
+      assertScope();
+      return { epoch: this.getEpoch(cid), deferred_external_join: true };
     }
 
     // 3. Handle ghost re-adds — if a NEW user still has an old leaf, remove that
@@ -15753,8 +15924,6 @@ export class EncryptionManager<ErmisChatGenerics extends ExtendableGenerics = De
     this._requireCompositeCommitMethods(group);
     const ghostsToRemove = await this._collectPendingGhosts(cid, ghostReaddIds);
     assertTarget();
-    const channel = (this.client as any)?.activeChannels?.[cid];
-    if (!channel) throw new Error(`[Encryption] No active channel found for cid: ${cid}`);
     const pending = await this._prepareMlsMutation(cid, assertTarget, (provider, candidateGroup) => {
       this._requireCompositeCommitMethods(candidateGroup);
       const bundle = candidateGroup.commit_member_add_with_removals(provider, this.identity, ghostsToRemove, allKeyPackages.map(({kp}) => kp));
@@ -18382,6 +18551,7 @@ export class EncryptionManager<ErmisChatGenerics extends ExtendableGenerics = De
           candidateGroup.free?.(); candidateGroup = null;
           candidateProvider.free();
           this._advanceProviderRevision(guard, { preserveValidShardedProofs: true });
+          this._adoptOwnedGroupHandleSwap(groupCid, prior, reloaded);
           published = true;
           return stored;
         }
@@ -18532,6 +18702,7 @@ export class EncryptionManager<ErmisChatGenerics extends ExtendableGenerics = De
           candidateGroup.free?.(); candidateGroup = null;
           candidateProvider.free();
           this._advanceProviderRevision(guard, { preserveValidShardedProofs: true });
+          this._adoptOwnedGroupHandleSwap(groupCid, prior, reloaded);
           published = true;
           return results;
         }
@@ -19258,6 +19429,7 @@ export class EncryptionManager<ErmisChatGenerics extends ExtendableGenerics = De
           this._shardedSyncedRevision = guard.next_revision;
           this._monolithicProviderStale = true;
 
+          const swappedHandles: Array<{ cid: string; prev: any; next: any }> = [];
           for (const item of committedGroupHandles) {
             provider.import_group_bundle(item.groupIdBytes, item.bytes);
             this._shardedGroupSha256s.set(item.groupKey, item.sha256);
@@ -19268,9 +19440,13 @@ export class EncryptionManager<ErmisChatGenerics extends ExtendableGenerics = De
                 : wasmModule.Group.load_with_group_id(provider, item.groupIdBytes);
             const prevGroup = this.groups.get(item.groupCid);
             this.groups.set(item.groupCid, nextGroup);
+            swappedHandles.push({ cid: item.groupCid, prev: prevGroup, next: nextGroup });
             prevGroup?.free?.();
           }
           this._advanceProviderRevision(guard, { preserveValidShardedProofs: true });
+          for (const swapped of swappedHandles) {
+            this._adoptOwnedGroupHandleSwap(swapped.cid, swapped.prev, swapped.next);
+          }
 
           return outcomes;
         } catch (error) {
@@ -19317,9 +19493,19 @@ export class EncryptionManager<ErmisChatGenerics extends ExtendableGenerics = De
     cid: string, commitBytes: Uint8Array, eventEpoch?: number, primaryUserId?: string,
     options: MlsProtocolProcessingOptions = {},
   ): Promise<any | null> {
-    return this._scopeLease.withScopeLease(cid, () =>
+    const work = this._scopeLease.withScopeLease(cid, () =>
       this._processCommitLeased(cid, commitBytes, eventEpoch, primaryUserId, options),
     );
+    const prev = this._activeCommitPromises.get(cid);
+    const tracked = prev ? prev.catch(() => undefined).then(() => work) : work;
+    this._activeCommitPromises.set(cid, tracked);
+    try {
+      return await work;
+    } finally {
+      if (this._activeCommitPromises.get(cid) === tracked) {
+        this._activeCommitPromises.delete(cid);
+      }
+    }
   }
 
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -19328,6 +19514,10 @@ export class EncryptionManager<ErmisChatGenerics extends ExtendableGenerics = De
     options: MlsProtocolProcessingOptions = {},
   ): Promise<any | null> {
     if (options.historicalReplay) this._requireHistoricalReplayEnabled();
+    const settling = this._settlingMlsMutations.get(cid);
+    if (settling) {
+      await settling.work.catch(() => undefined);
+    }
     const context = validateMlsAcceptanceContext(options.acceptanceContext, options.acceptanceEnvelope, commitBytes);
     await this._restoreInstalledGroupOnDemand(cid);
     if (context.cid !== cid || context.epoch !== eventEpoch ||
@@ -19354,6 +19544,8 @@ export class EncryptionManager<ErmisChatGenerics extends ExtendableGenerics = De
     }
     // This precheck is valid only for an event-bound commit and installed durable epoch.
     if (Number(current.epoch()) >= eventEpoch!) return null;
+    const assertCommitScope = this._captureSyncScopeGuard();
+    await this._waitForProviderMutationAdmission(assertCommitScope);
     const processed = await this._withProviderMutation(async (provider, assertCurrent, replaceProvider) => {
       const marker = this._groupGenerations.get(cid);
       const prior = this.groups.get(cid);
@@ -19384,6 +19576,8 @@ export class EncryptionManager<ErmisChatGenerics extends ExtendableGenerics = De
         replaceProvider(candidateProvider);
         this.groups.set(cid, candidateGroup); this._groupGenerations.set(cid, nextMarker);
         if (clearsPending) this._pendingMlsMutations.delete(cid);
+        this._channelReadyUntil.delete(cid);
+        this._partialWelcomeJoin?.invalidateCachedState(cid);
         published = true; prior.free?.(); return result;
       } catch (error) {
         if (committed) this._providerPersistenceUncertain = true;
@@ -19414,8 +19608,14 @@ export class EncryptionManager<ErmisChatGenerics extends ExtendableGenerics = De
       if (options.flushPending !== false) await this._flushPendingSnapshotsForScope(cid, 'commit_merged');
       this._scheduleLkgBackup('commit_merged');
     }
-    if (processed && this._commonStates.get(cid)?.snapshot.reason === 'protocol_delivery_pending') {
-      await this.refreshE2eeState(cid);
+    const postCommitReason = this._commonStates.get(cid)?.snapshot.reason;
+    if (
+      processed &&
+      (postCommitReason === 'protocol_delivery_pending' ||
+        postCommitReason === 'local_checkpoint_pending' ||
+        postCommitReason === 'mls_mutation_outcome_pending')
+    ) {
+      await this._refreshE2eeStateAfterMutation(cid);
     }
     return processed;
   }
@@ -19953,7 +20153,20 @@ export class EncryptionManager<ErmisChatGenerics extends ExtendableGenerics = De
     }
 
     await this._restoreInstalledGroupOnDemand(groupCid); assertScope();
-    const group = this.groups.get(groupCid);
+    let group = this.groups.get(groupCid);
+    if (
+      group &&
+      typeof message.mls_epoch === 'number' &&
+      this._activeCommitPromises.has(groupCid)
+    ) {
+      const currentEpoch = this._safeGroupEpoch(group);
+      if (currentEpoch !== undefined && message.mls_epoch > currentEpoch) {
+        await this._activeCommitPromises.get(groupCid)?.catch(() => undefined);
+        assertScope();
+        await this._restoreInstalledGroupOnDemand(groupCid); assertScope();
+        group = this.groups.get(groupCid);
+      }
+    }
     if (!group) {
       await this._rememberPendingE2eeSnapshot(routeCid, message); assertScope();
       this._logDeferredEncryptionEventOnce('missing_local_group', routeCid, groupCid, message.id);
@@ -20057,6 +20270,14 @@ export class EncryptionManager<ErmisChatGenerics extends ExtendableGenerics = De
           error: errMsg,
         });
         await this._recordRepairIssue(routeCid, message, 'decrypt_error'); assertScope();
+      }
+      const latestEpochAfterSnapshot = this._safeGroupEpoch(this.groups.get(groupCid));
+      if (
+        typeof message.mls_epoch === 'number' &&
+        latestEpochAfterSnapshot !== undefined &&
+        latestEpochAfterSnapshot >= message.mls_epoch
+      ) {
+        void this._flushPendingSnapshotsForScope(groupCid, 'post_commit_snapshot_race').catch(() => {});
       }
       this._requestFutureEpochSync(groupCid, groupEpoch, message.mls_epoch, errMsg);
     }
@@ -20610,10 +20831,19 @@ export class EncryptionManager<ErmisChatGenerics extends ExtendableGenerics = De
     let lastResponse: { next_cursor?: unknown; has_more: boolean } = { has_more: false };
 
     for (let page = 0; page < maxPages; page++) {
-      const response = await this.e2eeClient.queryE2eeAttachments(channelType, channelId, {
-        limit: pageLimit,
-        cursor,
-      });
+      let response: Awaited<ReturnType<NonNullable<typeof this.e2eeClient>['queryE2eeAttachments']>>;
+      try {
+        response = await this.e2eeClient.queryE2eeAttachments(channelType, channelId, {
+          limit: pageLimit,
+          cursor,
+        });
+      } catch (err) {
+        if (page === 0 && !options.cursor) {
+          sdkLog('warn', '[Encryption] queryE2eeAttachments failed, falling back to local links:', cid, err);
+          break;
+        }
+        throw err;
+      }
       lastResponse = response;
       for (const projection of response.attachments || []) {
         if (!projection?.attachment_id || seenAttachmentIds.has(projection.attachment_id)) {
@@ -20657,9 +20887,16 @@ export class EncryptionManager<ErmisChatGenerics extends ExtendableGenerics = De
       }
     }
 
-    const attachments = allProjections.map((projection) =>
-      this._mapE2eeAttachmentProjectionToDisplayItem(projection, storedMessages.get(projection.message_id)),
-    );
+    const isDirectChannel = channelType === 'messaging';
+    const attachments = allProjections
+      .map((projection) =>
+        this._mapE2eeAttachmentProjectionToDisplayItem(projection, storedMessages.get(projection.message_id)),
+      )
+      .filter((item) => {
+        if (isDirectChannel) return true;
+        const senderId = typeof item.user_id === 'string' ? item.user_id : '';
+        return !senderId || !(this.client as any)?.isUserBlocked?.(senderId);
+      });
     const linkAttachments = !options.cursor
       ? await this._extractLocalE2eeLinkItems(cid)
       : [];
@@ -20691,31 +20928,51 @@ export class EncryptionManager<ErmisChatGenerics extends ExtendableGenerics = De
     for (const msg of liveMessages) {
       if (!msg?.id) continue;
       const existing = messagesById.get(msg.id);
-      if (!existing || (!existing.text && msg.text)) {
-        messagesById.set(msg.id, { ...(existing || {}), ...msg });
+      if (!existing) {
+        messagesById.set(msg.id, msg);
+      } else {
+        messagesById.set(msg.id, {
+          ...existing,
+          ...msg,
+          text: typeof msg.text === 'string' && msg.text.length > 0 ? msg.text : existing.text,
+          attachments:
+            Array.isArray(msg.attachments) && msg.attachments.length > 0 ? msg.attachments : existing.attachments,
+        });
       }
     }
 
-    const urlRegex = /https?:\/\/[^\s<>"'`]+/gi;
+    const urlRegex = /(?:^|[\s([{"'`])((?:https?:\/\/|www\.)[^\s<>"'`]+)/gi;
     const links: Array<Record<string, unknown>> = [];
     const seen = new Set<string>();
 
     for (const msg of messagesById.values()) {
-      if (!msg || msg.type === 'deleted' || msg.display_type === 'deleted' || msg.deleted_at) {
+      if (
+        !msg ||
+        msg.type === 'deleted' ||
+        msg.display_type === 'deleted' ||
+        msg.deleted_at ||
+        msg.status === 'error' ||
+        msg.status === 'failed' ||
+        msg.status === 'failed_offline'
+      ) {
         continue;
       }
       const createdAt = msg.created_at || new Date(0).toISOString();
       const updatedAt = msg.updated_at || createdAt;
       const userId = msg.user_id || msg.user?.id || '';
+      if (!cid.startsWith('messaging:') && msg.type !== 'system' && userId && (this.client as any)?.isUserBlocked?.(userId)) {
+        continue;
+      }
       let linkIndex = 0;
 
       const pushLink = (
         rawUrl: string,
         meta?: { title?: string; image_url?: string; og_scrape_url?: string; title_link?: string },
       ) => {
-        const cleaned = rawUrl.replace(/[.,;:!?)\]}>]+$/, '');
-        if (!cleaned) return;
-        const dedupeKey = `${msg.id}::${cleaned}`;
+        const trimmed = rawUrl.replace(/[.,;:!?)\]}>]+$/, '');
+        if (!trimmed) return;
+        const cleaned = /^https?:\/\//i.test(trimmed) ? trimmed : `https://${trimmed}`;
+        const dedupeKey = `${msg.id}::${cleaned.toLowerCase()}`;
         if (seen.has(dedupeKey)) return;
         seen.add(dedupeKey);
         links.push({
@@ -20726,10 +20983,10 @@ export class EncryptionManager<ErmisChatGenerics extends ExtendableGenerics = De
           url: cleaned,
           og_scrape_url: meta?.og_scrape_url || cleaned,
           title_link: meta?.title_link || cleaned,
-          title: meta?.title || cleaned,
+          title: meta?.title || trimmed,
           image_url: meta?.image_url || '',
           thumb_url: meta?.image_url || '',
-          file_name: meta?.title || cleaned,
+          file_name: meta?.title || trimmed,
           content_type: 'text/uri-list',
           content_length: 0,
           content_disposition: '',
@@ -20743,7 +21000,7 @@ export class EncryptionManager<ErmisChatGenerics extends ExtendableGenerics = De
       for (const att of rawAttachments) {
         if (!att || typeof att !== 'object') continue;
         const attUrl = att.og_scrape_url || att.title_link || (att.type === 'linkPreview' || att.attachment_type === 'linkPreview' ? att.url : '');
-        if (typeof attUrl === 'string' && /^https?:\/\//i.test(attUrl)) {
+        if (typeof attUrl === 'string' && /^(?:https?:\/\/|www\.)/i.test(attUrl)) {
           pushLink(attUrl, {
             title: typeof att.title === 'string' ? att.title : undefined,
             image_url: typeof att.image_url === 'string' ? att.image_url : typeof att.thumb_url === 'string' ? att.thumb_url : undefined,
@@ -20757,7 +21014,7 @@ export class EncryptionManager<ErmisChatGenerics extends ExtendableGenerics = De
         urlRegex.lastIndex = 0;
         let match: RegExpExecArray | null;
         while ((match = urlRegex.exec(msg.text)) !== null) {
-          pushLink(match[0]);
+          pushLink(match[1]);
         }
       }
     }
@@ -20780,11 +21037,13 @@ export class EncryptionManager<ErmisChatGenerics extends ExtendableGenerics = De
       );
     });
     const projectionOriginal = projection.assets.find((asset) => asset.kind === 'original') || projection.assets[0];
+    const resolvedUserId =
+      projection.created_by_user_id || stored?.user_id || (stored as any)?.user?.id || '';
     if (!manifest) {
       return {
         id: projection.attachment_id,
         attachment_type: 'file',
-        user_id: projection.created_by_user_id,
+        user_id: resolvedUserId,
         cid: projection.cid,
         url: '',
         thumb_url: '',
@@ -20825,7 +21084,7 @@ export class EncryptionManager<ErmisChatGenerics extends ExtendableGenerics = De
     return {
       id: projection.attachment_id,
       attachment_type: attachmentType,
-      user_id: projection.created_by_user_id,
+      user_id: resolvedUserId,
       cid: projection.cid,
       url: '',
       thumb_url: '',
@@ -22641,6 +22900,7 @@ export class EncryptionManager<ErmisChatGenerics extends ExtendableGenerics = De
     }
     this._channelReadyUntil.clear();
     this._realtimeReceiveQueues.clear();
+    this._activeCommitPromises.clear();
     this._groupGenerations.clear();
     this._mlsCleanupRevisions.clear();
     this._lastHistoryMissSyncAt.clear();

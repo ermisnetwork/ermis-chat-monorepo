@@ -169,17 +169,19 @@ export const PinnedMessages: React.FC<PinnedMessagesProps> = React.memo(({
     setPinRevision((r) => r + 1);
   }, [activeChannel]);
 
-  // Listen for pin/unpin events to bump the revision
+  // Listen for pin/unpin events and blocked-user updates to bump the revision
   useEffect(() => {
     if (!activeChannel) return;
     const bumpRevision = () => setPinRevision((r) => r + 1);
     activeChannel.on('message.pinned', bumpRevision);
     activeChannel.on('message.unpinned', bumpRevision);
+    const blockedSub = client?.on('contacts.blocked_updated' as any, bumpRevision);
     return () => {
       activeChannel.off('message.pinned', bumpRevision);
       activeChannel.off('message.unpinned', bumpRevision);
+      blockedSub?.unsubscribe();
     };
-  }, [activeChannel]);
+  }, [activeChannel, client]);
 
   // After channel switch, briefly poll for pinnedMessages to catch
   // channel query populating them (query is async, no event is emitted).
@@ -209,8 +211,16 @@ export const PinnedMessages: React.FC<PinnedMessagesProps> = React.memo(({
     void pinRevision;
     if (!activeChannel) return [];
     const pinned = (activeChannel.state as any)?.pinnedMessages;
-    return Array.isArray(pinned) ? pinned : [];
-  }, [activeChannel, pinRevision]);
+    if (!Array.isArray(pinned)) return [];
+    if (activeChannel.type === 'messaging' || typeof (client as any)?.isUserBlocked !== 'function') {
+      return pinned;
+    }
+    return pinned.filter((msg: any) => {
+      if (!msg || msg.type === 'system') return true;
+      const senderId = msg.user?.id || msg.user_id;
+      return !senderId || !(client as any).isUserBlocked(senderId);
+    });
+  }, [activeChannel, client, pinRevision]);
 
   const toggleExpanded = useCallback(() => {
     setExpanded((prev) => !prev);

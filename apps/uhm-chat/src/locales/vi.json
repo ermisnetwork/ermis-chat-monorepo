@@ -303,6 +303,8 @@
     "toggle_label": "Mã hóa đầu cuối",
     "toggle_description": "Tin nhắn và tệp đính kèm được mã hóa cho thành viên kênh.",
     "unavailable": "E2EE chưa khả dụng cho đến khi mã hóa được khởi tạo.",
+    "missing_key_packages": "Không thể tạo kênh mã hóa đầu cuối. Các thành viên sau chưa kích hoạt mã hóa đầu cuối: {{names}}. Hãy yêu cầu họ đăng nhập một lần trên phiên bản ứng dụng mới, hoặc bỏ chọn họ để tiếp tục.",
+    "recipient_recovery_required": "Một thành viên được chọn cần mở ứng dụng để làm mới khóa mã hóa trước khi tham gia kênh mã hóa đầu cuối.",
     "recovery_history_gap": "Một số tin cũ chưa đọc được",
     "recovery_view_history": "Xem lịch sử",
     "recovery_icon": "Chưa gửi được tin",

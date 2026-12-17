@@ -26,6 +26,7 @@ export const EVENT_MAP = {
   'member.unbanned': true,
   'member.blocked': true,
   'member.unblocked': true,
+  'contacts.blocked_updated': true,
   'message.deleted': true,
   'message.deleted_for_me': true,
   'message.new': true,

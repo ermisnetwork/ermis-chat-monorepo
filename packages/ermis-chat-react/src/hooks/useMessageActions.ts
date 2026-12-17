@@ -31,6 +31,8 @@ export const useMessageActions = (message: FormatMessageResponse, isOwnMessage: 
 
   // Only depend on the specific message fields we actually read
   const messageType = message.type;
+  const messageStatus = message.status;
+  const messageSeq = Number((message as any).msg_seq) || 0;
   const isPinnedFlag = message.pinned || !!message.pinned_at;
 
   return useMemo(() => {
@@ -61,8 +63,12 @@ export const useMessageActions = (message: FormatMessageResponse, isOwnMessage: 
     const isPinned = isPinnedFlag;
 
     const isDeleted = message.display_type === 'deleted';
+    const isLocalFailed =
+      isOwnMessage &&
+      (messageStatus === 'error' || messageStatus === 'failed_offline' || messageStatus === 'failed') &&
+      !(messageSeq > 0);
 
-    const canEdit = !isPreviewMode && !isSystem && !isSignal && !isSticker && isOwnMessage && !isDeleted;
+    const canEdit = !isPreviewMode && !isSystem && !isSignal && !isSticker && isOwnMessage && !isDeleted && !isLocalFailed;
 
     // Delete for everyone:
     // + Team channel: owner can delete any message, members can delete their own messages.
@@ -71,15 +77,15 @@ export const useMessageActions = (message: FormatMessageResponse, isOwnMessage: 
     const canDeleteForEveryoneMessaging = !isTeam && isOwnMessage;
 
     const canDelete = !isPreviewMode && !isSystem && (canDeleteForEveryoneTeam || canDeleteForEveryoneMessaging) && !isDeleted;
-    const canDeleteForMe = !isPreviewMode && !isSystem && !isDeleted;
-    const canReply = !isPreviewMode && !isSystem && !isSignal && !isDeleted;
-    const canQuote = !isPreviewMode && !isSystem && !isSignal && !isDeleted;
-    const canForward = !isPreviewMode && !isSystem && !isSignal && !isDeleted;
-    const canPin = !isPreviewMode && !isSystem && !isSignal && !isDeleted;
+    const canDeleteForMe = !isPreviewMode && !isSystem && !isDeleted && !isLocalFailed;
+    const canReply = !isPreviewMode && !isSystem && !isSignal && !isDeleted && !isLocalFailed;
+    const canQuote = !isPreviewMode && !isSystem && !isSignal && !isDeleted && !isLocalFailed;
+    const canForward = !isPreviewMode && !isSystem && !isSignal && !isDeleted && !isLocalFailed;
+    const canPin = !isPreviewMode && !isSystem && !isSignal && !isDeleted && !isLocalFailed;
     const canCopy = !isSystem && !isSignal && Boolean(message.text?.trim()) && !isDeleted; // Allow copy even in preview mode
 
     const hasCapEdit = hasCapability('update-own-message');
-    const hasCapDelete = !isTeam || isOwner || (isOwnMessage && hasCapability('delete-own-message'));
+    const hasCapDelete = isLocalFailed || !isTeam || isOwner || (isOwnMessage && hasCapability('delete-own-message'));
     // Apply the delete-own-message capability to the "delete for me" action for own messages
     const hasCapDeleteForMe = !isTeam || isOwner || !isOwnMessage || hasCapability('delete-own-message');
 
@@ -106,5 +112,5 @@ export const useMessageActions = (message: FormatMessageResponse, isOwnMessage: 
       hasCapQuote,
       hasCapReact,
     };
-  }, [activeChannel, isTeam, isOwner, hasCapability, messageType, message.text, isPinnedFlag, isOwnMessage, isPreviewMode]); // Use capabilities from hook
+  }, [activeChannel, isTeam, isOwner, hasCapability, messageType, messageStatus, messageSeq, message.text, isPinnedFlag, isOwnMessage, isPreviewMode]); // Use capabilities from hook
 };

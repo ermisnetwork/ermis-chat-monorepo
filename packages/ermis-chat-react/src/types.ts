@@ -2001,6 +2001,8 @@ export type CreateChannelModalProps = {
   e2eeLabel?: string;
   e2eeDescription?: string;
   e2eeUnavailableLabel?: string;
+  missingKeyPackagesLabel?: string;
+  recipientRecoveryRequiredLabel?: string;
 
   /** File upload configuration for group channel images */
   imageAccept?: string;

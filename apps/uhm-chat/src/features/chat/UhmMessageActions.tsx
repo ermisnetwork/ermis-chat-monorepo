@@ -76,6 +76,10 @@ export function UhmMessageActions({
     message.attachments.some((attachment: any) => attachment?.local_object_url && attachment?.upload_status);
   const canRetrySend = isOwnMessage && hasCapability('send-message') &&
     (message.status === 'error' || message.status === 'failed_offline');
+  const isLocalFailedMessage =
+    isOwnMessage &&
+    (message.status === 'error' || message.status === 'failed_offline' || (message as any).status === 'failed') &&
+    !(Number((message as any).msg_seq) > 0);
 
   /* --- Confirm dialog state for destructive actions --- */
   const [pendingDelete, setPendingDelete] = useState<{
@@ -166,6 +170,7 @@ export function UhmMessageActions({
       } else {
         await activeChannel.deleteMessage(message.id!);
       }
+      syncMessages();
 
       if (isPollMessage) {
         let question = message.text || t('chat.poll', 'Poll');
@@ -179,7 +184,7 @@ export function UhmMessageActions({
     } catch (err) {
       console.error('Failed to delete message', err);
     }
-  }, [message, onDeleteProp, activeChannel, isPollMessage, t]);
+  }, [message, onDeleteProp, activeChannel, isPollMessage, t, syncMessages]);
 
   const executeDeleteForMe = useCallback(async () => {
     if (onDeleteForMeProp) {
@@ -189,10 +194,11 @@ export function UhmMessageActions({
     if (!activeChannel) return;
     try {
       await activeChannel.deleteMessageForMe(message.id!, message);
+      syncMessages();
     } catch (err) {
       console.error('Failed to delete message for me', err);
     }
-  }, [message, onDeleteForMeProp, activeChannel]);
+  }, [message, onDeleteForMeProp, activeChannel, syncMessages]);
 
   /* --- Handlers that open the confirm dialog --- */
   const handleDeleteForEveryone = useCallback(() => {
@@ -237,7 +243,7 @@ export function UhmMessageActions({
           )}
 
           {/* Reaction */}
-          {showOtherActions && !isPollMessage && (
+          {showOtherActions && !isPollMessage && !isLocalFailedMessage && (
             <MessageQuickReactions message={message} isOwnMessage={isOwnMessage} disabled={!actions.hasCapReact} />
           )}
 

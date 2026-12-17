@@ -1,4 +1,4 @@
-import React, { createContext, useState, useCallback, useRef, useMemo } from 'react';
+import React, { createContext, useState, useCallback, useRef, useMemo, useEffect } from 'react';
 import type { Channel, FormatMessageResponse } from '@ermis-network/ermis-chat-sdk';
 import type {
   Theme,
@@ -61,9 +61,40 @@ export const ChatProvider: React.FC<ChatProviderProps> = ({
   const [forwardingMessage, setForwardingMessage] = useState<FormatMessageResponse | null>(null);
   const [jumpToMessageId, setJumpToMessageId] = useState<string | null>(null);
   const [e2eeRepairingChannelCids, setE2eeRepairingChannelCids] = useState<string[]>([]);
+  const [blockedUsersRevision, setBlockedUsersRevision] = useState(0);
 
   const activeChannel = activeChannelRaw;
   const activeChannelCidRef = useRef<string | null>(null);
+
+  useEffect(() => {
+    if (!client) return;
+    const sub = client.on('contacts.blocked_updated' as any, () => {
+      setBlockedUsersRevision((r) => r + 1);
+      if (activeChannel?.type !== 'messaging' && typeof (client as any).isUserBlocked === 'function') {
+        setQuotedMessage((prev) => {
+          if (!prev || prev.type === 'system') return prev;
+          const senderId = prev.user?.id || (prev as any).user_id;
+          return senderId && (client as any).isUserBlocked(senderId) ? null : prev;
+        });
+      }
+    });
+    return () => sub.unsubscribe();
+  }, [client, activeChannel?.type]);
+
+  const visibleMessages = useMemo(() => {
+    void blockedUsersRevision;
+    if (!client || typeof (client as any).isUserBlocked !== 'function') return messages;
+    if (activeChannel?.type === 'messaging') return messages;
+    const blockedCount = typeof (client as any).getBlockedUserIds === 'function'
+      ? (client as any).getBlockedUserIds().length
+      : 0;
+    if (blockedCount === 0) return messages;
+    return messages.filter((msg: any) => {
+      if (!msg || msg.type === 'system') return true;
+      const senderId = msg.user?.id || msg.user_id;
+      return !senderId || !(client as any).isUserBlocked(senderId);
+    });
+  }, [messages, client, activeChannel?.type, blockedUsersRevision]);
 
   // In-memory draft storage — Map<cid, { html: string; files: any[] }>
   // O(1) lookup/insert/delete, bounded by number of visited channels per session
@@ -130,14 +161,14 @@ export const ChatProvider: React.FC<ChatProviderProps> = ({
   }), [client, activeChannel, setActiveChannel, theme, enableCall, syncMessages, setDraft, getDraft, clearAllDrafts]);
 
   const messagesValue = useMemo<ChatMessagesContextValue>(() => ({
-    messages,
+    messages: visibleMessages,
     setMessages,
     syncMessages,
     readState,
     setReadState,
     e2eeRepairingChannelCids,
     setChannelE2eeRepairing,
-  }), [messages, syncMessages, readState, e2eeRepairingChannelCids, setChannelE2eeRepairing]);
+  }), [visibleMessages, syncMessages, readState, e2eeRepairingChannelCids, setChannelE2eeRepairing]);
 
   const composerValue = useMemo<ChatComposerContextValue>(() => ({
     quotedMessage,
@@ -159,7 +190,7 @@ export const ChatProvider: React.FC<ChatProviderProps> = ({
     setActiveChannel,
     theme,
     setTheme,
-    messages,
+    messages: visibleMessages,
     setMessages,
     syncMessages,
     quotedMessage,
@@ -181,7 +212,7 @@ export const ChatProvider: React.FC<ChatProviderProps> = ({
     activeChannel,
     setActiveChannel,
     theme,
-    messages,
+    visibleMessages,
     syncMessages,
     quotedMessage,
     editingMessage,

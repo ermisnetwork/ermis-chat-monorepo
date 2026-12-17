@@ -696,10 +696,16 @@ export function useChannelMessages({
       // we never flash "Encrypted message" or fire a redundant cache read.
       if (isPendingRawE2eeMessage(event.message)) return;
 
+      const senderId = event.message?.user?.id || event.message?.user_id || event.user?.id;
+      const isBlockedGroupMessage =
+        activeChannel.type !== 'messaging' &&
+        event.message?.type !== 'system' &&
+        Boolean(senderId && typeof (client as any).isUserBlocked === 'function' && (client as any).isUserBlocked(senderId));
+
       // Capture scroll state BEFORE sync causes re-render
       const wasAtBottom = shouldAutoScroll();
       const isOwnMessage = event.message?.user?.id === client.userID || event.message?.user_id === client.userID;
-      const shouldFollowBottom = isOwnMessage || wasAtBottom;
+      const shouldFollowBottom = !isBlockedGroupMessage && (isOwnMessage || wasAtBottom);
       if (shouldFollowBottom) {
         isAtBottomRef.current = true;
       }
@@ -888,6 +894,12 @@ export function useChannelMessages({
         });
     };
 
+    const isHiddenBlockedGroupMessage = (msg: any) => {
+      if (!msg || activeChannel.type === 'messaging' || msg.type === 'system') return false;
+      const senderId = msg.user?.id || msg.user_id;
+      return Boolean(senderId && typeof (client as any).isUserBlocked === 'function' && (client as any).isUserBlocked(senderId));
+    };
+
     const handleE2eeDecrypted = (event: any) => {
       if (event?.cid !== activeChannel.cid) return;
       const incoming = Array.isArray(event.messages)
@@ -897,9 +909,10 @@ export function useChannelMessages({
         : [];
       if (incoming.length === 0) return;
       const wasAtBottom = shouldAutoScroll();
+      const hasVisibleIncoming = incoming.some((m: any) => !isHiddenBlockedGroupMessage(m));
       mergeDecryptedMessages(incoming, true);
       lastSdkMessagesRevision = getSdkMessagesRevision(activeChannel.state.latestMessages);
-      if (wasAtBottom) {
+      if (wasAtBottom && hasVisibleIncoming) {
         followBottomAfterRender(true);
       }
     };
@@ -911,9 +924,10 @@ export function useChannelMessages({
         .map((m: any) => ({ ...m, e2ee_status: 'unavailable' }));
       if (incoming.length === 0) return;
       const wasAtBottom = shouldAutoScroll();
+      const hasVisibleIncoming = incoming.some((m: any) => !isHiddenBlockedGroupMessage(m));
       mergeDecryptedMessages(incoming, true);
       lastSdkMessagesRevision = getSdkMessagesRevision(activeChannel.state.latestMessages);
-      if (wasAtBottom) {
+      if (wasAtBottom && hasVisibleIncoming) {
         followBottomAfterRender(true);
       }
     };

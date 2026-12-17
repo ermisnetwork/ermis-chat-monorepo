@@ -72,8 +72,13 @@ export class DurableRecoveryDiscoveryCoordinator {
       const prior=await s.loadRecoveryDiscoveryWork!(this.context.deviceId,page);this.current();guard.assertOwner();
       const changes: RecoveryDiscoveryChange[]=[];
       for(const cid of page){const old=prior[cid]||null;
+        let artifactUpgraded = false;
         try{if(old){if(old.version!==1)throw recoveryControlError('client_upgrade_required');validateDiscoveryWork(old);}
-          if(old && (old.user_id!==this.context.userId || old.device_id!==this.context.deviceId || old.signing_identity_sha256!==this.context.signer || old.artifact_sha256!==this.context.artifact))throw recoveryControlError('client_upgrade_required');
+          if(old && (old.user_id!==this.context.userId || old.device_id!==this.context.deviceId || old.signing_identity_sha256!==this.context.signer))throw recoveryControlError('client_upgrade_required');
+          if(old && old.artifact_sha256!==this.context.artifact){
+            if(old.lease_id!==null)throw recoveryControlError('client_upgrade_required');
+            artifactUpgraded = true;
+          }
         }catch(error){errors[cid]={result:'error',reason:(error as {code?:string})?.code==='client_upgrade_required'?'client_upgrade_required':'state_unavailable',retryable:false};continue;}
         const observed=this.context.observedHead?.(cid)||null;
         if(observed && !validHead(observed))throw recoveryControlError('storage_corruption');
@@ -82,14 +87,15 @@ export class DurableRecoveryDiscoveryCoordinator {
           forceManualRetry &&
           !hint &&
           old !== null &&
+          old.lease_id === null &&
           old.disposition !== 'settled' &&
-          (old.reason === 'transport' || old.reason === 'budget' || old.reason === 'requested');
-        if(old && !canForceManualReset && (hint ? !newerHead(hint.data,knownHead(old)) : old.disposition!=='settled' && !changedHead))continue;
+          (old.reason === 'transport' || old.reason === 'budget' || old.reason === 'requested' || old.reason === 'upgrade');
+        if(old && !artifactUpgraded && !canForceManualReset && (hint ? !newerHead(hint.data,knownHead(old)) : old.disposition!=='settled' && !changedHead))continue;
         const retainedHead=observed && newerHead(observed,old?.observed_head||null)?observed:old?.observed_head;
         const next: RecoveryDiscoveryWork={version:1,user_id:this.context.userId,device_id:this.context.deviceId,cid,job_id:crypto.randomUUID(),
           signing_identity_sha256:this.context.signer,artifact_sha256:this.context.artifact,hint:hint?structuredClone(hint):old?.hint||null,
           ...(retainedHead?{observed_head:structuredClone(retainedHead)}:{}),
-          retry_at:canForceManualReset?now:Math.max(now+(hint?250:0),old?.lease_id?old.retry_at:0),attempts:0,lease_id:null,disposition:'pending',reason:'requested'};
+          retry_at:(canForceManualReset || artifactUpgraded)?now:Math.max(now+(hint?250:0),old?.lease_id?old.retry_at:0),attempts:0,lease_id:null,disposition:'pending',reason:'requested'};
         changes.push({cid,expected:old,next});
       }
       if(changes.length){await this.change(changes,guard);this.current();guard.assertOwner();}
@@ -131,10 +137,15 @@ export class DurableRecoveryDiscoveryCoordinator {
         if(!due.length)break;
         const cids=due.map(row=>row.cid),guard=this.context.captureOwner(cids),changes:RecoveryDiscoveryChange[]=[];
         for(const row of due){validateDiscoveryWork(row);
-          const bound=row.user_id===this.context.userId && row.device_id===this.context.deviceId && row.signing_identity_sha256===this.context.signer && row.artifact_sha256===this.context.artifact;
-          changes.push({cid:row.cid,expected:row,next:{...row,retry_at:now+30_000,
-            lease_id:bound&&row.attempts<3?crypto.randomUUID():null,attempts:bound&&row.attempts<3?row.attempts+1:row.attempts,
-            disposition:bound&&row.attempts<3?'pending':'deferred',reason:bound?'budget':'upgrade'}});
+          const sameIdentity=row.user_id===this.context.userId && row.device_id===this.context.deviceId && row.signing_identity_sha256===this.context.signer;
+          const canUpgradeArtifact=sameIdentity && row.lease_id===null && row.artifact_sha256!==this.context.artifact;
+          const bound=sameIdentity && (row.artifact_sha256===this.context.artifact || canUpgradeArtifact);
+          const priorAttempts=canUpgradeArtifact?0:row.attempts;
+          changes.push({cid:row.cid,expected:row,next:{...row,
+            artifact_sha256:canUpgradeArtifact?this.context.artifact:row.artifact_sha256,
+            retry_at:now+30_000,
+            lease_id:bound&&priorAttempts<3?crypto.randomUUID():null,attempts:bound&&priorAttempts<3?priorAttempts+1:priorAttempts,
+            disposition:bound&&priorAttempts<3?'pending':'deferred',reason:bound?'budget':'upgrade'}});
         }
         const reserved=await this.change(changes,guard);this.current();guard.assertOwner();
         const admitted=changes.filter((change,i)=>reserved[i] && change.next.lease_id).map(change=>change.next);

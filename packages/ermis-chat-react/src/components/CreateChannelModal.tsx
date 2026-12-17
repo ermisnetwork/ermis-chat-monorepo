@@ -59,6 +59,8 @@ export const CreateChannelModal: React.FC<CreateChannelModalProps> = ({
   e2eeLabel = 'End-to-end encrypted',
   e2eeDescription = 'Only channel members can read encrypted messages.',
   e2eeUnavailableLabel = 'E2EE is unavailable on this device.',
+  missingKeyPackagesLabel = "Cannot create encrypted channel. These members haven't activated end-to-end encryption yet: {{names}}. Ask them to sign in once on an updated app, or remove them to continue.",
+  recipientRecoveryRequiredLabel = 'A selected member must open the app to refresh their encryption keys before joining an encrypted channel.',
   e2eeRecoveryPolicy = 'member_assisted',
   TabsComponent,
   FooterComponent,
@@ -252,15 +254,15 @@ export const CreateChannelModal: React.FC<CreateChannelModalProps> = ({
         const names = err.missingUserIds.map((userId: string) =>
           getUserDisplayName(selectedById.get(userId), userId, (client?.state?.users as any)?.[userId]),
         );
+        const joinedNames = names.join(', ');
         setError(
-          `Cannot create encrypted channel. These members haven't activated end-to-end encryption yet: ${names.join(
-            ', ',
-          )}. Ask them to sign in once on an updated app, or remove them to continue.`,
+          missingKeyPackagesLabel.includes('{{names}}')
+            ? missingKeyPackagesLabel.replace('{{names}}', joinedNames)
+            : `${missingKeyPackagesLabel} ${joinedNames}`,
         );
       } else if (err?.response?.data?.reason === 'mls_recipient_recovery_required') {
         setError(
-          err?.response?.data?.message ||
-            'A selected member must open the app to refresh their encryption keys before joining an encrypted channel.',
+          err?.response?.data?.message || recipientRecoveryRequiredLabel,
         );
       } else {
         setError(err?.message || 'Failed to create channel');
@@ -280,6 +282,8 @@ export const CreateChannelModal: React.FC<CreateChannelModalProps> = ({
     e2eeEnabled,
     e2eeRecoveryPolicy,
     e2eeUnavailableLabel,
+    missingKeyPackagesLabel,
+    recipientRecoveryRequiredLabel,
     onSuccess,
     onClose,
   ]);

@@ -31,7 +31,7 @@ const TRANSIENT_ATTACHMENT_UPLOAD_STATUSES = new Set([
   'error',
 ]);
 
-const hasUrlInText = (text?: string) => typeof text === 'string' && /https?:\/\/\S+/i.test(text);
+const hasUrlInText = (text?: string) => typeof text === 'string' && /(?:https?:\/\/|\bwww\.)\S+/i.test(text);
 
 /**
  * Determines whether a realtime channel message event represents a committed server-side
@@ -42,7 +42,14 @@ const hasUrlInText = (text?: string) => typeof text === 'string' && /https?:\/\/
  */
 export const shouldRefreshChannelInfoAttachmentsForEvent = (event: any): boolean => {
   if (!event) return false;
-  if (event.type === 'message.deleted' || event.type === 'message.deleted_for_me') {
+  if (
+    event.type === 'message.deleted' ||
+    event.type === 'message.deleted_for_me' ||
+    event.type === 'channel.truncate' ||
+    event.type === 'channel.truncate_for_me' ||
+    event.type === 'chat_dm.deleted_for_everyone' ||
+    event.type === 'chat_dm.deleted_for_me'
+  ) {
     return true;
   }
   const msg = event.message;
@@ -280,9 +287,14 @@ export const useChannelInfoTabs = (props: ChannelInfoTabsProps) => {
     channel.on('message.deleted', handleEvent);
     channel.on('message.deleted_for_me', handleEvent);
     channel.on('message.updated', handleEvent);
+    channel.on('channel.truncate', handleEvent);
+    channel.on('channel.truncate_for_me', handleEvent);
+    channel.on('chat_dm.deleted_for_everyone', handleEvent);
+    channel.on('chat_dm.deleted_for_me', handleEvent);
     const client = channel.getClient();
     const decryptedSub = client?.on('e2ee.message_decrypted' as any, handleE2eeDecrypted);
     const postJoinSub = client?.on('e2ee.post_join_sync' as any, handleE2eeDecrypted);
+    const blockedContactsSub = client?.on('contacts.blocked_updated' as any, forceRefreshAttachments);
 
     return () => {
       if (refreshDebounceTimerRef.current) {
@@ -293,8 +305,13 @@ export const useChannelInfoTabs = (props: ChannelInfoTabsProps) => {
       channel.off('message.deleted', handleEvent);
       channel.off('message.deleted_for_me', handleEvent);
       channel.off('message.updated', handleEvent);
+      channel.off('channel.truncate', handleEvent);
+      channel.off('channel.truncate_for_me', handleEvent);
+      channel.off('chat_dm.deleted_for_everyone', handleEvent);
+      channel.off('chat_dm.deleted_for_me', handleEvent);
       decryptedSub?.unsubscribe();
       postJoinSub?.unsubscribe();
+      blockedContactsSub?.unsubscribe();
     };
   }, [channel, isVisible, forceRefreshAttachments]);
 

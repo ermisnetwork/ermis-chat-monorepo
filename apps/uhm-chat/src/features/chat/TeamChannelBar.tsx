@@ -76,6 +76,7 @@ export function TeamChannelBar({ activeTeamChannel, onSwitchChannel }: TeamChann
 
     const bump = () => setUpdateTick((c) => c + 1)
     const subs: { unsubscribe: () => void }[] = []
+    subs.push(client.on('contacts.blocked_updated' as any, bump))
 
     channels.forEach((ch) => {
       if (hasTopicsEnabled(ch)) {

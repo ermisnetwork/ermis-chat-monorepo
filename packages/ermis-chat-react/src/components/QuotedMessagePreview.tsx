@@ -1,4 +1,4 @@
-import React, { useMemo } from 'react';
+import React, { useMemo, useState, useEffect } from 'react';
 import { useChatCore } from '../hooks/useChatCore';
 import { replaceMentionsForPreview, buildUserMap, getMessageUserId, getUserDisplayName } from '../utils';
 import type { QuotedMessagePreviewProps } from '../types';
@@ -88,6 +88,16 @@ function hasUnavailableContent(quotedMessage: QuotedMessagePreviewProps['quotedM
   );
 }
 
+export function isQuotedMessageFromBlockedUser(
+  quotedMessage: { type?: string; user?: { id?: string }; user_id?: string } | null | undefined,
+  channel: { type?: string } | null | undefined,
+  client: { isUserBlocked?: (userId?: string | null) => boolean } | null | undefined,
+): boolean {
+  if (!quotedMessage || channel?.type === 'messaging' || quotedMessage.type === 'system') return false;
+  const senderId = quotedMessage.user?.id || quotedMessage.user_id;
+  return Boolean(senderId && typeof client?.isUserBlocked === 'function' && client.isUserBlocked(senderId));
+}
+
 export const QuotedMessagePreview: React.FC<QuotedMessagePreviewProps> = React.memo(({
   quotedMessage,
   isOwnMessage,
@@ -98,12 +108,26 @@ export const QuotedMessagePreview: React.FC<QuotedMessagePreviewProps> = React.m
   deletedMessageLabel = 'This message was deleted',
 }) => {
   const { activeChannel, client } = useChatCore();
+  const [blockedRevision, setBlockedRevision] = useState(0);
+
+  useEffect(() => {
+    if (!client) return;
+    const sub = client.on('contacts.blocked_updated' as any, () => {
+      setBlockedRevision((r) => r + 1);
+    });
+    return () => sub.unsubscribe();
+  }, [client]);
 
   const userMap = useMemo<Record<string, string>>(() => {
     return buildUserMap(activeChannel?.state, client?.state?.users);
   }, [activeChannel, client?.state?.users]);
 
   const userId = getMessageUserId(quotedMessage as any);
+  const isBlockedQuote = useMemo(() => {
+    void blockedRevision;
+    return isQuotedMessageFromBlockedUser(quotedMessage as any, activeChannel, client as any);
+  }, [quotedMessage, activeChannel, client, blockedRevision]);
+
   const authorName =
     getUserDisplayName(quotedMessage.user, userId, userId ? client?.state?.users?.[userId] : undefined) || 'Unknown';
   
@@ -113,13 +137,21 @@ export const QuotedMessagePreview: React.FC<QuotedMessagePreviewProps> = React.m
     [rawText, quotedMessage, userMap],
   );
 
-  const thumbnailUrl = useMemo(() => getThumbnailUrl(quotedMessage), [quotedMessage]);
+  const thumbnailUrl = useMemo(() => (isBlockedQuote ? undefined : getThumbnailUrl(quotedMessage)), [quotedMessage, isBlockedQuote]);
   const e2eeThumbnailManifest = useMemo(() => {
+    if (isBlockedQuote) return undefined;
     const firstAttachment = quotedMessage.attachments?.[0];
     return isE2eeAttachmentManifest(firstAttachment) ? firstAttachment : undefined;
-  }, [quotedMessage.attachments]);
+  }, [quotedMessage.attachments, isBlockedQuote]);
 
   const preview = useMemo(() => {
+    if (isBlockedQuote) {
+      return {
+        text: unavailableMessageLabel,
+        unavailable: true,
+      };
+    }
+
     if (formattedText) {
       return {
         text: truncateText(formattedText, MAX_PREVIEW_LENGTH),
@@ -159,9 +191,10 @@ export const QuotedMessagePreview: React.FC<QuotedMessagePreviewProps> = React.m
       text: unavailableMessageLabel,
       unavailable: true,
     };
-  }, [attachmentLabel, formattedText, quotedMessage, stickerLabel, unavailableMessageLabel, deletedMessageLabel]);
+  }, [attachmentLabel, formattedText, quotedMessage, stickerLabel, unavailableMessageLabel, deletedMessageLabel, isBlockedQuote]);
 
   const handleClick = () => {
+    if (isBlockedQuote) return;
     onClick(quotedMessage.id);
   };
 
