@@ -11,7 +11,7 @@ const compiled = ts.transpileModule(fs.readFileSync(filename, 'utf8'), {
 });
 const fixture = new Module(filename, module);
 fixture._compile(compiled.outputText, filename);
-const { effectiveSessionReadiness, hasSecureSessionIssue, scopedRecoveryPresentation, secureSessionPresentation: present, secureSessionScope: scope } = fixture.exports;
+const { deriveSecureSessionState, effectiveSessionReadiness, hasSecureSessionIssue, scopedRecoveryPresentation, secureSessionPresentation: present, secureSessionScope: scope } = fixture.exports;
 
 test('late channel open reads a retained stop before any new event', () => {
   const retained = Object.freeze({ phase: 'waiting', startedAt: 1000 });
@@ -91,4 +91,97 @@ test('BUG-WEB-RETRY-MID-SESSION-READY-MASK-01: mid-session E2EE degradation over
   const supportReadiness = effectiveSessionReadiness('ready', { state: 'manual_intervention_required', reason: 'repair_timeout_elapsed' }, { phase: 'support' }, false);
   assert.equal(supportReadiness, 'blocked');
   assert.equal(present(scopedRecoveryPresentation({ phase: 'support' }, supportReadiness, false), 1000, true).action, 'help');
+});
+
+test('#6A WEB-RDY: local_checkpoint_pending on healthy active group never lights false-red sidebar badge', () => {
+  assert.equal(typeof deriveSecureSessionState, 'function', 'unified deriveSecureSessionState selector must be exported');
+  const pendingState = { state: 'repairing', reason: 'local_checkpoint_pending' };
+  // Even when syncing=false, benign local_checkpoint_pending without observed failure must NOT show red '!' badge
+  assert.equal(effectiveSessionReadiness('ready', pendingState, undefined, false), 'ready');
+  const derived = deriveSecureSessionState({
+    encrypted: true,
+    channelInitialized: true,
+    managerInitialized: true,
+    rawReadiness: 'ready',
+    e2eeState: pendingState,
+    observed: undefined,
+    syncing: false,
+    canEnqueue: false,
+  });
+  assert.equal(derived.showIndicator, false, 'benign local_checkpoint_pending must not trigger false-red sidebar badge');
+  // Yet because composerReady is false, bannerNotice MUST still be present (no silent composer lock!)
+  assert.equal(derived.composerReady, false);
+  assert.ok(derived.bannerNotice, 'composer locked without banner is forbidden');
+  assert.equal(present(derived.bannerNotice, 1000, true).action, 'retry');
+});
+
+test('#6B WEB-RDY: exhaustive Cartesian matrix proves ZERO silent composer lock states', () => {
+  assert.equal(typeof deriveSecureSessionState, 'function', 'unified deriveSecureSessionState selector must be exported');
+  const rawReadinessValues = [undefined, 'pending', 'ready', 'blocked', 'failed'];
+  const e2eeStates = [
+    null,
+    undefined,
+    { state: 'ready', reason: 'local_checkpoint_verified' },
+    { state: 'repairing', reason: 'local_checkpoint_pending' },
+    { state: 'repairing', reason: 'provider_persistence_uncertain' },
+    { state: 'repairing', reason: 'scope_sync_pending' },
+    { state: 'pending_external_join', reason: 'pending_external_join' },
+    { state: 'manual_intervention_required', reason: 'repair_timeout_elapsed' },
+    { state: 'upgrade_required', reason: 'client_upgrade_required' },
+  ];
+  const observedValues = [
+    undefined,
+    { phase: 'syncing' },
+    { phase: 'retry' },
+    { phase: 'waiting', startedAt: 1000 },
+    { phase: 'support' },
+    { phase: 'upgrade' },
+  ];
+  let checked = 0;
+  let lockedCount = 0;
+  for (const rawReadiness of rawReadinessValues) {
+    for (const e2eeState of e2eeStates) {
+      for (const observed of observedValues) {
+        for (const syncing of [false, true]) {
+          for (const canEnqueue of [false, true]) {
+            for (const managerInitialized of [false, true]) {
+              checked += 1;
+              const derived = deriveSecureSessionState({
+                encrypted: true,
+                channelInitialized: true,
+                managerInitialized,
+                rawReadiness,
+                e2eeState,
+                observed,
+                syncing,
+                canEnqueue,
+              });
+              if (!derived.composerReady) {
+                lockedCount += 1;
+                assert.ok(
+                  derived.bannerNotice,
+                  `SILENT COMPOSER LOCK detected for ${JSON.stringify({ rawReadiness, e2eeState, observed, syncing, canEnqueue, managerInitialized })}`,
+                );
+                const view = present(derived.bannerNotice, 1000, true);
+                assert.ok(
+                  view && typeof view.message === 'string' && view.message.length > 0,
+                  `SecureSessionBanner presentation missing for ${JSON.stringify(derived.bannerNotice)}`,
+                );
+              }
+              if (managerInitialized && e2eeState?.state === 'manual_intervention_required') {
+                assert.equal(derived.composerReady, false, 'manual_intervention_required must stay fail-closed');
+                assert.equal(present(derived.bannerNotice, 1000, true).action, 'help');
+              }
+              if (managerInitialized && e2eeState?.state === 'upgrade_required') {
+                assert.equal(derived.composerReady, false, 'upgrade_required must stay fail-closed');
+                assert.equal(present(derived.bannerNotice, 1000, true).action, 'help');
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+  assert.equal(checked, 2160);
+  assert.ok(lockedCount > 0);
 });

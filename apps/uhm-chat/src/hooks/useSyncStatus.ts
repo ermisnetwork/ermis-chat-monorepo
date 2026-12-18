@@ -65,11 +65,36 @@ export function useSyncStatus(client: ErmisChat | null): SyncState {
       }));
     };
 
+    const handleSessionProgress = (event: any) => {
+      if (!event || typeof event.status !== 'string') return;
+      if (event.status === 'running') {
+        setState((prev) => ({
+          ...prev,
+          status: 'syncing',
+          totalChannels: typeof event.total_channels === 'number' ? event.total_channels : prev.totalChannels,
+        }));
+      } else if (event.status === 'done') {
+        setState((prev) => ({
+          ...prev,
+          status: 'synced',
+          hasSynced: true,
+          totalChannels: typeof event.total_channels === 'number' ? event.total_channels : prev.totalChannels,
+        }));
+      } else if (event.status === 'partial') {
+        setState((prev) => ({
+          ...prev,
+          status: 'error',
+          totalChannels: typeof event.total_channels === 'number' ? event.total_channels : prev.totalChannels,
+        }));
+      }
+    };
+
     client.on('sync.started', handleSyncStarted);
     client.on('sync.completed', handleSyncCompleted);
     client.on('sync.gap_detected', handleGapDetected);
     client.on('sync.failed', handleSyncFailed);
     client.on('connection.recovered', handleRecovered);
+    const e2eeProgressSub = client.on('e2ee.session_progress' as any, handleSessionProgress);
 
     return () => {
       client.off('sync.started', handleSyncStarted);
@@ -77,6 +102,7 @@ export function useSyncStatus(client: ErmisChat | null): SyncState {
       client.off('sync.gap_detected', handleGapDetected);
       client.off('sync.failed', handleSyncFailed);
       client.off('connection.recovered', handleRecovered);
+      e2eeProgressSub.unsubscribe();
     };
   }, [client]);
 

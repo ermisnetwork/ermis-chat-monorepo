@@ -31,7 +31,7 @@ import { MultiRecorder } from 'react-ts-audio-recorder';
 import pcmWorkletUrl from 'react-ts-audio-recorder/assets/pcm-worklet.js?url';
 
 import { SecureSessionBanner } from './SecureSessionBanner';
-import { secureSessionScope } from './secureSessionNotice';
+import { deriveSecureSessionState, secureSessionScope } from './secureSessionNotice';
 import { UhmDragAndDropOverlay } from './UhmDragAndDropOverlay';
 import { UhmCreatePollModal } from './UhmCreatePollModal';
 import { UhmSlashCommandSuggestions, type SlashCommandItem } from './UhmSlashCommandSuggestions';
@@ -72,13 +72,27 @@ export const UhmMessageInput: React.FC<UhmMessageInputProps> = ({
   const scope = activeChannel ? secureSessionScope(activeChannel) : '';
   const encrypted = activeChannel?.data?.mls_enabled === true ||
     (scope !== activeChannel?.cid && client.activeChannels?.[scope]?.data?.mls_enabled === true);
-  const readSecureReadiness = (observedState?: string) => {
-    if (!activeChannel?.initialized) return { ready: false, verified: false };
-    if (!encrypted) return { ready: true, verified: true };
+  const readSecureReadiness = (observedState?: string | { state?: string; reason?: string; retryable?: boolean }) => {
+    const channelInitialized = Boolean(activeChannel?.initialized);
+    if (!encrypted) return { ready: channelInitialized, verified: channelInitialized };
     const manager = client.encryptionManager;
-    if (manager?.initialized !== true || manager.userId !== client.userID) return { ready: false, verified: false };
-    const verified = (observedState ?? manager.getE2eeState(scope)?.state) === 'ready';
-    return { ready: verified || manager.canEnqueueApplicationSend?.(scope) === true, verified };
+    const managerInitialized = Boolean(manager?.initialized === true && manager.userId === client.userID);
+    const e2eeState = managerInitialized
+      ? (observedState !== undefined
+        ? (typeof observedState === 'string' ? { state: observedState } : observedState)
+        : manager!.getE2eeState(scope))
+      : null;
+    const derived = deriveSecureSessionState({
+      encrypted: true,
+      channelInitialized,
+      managerInitialized,
+      rawReadiness: (client as any).getChannelSessionReadiness?.(activeChannel?.cid),
+      e2eeState,
+      observed: managerInitialized ? (manager as any).getMlsRecoveryPresentation?.(scope) : undefined,
+      syncing: managerInitialized ? Boolean(manager!.isSyncing?.()) : true,
+      canEnqueue: managerInitialized ? manager!.canEnqueueApplicationSend?.(scope) === true : false,
+    });
+    return { ready: derived.composerReady, verified: derived.verifiedReady };
   };
   const [readiness, setReadiness] = useState(() => ({ client, user: client.userID, scope, ...readSecureReadiness() }));
   const secure = readiness.client === client && readiness.user === client.userID && readiness.scope === scope
@@ -88,7 +102,7 @@ export const UhmMessageInput: React.FC<UhmMessageInputProps> = ({
     const user = client.userID;
     let disposed = false;
     let localState: { unsubscribe: () => void } | undefined;
-    const publish = (observedState?: string) => {
+    const publish = (observedState?: string | { state?: string; reason?: string; retryable?: boolean }) => {
       if (disposed || client.userID !== user) return;
       const next = readSecureReadiness(observedState);
       setReadiness(previous => previous.client === client && previous.user === user &&
@@ -100,7 +114,7 @@ export const UhmMessageInput: React.FC<UhmMessageInputProps> = ({
       if (disposed || client.userID !== user) return;
       localState?.unsubscribe();
       localState = activeChannel?.cid
-        ? client.encryptionManager?.subscribeE2eeState(activeChannel.cid, (snapshot: { state: string }) => publish(snapshot.state))
+        ? client.encryptionManager?.subscribeE2eeState(activeChannel.cid, (snapshot: { state: string; reason?: string; retryable?: boolean }) => publish(snapshot))
         : undefined;
       update();
     };
@@ -859,7 +873,7 @@ export const UhmMessageInput: React.FC<UhmMessageInputProps> = ({
     <div className="relative z-50 shrink-0">
       {encrypted && (
         <SecureSessionBanner key={JSON.stringify([client.userID, activeChannel.cid, scope])}
-          client={client} channelCid={activeChannel.cid} scopeCid={scope} sendReady={secure.verified} canRecover={canSendMessage} />
+          client={client} channelCid={activeChannel.cid} scopeCid={scope} sendReady={secure.verified} composerReady={secureReady} canRecover={canSendMessage} />
       )}
       <div className="relative flex flex-col background-transparent transition-shadow">
         {quotedMessage && !editingMessage && (

@@ -70,8 +70,9 @@ import type {
   LkgProviderRollbackResult,
 } from './lkg_provider_backup';
 import {validateExternalJoinRejection} from './external_join_receipt';
+import {validateMlsAcceptanceContextDigest} from './acceptance_context';
 import type {ExternalJoinWorkBase, ExternalJoinWorkChange} from './external_join_work';
-import {externalWelcomePrefix, externalWelcomeKey, nextExternalJoinWorkBase, validateExternalJoinReadyBase} from './external_join_work';
+import {externalWelcomePrefix, externalWelcomeKey, nextExternalJoinWorkBase, validateExternalJoinReadyBase, validateExternalJoinCandidate, assertExternalJoinGeneration, validateExternalJoinAcceptance, validateExternalJoinWelcomeBase, externalJoinWelcomeDispositions} from './external_join_work';
 
 import type {
   IdentityCheckpoint,
@@ -118,6 +119,9 @@ import type {
   ShardedMigrationResult,
   ShardedMlsReadyBase,
   ShardedMlsReadyCheckpoint,
+  ShardedIdentityCheckpoint,
+  ShardedExternalJoinBase,
+  ShardedExternalJoinWorkChange,
 } from './types';
 
 // ============================================================
@@ -2399,6 +2403,8 @@ export class IndexedDBEncryptionStorage implements EncryptionStorageAdapter {
     const accountSha = accountBundle
       ? checkpoint.account_sha256 || sha256Hex(accountBundle)
       : undefined;
+    const marker = checkpoint.marker ? structuredClone(checkpoint.marker) : undefined;
+    const pendingMutation = checkpoint.pending_mutation ? structuredClone(checkpoint.pending_mutation) : undefined;
 
     for (const upd of groupUpdates) {
       if (!upd.group_key || !(upd.group_id instanceof Uint8Array) || !(upd.bytes instanceof Uint8Array) || !upd.sha256) {
@@ -2418,13 +2424,14 @@ export class IndexedDBEncryptionStorage implements EncryptionStorageAdapter {
     const db = await this.openDB();
     const now = Date.now();
     await new Promise<void>((resolve, reject) => {
-      const stores = msgs.length > 0
-        ? [STORE_META, STORE_MLS_GROUP_STATES, STORE_MESSAGES]
-        : [STORE_META, STORE_MLS_GROUP_STATES];
+      const stores = [STORE_META, STORE_MLS_GROUP_STATES];
+      if (msgs.length > 0) stores.push(STORE_MESSAGES);
+      if (marker) stores.push(STORE_GROUPS);
       const tx = db.transaction(stores, 'readwrite');
       const metaStore = tx.objectStore(STORE_META);
       const groupStore = tx.objectStore(STORE_MLS_GROUP_STATES);
       const msgStore = msgs.length > 0 ? tx.objectStore(STORE_MESSAGES) : null;
+      const groupsTable = marker ? tx.objectStore(STORE_GROUPS) : null;
 
       let aborted = false;
       const fail = (err: unknown) => {
@@ -2540,6 +2547,16 @@ export class IndexedDBEncryptionStorage implements EncryptionStorageAdapter {
           if (msgStore) {
             for (const m of msgs) msgStore.put(m);
           }
+
+          if (groupsTable && marker) {
+            groupsTable.put(marker, marker.cid);
+          }
+
+          if (pendingMutation) {
+            const pKey = `mls_mutation:v1:${pendingMutation.cid}`;
+            if (pendingMutation.pending === null) metaStore.delete(pKey);
+            else metaStore.put(pendingMutation.pending, pKey);
+          }
         } catch (err) {
           fail(err);
         }
@@ -2576,20 +2593,25 @@ export class IndexedDBEncryptionStorage implements EncryptionStorageAdapter {
     const deletedKeys = Array.isArray(checkpoint.deleted_group_keys) ? [...checkpoint.deleted_group_keys] : [];
     const groupUpdates = checkpoint.group_updates;
     const accountBundle = checkpoint.account_bundle;
+    const marker = checkpoint.marker ? structuredClone(checkpoint.marker) : undefined;
+    const pendingMutation = checkpoint.pending_mutation ? structuredClone(checkpoint.pending_mutation) : undefined;
 
     const db = await this.openDB();
     return new Promise<boolean>((resolve, reject) => {
-      const stores = msgs.length > 0
-        ? [STORE_META, STORE_MLS_GROUP_STATES, STORE_MESSAGES]
-        : [STORE_META, STORE_MLS_GROUP_STATES];
+      const stores = [STORE_META, STORE_MLS_GROUP_STATES];
+      if (msgs.length > 0) stores.push(STORE_MESSAGES);
+      if (marker) stores.push(STORE_GROUPS);
       const tx = db.transaction(stores, 'readonly');
       const metaStore = tx.objectStore(STORE_META);
       const groupStore = tx.objectStore(STORE_MLS_GROUP_STATES);
       const msgStore = msgs.length > 0 ? tx.objectStore(STORE_MESSAGES) : null;
+      const groupsTable = marker ? tx.objectStore(STORE_GROUPS) : null;
 
       const revReq = metaStore.get(`provider_revision:${userId}:${deviceId}`);
       const metaReq = metaStore.get(shardedProviderMetaKey(userId, deviceId));
       const acctReq = accountBundle ? metaStore.get(shardedAccountBundleKey(userId, deviceId)) : null;
+      const markerReq = groupsTable && marker ? groupsTable.get(marker.cid) : null;
+      const pendingReq = pendingMutation ? metaStore.get(`mls_mutation:v1:${pendingMutation.cid}`) : null;
       const updReqs = groupUpdates.map((upd) => ({
         upd,
         req: groupStore.get(shardedGroupStateKey(userId, deviceId, upd.group_key)),
@@ -2652,6 +2674,14 @@ export class IndexedDBEncryptionStorage implements EncryptionStorageAdapter {
             resolve(false);
             return;
           }
+        }
+        if (markerReq && !sameSyncCheckpointValue(markerReq.result, marker)) {
+          resolve(false);
+          return;
+        }
+        if (pendingReq && !sameSyncCheckpointValue(pendingReq.result ?? null, pendingMutation!.pending ?? null)) {
+          resolve(false);
+          return;
         }
         resolve(true);
       };
@@ -3159,6 +3189,605 @@ export class IndexedDBEncryptionStorage implements EncryptionStorageAdapter {
       tx.onabort = () => reject(recoveryControlError('validation_ack_checkpoint_uncertain'));
       tx.onerror = () => {};
     });
+  }
+
+  async loadShardedIdentityCheckpoint(userId: string, deviceId: string): Promise<ShardedIdentityCheckpoint> {
+    if (this.accountId !== userId) throw recoveryControlError('recovery_scope_changed');
+    const db = await this.openDB();
+    return new Promise<ShardedIdentityCheckpoint>((resolve, reject) => {
+      const tx = db.transaction([STORE_META, STORE_IDENTITY], 'readonly');
+      const meta = tx.objectStore(STORE_META);
+      const acctReq = meta.get(shardedAccountBundleKey(userId, deviceId));
+      const metaReq = meta.get(shardedProviderMetaKey(userId, deviceId));
+      const revReq = meta.get(`provider_revision:${userId}:${deviceId}`);
+      const idReq = tx.objectStore(STORE_IDENTITY).get(`${userId}:${deviceId}`);
+      tx.oncomplete = () => {
+        const m = metaReq.result as ShardedProviderMeta | undefined;
+        resolve({
+          account_bundle: acctReq.result instanceof Uint8Array ? acctReq.result : null,
+          account_sha256: m && m.version === 2 && m.active === true ? m.account_sha256 : null,
+          sharded_revision: m && m.version === 2 && m.active === true ? m.revision : null,
+          revision: (revReq.result ?? null) as string | null,
+          identity_bytes: idReq.result instanceof Uint8Array ? idReq.result : null,
+        });
+      };
+      tx.onerror = () => reject(tx.error || new Error('Sharded identity checkpoint read failed'));
+      tx.onabort = () => reject(tx.error || new Error('Sharded identity checkpoint read aborted'));
+    });
+  }
+
+  private _readShardedExternalJoinBase(
+    tx: IDBTransaction,
+    user: string,
+    device: string,
+    cid: string,
+    operation: string,
+    done: (base: ShardedExternalJoinBase) => void,
+    fail: (error: unknown) => void,
+  ): void {
+    const meta = tx.objectStore(STORE_META);
+    const base: ShardedExternalJoinBase = {
+      account_bundle: null,
+      account_sha256: null,
+      sharded_revision: null,
+      revision: null,
+      identity_bytes: null,
+      cleanup: { marker: null, metadata: {}, pending_sends: [] },
+      control: null,
+      accepted: null,
+      rejected: null,
+      welcome_primary: {},
+      welcome_pending: {},
+    };
+    let remaining = 11;
+    const finish = () => {
+      if (--remaining === 0) done(base);
+    };
+    const acctReq = meta.get(shardedAccountBundleKey(user, device));
+    acctReq.onsuccess = () => {
+      base.account_bundle = acctReq.result instanceof Uint8Array ? acctReq.result : null;
+      finish();
+    };
+    const shardedMetaReq = meta.get(shardedProviderMetaKey(user, device));
+    shardedMetaReq.onsuccess = () => {
+      const m = shardedMetaReq.result as ShardedProviderMeta | undefined;
+      base.sharded_revision = m && m.version === 2 && m.active === true ? m.revision : null;
+      base.account_sha256 = m && m.version === 2 && m.active === true ? m.account_sha256 : null;
+      finish();
+    };
+    const revReq = meta.get(`provider_revision:${user}:${device}`);
+    revReq.onsuccess = () => {
+      base.revision = (revReq.result ?? null) as string | null;
+      finish();
+    };
+    const idReq = tx.objectStore(STORE_IDENTITY).get(`${user}:${device}`);
+    idReq.onsuccess = () => {
+      base.identity_bytes = idReq.result instanceof Uint8Array ? idReq.result : null;
+      finish();
+    };
+    const ctrlReq = meta.get(recoveryControlKey(cid, device));
+    ctrlReq.onsuccess = () => {
+      base.control = (ctrlReq.result ?? null) as RecoveryControlCheckpoint | null;
+      finish();
+    };
+    this._readMlsCleanupState(tx, cid, (value) => {
+      base.cleanup = value;
+      finish();
+    }, false);
+    this._readWelcomeHistoryWork(tx, device, cid, (work) => {
+      base.welcome_history_work = work;
+      finish();
+    });
+    const acceptedReq = meta.get(`${EXTERNAL_RECEIPT_PREFIX}${cid}`);
+    acceptedReq.onsuccess = () => {
+      base.accepted = acceptedReq.result ?? null;
+      finish();
+      const op = operation || base.accepted?.operation_id || '';
+      if (typeof op !== 'string' || op.length > 128) {
+        fail(recoveryControlError('acceptance_metadata_invalid'));
+        return;
+      }
+      const rejectedReq = meta.get(`external_rejection:v1:${encodeURIComponent(cid)}:${op}`);
+      rejectedReq.onsuccess = () => {
+        base.rejected = rejectedReq.result ?? null;
+        finish();
+      };
+    };
+    const history = tx.objectStore(STORE_WELCOME_HISTORY);
+    for (const [field, pending] of [['welcome_primary', false], ['welcome_pending', true]] as const) {
+      const prefix = externalWelcomePrefix(cid, device, pending);
+      const read = meta.openCursor(IDBKeyRange.bound(prefix, prefix + '\uffff'));
+      let count = 0;
+      read.onsuccess = () => {
+        const cursor = read.result;
+        if (!cursor) {
+          finish();
+          return;
+        }
+        if (++count > 100) {
+          fail(recoveryControlError('external_join_work_backlog'));
+          return;
+        }
+        base[field][String(cursor.key)] = cursor.value;
+        const row = cursor.value;
+        const key = externalWelcomePrefix(cid, device) + String(cursor.key).slice(prefix.length);
+        const retained = history.get(key);
+        remaining++;
+        retained.onsuccess = () => {
+          if (
+            retained.result !== undefined &&
+            (pending ||
+              !sameSyncCheckpointValue(retained.result, row) ||
+              !validCompletedWelcome(key, retained.result, user, device, cid, retained.result?.signing_identity_sha256))
+          ) {
+            fail(recoveryControlError('welcome_checkpoint_invalid'));
+            return;
+          }
+          finish();
+        };
+        cursor.continue();
+      };
+    }
+  }
+
+  async loadShardedExternalJoinBase(
+    user: string,
+    device: string,
+    cid: string,
+    operation: string,
+  ): Promise<ShardedExternalJoinBase> {
+    if (this.accountId !== user) throw recoveryControlError('recovery_scope_changed');
+    const db = await this.openDB();
+    return new Promise<ShardedExternalJoinBase>((resolve, reject) => {
+      const tx = db.transaction(
+        [STORE_META, STORE_IDENTITY, STORE_GROUPS, STORE_PENDING_SENDS, STORE_MLS_GROUP_STATES, STORE_WELCOME_HISTORY],
+        'readonly',
+      );
+      let base: ShardedExternalJoinBase;
+      let failure: unknown;
+      this._readShardedExternalJoinBase(
+        tx,
+        user,
+        device,
+        cid,
+        operation,
+        (value) => { base = value; },
+        (error) => { failure = error; tx.abort(); },
+      );
+      tx.oncomplete = () => resolve(base);
+      tx.onerror = () => { failure ||= tx.error; };
+      tx.onabort = () => reject(failure || recoveryControlError('recovery_checkpoint_uncertain'));
+    });
+  }
+
+  /** O(1) sharded v2 External Join CAS transition with full atomic readback verification. */
+  async saveShardedExternalJoinWork(
+    user: string,
+    device: string,
+    cid: string,
+    expected: ShardedExternalJoinBase,
+    change: ShardedExternalJoinWorkChange,
+    assertOwner: () => void,
+  ): Promise<ShardedExternalJoinBase> {
+    const uuidPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+    const isInt = (n: unknown): n is number => Number.isSafeInteger(n) && (n as number) >= 0;
+    const candidateKey = `${EXTERNAL_CANDIDATE_PREFIX}${cid}`;
+    const readinessKey = `${EXTERNAL_JOIN_READINESS_PREFIX}${cid}`;
+    const removalKey = `mls_removal:v1:${cid}`;
+    const cursorKey = `${SCOPE_SYNC_PREFIX}${cid}`;
+
+    let captured: ShardedExternalJoinBase;
+    let submitted: ShardedExternalJoinWorkChange;
+    let wanted: ShardedExternalJoinBase;
+    let db: IDBDatabase;
+    try {
+      captured = structuredClone(expected);
+      submitted = structuredClone(change);
+      if (this.accountId !== user) throw recoveryControlError('recovery_scope_changed');
+      if (
+        !captured.account_bundle ||
+        !captured.identity_bytes ||
+        !captured.revision ||
+        captured.sharded_revision !== captured.revision ||
+        captured.account_sha256 !== sha256Hex(captured.account_bundle)
+      ) {
+        throw recoveryControlError('recovery_checkpoint_conflict');
+      }
+      wanted = structuredClone(captured);
+      const marker = wanted.cleanup.marker as MlsGroupGenerationMarker | null;
+      const priorReadiness = wanted.cleanup.metadata[readinessKey] as ExternalJoinReadinessState | null;
+
+      if (submitted.kind === 'save_recovery_control') {
+        validateRecoveryControl(submitted.next);
+        if (submitted.next.user_id !== user || submitted.next.device_id !== device || submitted.next.cid !== cid) {
+          throw recoveryControlError('recovery_scope_changed');
+        }
+        wanted.control = selectRecoveryControl(captured.control, submitted.next);
+      } else if (submitted.kind === 'record_active_member_recovery') {
+        if (
+          !isInt(submitted.updated_at) ||
+          !submitted.updated_at ||
+          wanted.control?.recovery_action === 'manual_intervention_required' ||
+          wanted.cleanup.metadata[candidateKey] ||
+          wanted.cleanup.metadata[`mls_mutation:v1:${cid}`] ||
+          wanted.cleanup.metadata[removalKey] ||
+          wanted.cleanup.metadata[`mls_rebootstrap_candidate:v1:${cid}`]
+        ) {
+          throw recoveryControlError('mls_mutation_outcome_pending');
+        }
+        if (marker?.status === 'active' || marker?.status === 'historical' || priorReadiness?.status === 'joined_external') {
+          throw recoveryControlError('external_join_welcome_conflict');
+        }
+        wanted.cleanup.metadata[readinessKey] = {
+          cid,
+          status: 'pending_external_join',
+          reason: 'active_member_recovery',
+          updated_at: submitted.updated_at,
+        };
+      } else if (submitted.kind === 'reject') {
+        validateExternalJoinCandidate(submitted.candidate, user, device, cid);
+        validateExternalJoinRejection(submitted.candidate, submitted.receipt);
+        if (!sameSyncCheckpointValue(captured.cleanup.metadata[candidateKey], submitted.candidate)) {
+          throw recoveryControlError('recovery_checkpoint_conflict');
+        }
+        wanted.cleanup.metadata[candidateKey] = null;
+        wanted.rejected = structuredClone(submitted.receipt);
+      } else {
+        const job = submitted.candidate;
+        validateExternalJoinCandidate(job, user, device, cid);
+        assertExternalJoinGeneration(job, wanted.control);
+        const syntheticWorkBase: ExternalJoinWorkBase = {
+          state: {
+            provider_bytes: null,
+            revision: captured.revision,
+            identity_bytes: captured.identity_bytes,
+            cleanup: captured.cleanup,
+            control: captured.control,
+            ack: null,
+            admission: null,
+            admission_pending: null,
+            admission_paused: null,
+            ready: null,
+          },
+          accepted: captured.accepted,
+          rejected: captured.rejected,
+          welcome_primary: captured.welcome_primary,
+          welcome_pending: captured.welcome_pending,
+          welcome_history_work: captured.welcome_history_work,
+        };
+        validateExternalJoinWelcomeBase(syntheticWorkBase, user, device, cid, job.signing_identity_sha256);
+        if (
+          !job.sharded_v2 ||
+          job.sharded_v2.account_sha256 !== captured.account_sha256 ||
+          !(job.sharded_v2.group_bundle instanceof Uint8Array) ||
+          !job.sharded_v2.group_bundle.length ||
+          !(job.sharded_v2.group_id instanceof Uint8Array) ||
+          !job.sharded_v2.group_id.length ||
+          job.sharded_v2.group_sha256 !== sha256Hex(job.sharded_v2.group_bundle)
+        ) {
+          throw recoveryControlError('external_join_checkpoint_invalid');
+        }
+        if (
+          captured.rejected ||
+          captured.cleanup.metadata[`mls_mutation:v1:${cid}`] ||
+          captured.cleanup.metadata[removalKey] ||
+          captured.cleanup.metadata[`mls_rebootstrap_candidate:v1:${cid}`]
+        ) {
+          throw recoveryControlError('mls_mutation_outcome_pending');
+        }
+        if (marker?.status === 'active' || marker?.status === 'historical') {
+          throw recoveryControlError('external_join_welcome_conflict');
+        }
+        if (submitted.kind === 'prepare') {
+          if (
+            captured.cleanup.metadata[candidateKey] ||
+            captured.accepted?.operation_id === job.body.operation_id
+          ) {
+            throw recoveryControlError('recovery_checkpoint_conflict');
+          }
+          wanted.cleanup.metadata[candidateKey] = structuredClone(job);
+        } else {
+          if (!sameSyncCheckpointValue(captured.cleanup.metadata[candidateKey], job)) {
+            throw recoveryControlError('recovery_checkpoint_conflict');
+          }
+          validateExternalJoinAcceptance(job, submitted.receipt);
+          const guard = submitted.provider_write_guard;
+          if (
+            !guard ||
+            guard.expected_revision !== captured.revision ||
+            !uuidPattern.test(guard.next_revision) ||
+            guard.next_revision === captured.revision ||
+            submitted.group_key !== job.sharded_v2.group_key ||
+            submitted.group_sha256 !== job.sharded_v2.group_sha256 ||
+            !sameSyncCheckpointValue(submitted.group_id, job.sharded_v2.group_id) ||
+            !sameSyncCheckpointValue(submitted.group_bundle, job.sharded_v2.group_bundle) ||
+            !sameSyncCheckpointValue(submitted.generation, { ...job.marker, status: 'active', updated_at: submitted.generation?.updated_at }) ||
+            !isInt(submitted.generation?.updated_at) ||
+            submitted.readiness?.cid !== cid ||
+            submitted.readiness.status !== 'joined_external' ||
+            submitted.readiness.first_decryptable_epoch !== job.body.epoch ||
+            !isInt(submitted.readiness.updated_at) ||
+            submitted.readiness.updated_at === 0 ||
+            !sameSyncCheckpointValue(submitted.readiness, {
+              cid,
+              status: 'joined_external',
+              reason: priorReadiness?.reason || 'manual_external_join',
+              welcome_epoch: priorReadiness?.welcome_epoch,
+              welcome_generation: priorReadiness?.welcome_generation,
+              welcome_event_cursor: priorReadiness?.welcome_event_cursor,
+              first_decryptable_epoch: job.body.epoch,
+              updated_at: submitted.readiness.updated_at,
+            }) ||
+            captured.accepted?.operation_id === job.body.operation_id
+          ) {
+            throw recoveryControlError('external_join_checkpoint_invalid');
+          }
+          const dispositions = externalJoinWelcomeDispositions(
+            syntheticWorkBase,
+            submitted.generation,
+            submitted.receipt,
+            submitted.group_bundle,
+          );
+          if (!sameSyncCheckpointValue(submitted.welcome_dispositions || [], dispositions)) {
+            throw recoveryControlError('welcome_checkpoint_invalid');
+          }
+          wanted.revision = guard.next_revision;
+          wanted.sharded_revision = guard.next_revision;
+          wanted.cleanup.marker = structuredClone(submitted.generation);
+          wanted.cleanup.metadata[candidateKey] = null;
+          wanted.cleanup.metadata[readinessKey] = structuredClone(submitted.readiness);
+          const acceptedContext = validateMlsAcceptanceContextDigest(
+            submitted.receipt.acceptance_context,
+            { event_id: submitted.receipt.event_id || '', cid, group_generation: job.marker.group_generation, epoch: job.body.epoch },
+            job.commit_sha256,
+          );
+          const pristineScope =
+            captured.cleanup.marker == null &&
+            !priorReadiness &&
+            Object.keys(captured.welcome_primary).length === 0 &&
+            Object.keys(captured.welcome_pending).length === 0;
+          if (pristineScope && wanted.cleanup.metadata[cursorKey] == null && acceptedContext.provenance === 'bellboy_transition_v1') {
+            wanted.cleanup.metadata[cursorKey] = {
+              created_at: new Date(acceptedContext.accepted_at * 1000).toISOString(),
+              event_id: '00000000-0000-0000-0000-000000000000',
+            };
+          }
+          wanted.accepted = structuredClone(submitted.receipt);
+          for (const row of dispositions) {
+            wanted.welcome_primary[externalWelcomeKey(row)] = structuredClone(row);
+            delete wanted.welcome_pending[externalWelcomeKey(row, true)];
+          }
+          if (wanted.welcome_history_work && dispositions.length) {
+            wanted.welcome_history_work = nextWelcomeHistorySource(
+              wanted.welcome_history_work,
+              guard.next_revision,
+              submitted.generation.updated_at,
+              { user, device, cid, signer: job.signing_identity_sha256 },
+            );
+          }
+        }
+      }
+      assertOwner();
+      db = await this.openDB();
+      assertOwner();
+    } catch (cause) {
+      throw Object.assign(
+        recoveryControlError((cause as { code?: string })?.code || 'recovery_checkpoint_uncertain'),
+        { cause, checkpoint_outcome: 'aborted' },
+      );
+    }
+
+    const operation =
+      submitted.kind === 'record_active_member_recovery' || submitted.kind === 'save_recovery_control'
+        ? ''
+        : submitted.candidate.body.operation_id;
+    const oldWork = captured.welcome_history_work?.work;
+    const newWork = wanted.welcome_history_work?.work;
+    const predecessor =
+      oldWork && newWork && oldWork.status !== 'pending' && newWork.status === 'pending'
+        ? {
+            key: `welcome_retention_work_previous:v1:${encodeURIComponent(device)}:${encodeURIComponent(cid)}:${newWork.intent_id}`,
+            value: { version: 1, reason: 'new_source', previous: captured.welcome_history_work },
+          }
+        : null;
+    const now = Date.now();
+
+    await new Promise<void>((resolve, reject) => {
+      const tx = db.transaction(
+        [STORE_META, STORE_IDENTITY, STORE_GROUPS, STORE_PENDING_SENDS, STORE_MLS_GROUP_STATES, STORE_WELCOME_HISTORY],
+        'readwrite',
+      );
+      let failure: unknown;
+      const fail = (error: unknown) => { failure = error; tx.abort(); };
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => { failure ||= tx.error; };
+      tx.onabort = () =>
+        reject(
+          Object.assign(recoveryControlError((failure as { code?: string })?.code || 'recovery_checkpoint_uncertain'), {
+            cause: failure || tx.error,
+            checkpoint_outcome: 'aborted',
+            recovery_owner_conflict: (failure as { recovery_owner_conflict?: string })?.recovery_owner_conflict,
+          }),
+        );
+
+      const meta = tx.objectStore(STORE_META);
+      const groupStore = tx.objectStore(STORE_MLS_GROUP_STATES);
+      const shardedMetaReq = submitted.kind === 'activate' ? meta.get(shardedProviderMetaKey(user, device)) : null;
+      let actualBase: ShardedExternalJoinBase | null = null;
+      let shardedMetaLoaded = submitted.kind !== 'activate';
+
+      const tryWrite = () => {
+        if (!actualBase || !shardedMetaLoaded) return;
+        try {
+          assertOwner();
+          if (!sameSyncCheckpointValue(actualBase, captured)) {
+            throw Object.assign(recoveryControlError('recovery_checkpoint_conflict'), {
+              recovery_owner_conflict:
+                actualBase.revision !== captured.revision || actualBase.sharded_revision !== captured.sharded_revision
+                  ? 'provider'
+                  : 'scope',
+            });
+          }
+          if (submitted.kind === 'save_recovery_control') {
+            meta.put(wanted.control, recoveryControlKey(cid, device));
+            return;
+          }
+          if (submitted.kind === 'record_active_member_recovery') {
+            meta.put(wanted.cleanup.metadata[readinessKey], readinessKey);
+            return;
+          }
+          if (submitted.kind === 'prepare') {
+            meta.put(submitted.candidate, candidateKey);
+            return;
+          }
+          if (submitted.kind === 'reject') {
+            meta.delete(candidateKey);
+            meta.put(submitted.receipt, `external_rejection:v1:${encodeURIComponent(cid)}:${submitted.candidate.body.operation_id}`);
+            return;
+          }
+          const shardedMeta = shardedMetaReq!.result as ShardedProviderMeta | undefined;
+          const guard = submitted.provider_write_guard;
+          if (
+            !shardedMeta ||
+            shardedMeta.version !== 2 ||
+            shardedMeta.active !== true ||
+            shardedMeta.revision !== guard.expected_revision
+          ) {
+            throw Object.assign(recoveryControlError('recovery_checkpoint_conflict'), {
+              recovery_owner_conflict: 'provider',
+            });
+          }
+          const nextKeySet = new Set<string>(shardedMeta.group_keys || []);
+          nextKeySet.add(submitted.group_key);
+          const nextShas: Record<string, string> = {
+            ...(shardedMeta.group_sha256s || {}),
+            [submitted.group_key]: submitted.group_sha256,
+          };
+          const shardRecord: ShardedGroupStateRecord = {
+            user_id: user,
+            device_id: device,
+            group_key: submitted.group_key,
+            group_id: submitted.group_id,
+            cid,
+            bytes: submitted.group_bundle,
+            sha256: submitted.group_sha256,
+            revision: guard.next_revision,
+            updated_at: now,
+          };
+          groupStore.put(shardRecord, shardedGroupStateKey(user, device, submitted.group_key));
+          const nextMeta: ShardedProviderMeta = {
+            version: 2,
+            active: true,
+            revision: guard.next_revision,
+            group_keys: Array.from(nextKeySet),
+            account_sha256: shardedMeta.account_sha256,
+            group_sha256s: nextShas,
+            migrated_at: shardedMeta.migrated_at,
+            updated_at: now,
+          };
+          meta.put(nextMeta, shardedProviderMetaKey(user, device));
+          meta.put(guard.next_revision, `provider_revision:${user}:${device}`);
+          tx.objectStore(STORE_GROUPS).put(submitted.generation, cid);
+          meta.put(submitted.readiness, readinessKey);
+          meta.put(submitted.receipt, `${EXTERNAL_RECEIPT_PREFIX}${cid}`);
+          if (!sameSyncCheckpointValue(captured.cleanup.metadata[cursorKey], wanted.cleanup.metadata[cursorKey])) {
+            meta.put(wanted.cleanup.metadata[cursorKey], cursorKey);
+          }
+          meta.delete(candidateKey);
+          for (const row of submitted.welcome_dispositions || []) {
+            meta.put(row, externalWelcomeKey(row));
+            meta.delete(externalWelcomeKey(row, true));
+          }
+          if (wanted.welcome_history_work && !sameSyncCheckpointValue(wanted.welcome_history_work, captured.welcome_history_work)) {
+            const work = wanted.welcome_history_work;
+            meta.put(work.source_revision, welcomeHistorySourceKey(device, cid));
+            if (work.work) this._putWelcomeHistoryWork(meta, device, cid, work.work);
+            if (predecessor) meta.add(predecessor.value, predecessor.key);
+          }
+        } catch (error) {
+          fail(error);
+        }
+      };
+
+      if (shardedMetaReq) {
+        shardedMetaReq.onsuccess = () => { shardedMetaLoaded = true; tryWrite(); };
+        shardedMetaReq.onerror = () => fail(shardedMetaReq.error);
+      }
+      this._readShardedExternalJoinBase(
+        tx,
+        user,
+        device,
+        cid,
+        operation,
+        (value) => { actualBase = value; tryWrite(); },
+        fail,
+      );
+    });
+
+    assertOwner();
+    await new Promise<void>((resolve, reject) => {
+      const tx = db.transaction(
+        [STORE_META, STORE_IDENTITY, STORE_GROUPS, STORE_PENDING_SENDS, STORE_MLS_GROUP_STATES, STORE_WELCOME_HISTORY],
+        'readonly',
+      );
+      let matches = false;
+      let shardMatches = submitted.kind !== 'activate';
+      let predecessorMatches = true;
+      let failure: unknown;
+      this._readShardedExternalJoinBase(
+        tx,
+        user,
+        device,
+        cid,
+        operation,
+        (actual) => { matches = sameSyncCheckpointValue(actual, wanted); },
+        (error) => { failure = error; tx.abort(); },
+      );
+      if (submitted.kind === 'activate') {
+        const shardReq = tx
+          .objectStore(STORE_MLS_GROUP_STATES)
+          .get(shardedGroupStateKey(user, device, submitted.group_key));
+        shardReq.onsuccess = () => {
+          const rec = shardReq.result as ShardedGroupStateRecord | undefined;
+          shardMatches = Boolean(
+            rec &&
+              rec.revision === submitted.provider_write_guard.next_revision &&
+              rec.sha256 === submitted.group_sha256 &&
+              rec.bytes instanceof Uint8Array &&
+              sameSyncCheckpointValue(rec.bytes, submitted.group_bundle),
+          );
+        };
+      }
+      if (predecessor) {
+        const read = tx.objectStore(STORE_META).get(predecessor.key);
+        read.onsuccess = () => { predecessorMatches = sameExternalCandidateScanValue(read.result, predecessor.value); };
+      }
+      tx.oncomplete = () => {
+        try {
+          assertOwner();
+          if (!matches || !shardMatches || !predecessorMatches) {
+            throw recoveryControlError('recovery_checkpoint_uncertain');
+          }
+          resolve();
+        } catch (error) {
+          reject(error);
+        }
+      };
+      tx.onerror = () => { failure ||= tx.error; };
+      tx.onabort = () =>
+        reject(
+          Object.assign(recoveryControlError('recovery_checkpoint_uncertain'), {
+            cause: failure || tx.error,
+            checkpoint_outcome: 'uncertain',
+          }),
+        );
+    });
+
+    assertOwner();
+    if (!sameSyncCheckpointValue(captured.welcome_history_work, wanted.welcome_history_work)) {
+      this._notifyWelcomeHistoryWork(device);
+    }
+    return structuredClone(wanted);
   }
 
   // ---- Receive-Only Pre-Batch Checkpoint (0% AEAD nonce reuse) ----

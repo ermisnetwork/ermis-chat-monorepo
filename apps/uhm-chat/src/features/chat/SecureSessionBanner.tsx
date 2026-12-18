@@ -6,15 +6,17 @@ import { recordMlsRepairDiagnostic } from '@/utils/mlsRepairDiagnostics';
 import { SECURE_SESSION_WORKING_LIMIT_MS, secureSessionPresentation } from './secureSessionNotice';
 import { useSecureSessionRecovery } from './useSecureSessionRecovery';
 
-export function SecureSessionBanner({ client, channelCid, scopeCid, sendReady, canRecover }: {
+export function SecureSessionBanner({ client, channelCid, scopeCid, sendReady, composerReady, canRecover }: {
   client: ErmisChat;
   channelCid: string;
   scopeCid: string;
   sendReady: boolean;
+  composerReady?: boolean;
   canRecover: boolean;
 }) {
   const { t, i18n } = useTranslation();
-  const notice = useSecureSessionRecovery(client, channelCid, scopeCid);
+  const effectiveReady = composerReady ?? sendReady;
+  const notice = useSecureSessionRecovery(client, channelCid, scopeCid, false, effectiveReady);
   const subscribeTransport = useCallback((changed: () => void) => {
     window.addEventListener('online', changed);
     window.addEventListener('offline', changed);
@@ -37,8 +39,8 @@ export function SecureSessionBanner({ client, channelCid, scopeCid, sendReady, c
   const sawRecovery = useRef(false);
 
   useEffect(() => {
-    if (notice && !sendReady) sawRecovery.current = true;
-  }, [notice, sendReady]);
+    if (notice && !effectiveReady) sawRecovery.current = true;
+  }, [notice, effectiveReady]);
 
   useEffect(() => {
     if (!sendReady) {
@@ -53,7 +55,7 @@ export function SecureSessionBanner({ client, channelCid, scopeCid, sendReady, c
   }, [sendReady]);
 
   useEffect(() => {
-    if (!notice || sendReady) return;
+    if (!notice || effectiveReady) return;
     const current = Date.now();
     setNow(current);
     const workEndsAt = (notice.startedAt ?? -Infinity) + SECURE_SESSION_WORKING_LIMIT_MS;
@@ -61,11 +63,11 @@ export function SecureSessionBanner({ client, channelCid, scopeCid, sendReady, c
     const timers = [...deadlines].filter(deadline => Number.isFinite(deadline) && deadline > current)
       .map(deadline => window.setTimeout(() => setNow(Date.now()), Math.min(deadline - current, 2 ** 31 - 1)));
     return () => timers.forEach(timer => window.clearTimeout(timer));
-  }, [notice, sendReady]);
+  }, [notice, effectiveReady]);
 
-  const view = sendReady
-    ? showSuccess ? { message: 'restored', working: false, action: undefined, nextCheck: undefined } : undefined
-    : notice ? secureSessionPresentation(notice, now, online) : undefined;
+  const view = effectiveReady
+    ? (sendReady && showSuccess ? { message: 'restored', working: false, action: undefined, nextCheck: undefined } : undefined)
+    : secureSessionPresentation(notice ?? { phase: 'retry' }, now, online);
   if (!view) return null;
   const Icon = view.working ? RefreshCw : view.message === 'restored' ? Check : LockKeyhole;
   const action = canRecover ? view.action : view.message === 'restored' ? undefined : 'help';

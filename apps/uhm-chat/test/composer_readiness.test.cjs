@@ -1,5 +1,14 @@
 const test = require('node:test'), assert = require('node:assert/strict');
-const fs = require('node:fs'), path = require('node:path'), vm = require('node:vm'), ts = require('typescript');
+const fs = require('node:fs'), Module = require('node:module'), path = require('node:path'), vm = require('node:vm'), ts = require('typescript');
+
+const noticeFilename = path.resolve(__dirname, '../src/features/chat/secureSessionNotice.ts');
+const compiledNotice = ts.transpileModule(fs.readFileSync(noticeFilename, 'utf8'), {
+  compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
+});
+const noticeModule = new Module(noticeFilename, module);
+noticeModule._compile(compiledNotice.outputText, noticeFilename);
+const { deriveSecureSessionState } = noticeModule.exports;
+
 function fixture(encrypted = true, enqueuePredicate = false) {
  const source = fs.readFileSync(path.join(__dirname, '../src/features/chat/UhmMessageInput.tsx'), 'utf8');
  const start = source.indexOf('  const scope = activeChannel ? secureSessionScope'), end = source.indexOf('  const [keywordError', start);
@@ -12,7 +21,7 @@ function fixture(encrypted = true, enqueuePredicate = false) {
  const client = { userID: 'fixture', encryptionManager: manager, activeChannels: {}, prioritizeChannelReadiness: () => {},
    on: (type, cb) => { listeners.set(type, cb); return { unsubscribe: () => listeners.delete(type) }; } };
  const code = ts.transpileModule(source.slice(start, end), { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS } }).outputText;
- vm.runInNewContext(code, { client, activeChannel, secureSessionScope: channel => channel.cid, useState: initial => { shown = initial(); return [shown, update => { shown = update(shown); }]; }, useEffect: effect => { cleanup = effect(); } });
+ vm.runInNewContext(code, { client, activeChannel, isPending: false, deriveSecureSessionState, secureSessionScope: channel => channel.cid, useState: initial => { shown = initial(); return [shown, update => { shown = update(shown); }]; }, useEffect: effect => { cleanup = effect(); } });
  return { client, manager, get shown() { return shown.ready; }, get verified() { return shown.verified; },
    get proofReads() { return proofReads; }, cleanup: () => cleanup(),
    state: (next, eligible = next === 'ready') => { state = next; canEnqueue = eligible; for (const cb of states) cb({ state }); listeners.get('e2ee.state_changed')?.({ cid: activeChannel.cid, state }); },
@@ -45,4 +54,19 @@ test('composer stays usable for guarded local intent admission but blocks actual
    h.state(state, false); assert.equal(h.shown, false);
  }
  h.client.userID = 'replacement'; h.state('ready'); assert.equal(h.shown, false); h.cleanup();
+});
+
+test('#6D WEB-RDY: useSecureSessionRecovery subscribes to e2ee.channel_ready & e2ee.sync_state and nudges dormant/pending revalidation', () => {
+  const recoverySrc = fs.readFileSync(path.join(__dirname, '../src/features/chat/useSecureSessionRecovery.ts'), 'utf8');
+  assert.match(recoverySrc, /e2ee\.channel_ready/, 'must subscribe to e2ee.channel_ready');
+  assert.match(recoverySrc, /e2ee\.sync_state/, 'must subscribe to e2ee.sync_state');
+  assert.match(recoverySrc, /deriveSecureSessionState/, 'must use unified deriveSecureSessionState selector');
+  assert.match(recoverySrc, /ensureLocalReadyRevalidation/, 'must nudge local revalidation when active channel is dormant or local_checkpoint_pending');
+
+  const bannerSrc = fs.readFileSync(path.join(__dirname, '../src/features/chat/SecureSessionBanner.tsx'), 'utf8');
+  assert.match(bannerSrc, /composerReady/, 'SecureSessionBanner must align with composerReady');
+  assert.match(bannerSrc, /notice \?\? \{ phase: 'retry' \}/, 'SecureSessionBanner must never return null when composer is locked');
+
+  const inputSrc = fs.readFileSync(path.join(__dirname, '../src/features/chat/UhmMessageInput.tsx'), 'utf8');
+  assert.match(inputSrc, /composerReady=\{secureReady\}/, 'UhmMessageInput must pass composerReady={secureReady} to SecureSessionBanner');
 });

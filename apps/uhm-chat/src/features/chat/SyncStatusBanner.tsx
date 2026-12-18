@@ -99,7 +99,7 @@ export function SyncStatusBanner({ client, container, activeCid, activeEncrypted
         {!working && progress.status === 'partial' && target && onOpenChannel && (
           <button type="button" className="shrink-0 rounded-full px-1 py-1.5 font-semibold text-violet-600 hover:text-violet-500 dark:text-violet-400" onClick={() => onOpenChannel(target)}>{t('e2ee.recovery_open_channel')}</button>
         )}
-        {!working && progress.status === 'partial' && progress.retry && !affected && (
+        {!working && progress.status === 'partial' && progress.retry && (
           <button type="button" className="shrink-0 rounded-full px-1 py-1.5 font-semibold text-violet-600 hover:text-violet-500 dark:text-violet-400" onClick={() => { void progress.retry?.() }}>{t(progress.phase === 'inventory' ? 'e2ee.recovery_retry_inventory' : 'session_progress.retry')}</button>
         )}
         <button type="button" aria-label={t('session_progress.dismiss')} className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full text-zinc-400 hover:bg-zinc-100 hover:text-zinc-700 dark:hover:bg-zinc-800" onClick={() => { client?.dismissSessionSyncProgress?.(progress.cycle_id); setDismissed(progress.cycle_id) }}><X className="h-3.5 w-3.5" /></button>

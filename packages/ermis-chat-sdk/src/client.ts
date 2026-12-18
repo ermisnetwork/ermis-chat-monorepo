@@ -840,6 +840,10 @@ export class ErmisChat<ErmisChatGenerics extends ExtendableGenerics = DefaultGen
     const userId = this.userID, deviceId = this.deviceId, uploads = this.standardAttachmentUploadStorage;
     const interval = this.cleaningIntervalRef;
     const epoch = ++this._hostSyncScopeEpoch;
+    if (this._prioritizeChannelReadinessRetryTimer) {
+      clearTimeout(this._prioritizeChannelReadinessRetryTimer);
+      this._prioritizeChannelReadinessRetryTimer = undefined;
+    }
     this._sessionReadiness = undefined; this._dismissedSessionProgress = undefined; this._sessionEncryptionInitialization = undefined; this._sessionProgressSnapshot = null; this._progressJobs.clear(); this._progressCycle = null; this._historyProgress = null; this._presentedHistoryCids.clear(); this._blockedUserIds.clear(); this._mlsRemovalQueues.clear(); this._startupMetadata.clear(); this._metadataQueries.clear(); this.pendingGroupInfoRefreshEvents = []; this.latestKeyPackagesRemaining = undefined; this.latestKeyPackageRefill = undefined;
     const ownsHost = () => epoch === this._hostSyncScopeEpoch && this.userID === userId && this.deviceId === deviceId &&
       this.encryptionManager === manager && this.messageStorage === storage && this.userCache === cache &&
@@ -1055,7 +1059,7 @@ export class ErmisChat<ErmisChatGenerics extends ExtendableGenerics = DefaultGen
     } catch (error) { scope.assertCurrent(); throw error; }
   }
 
-  private readonly sessionNetworkBudget = new SessionNetworkBudget();
+  private readonly sessionNetworkBudget = new SessionNetworkBudget(8);
 
   doAxiosRequest = async <T>(
     type: string,
@@ -2543,6 +2547,8 @@ export class ErmisChat<ErmisChatGenerics extends ExtendableGenerics = DefaultGen
     owner.current(); return owner.progress.encryptedScopes;
   }
 
+  private _prioritizeChannelReadinessRetryTimer?: ReturnType<typeof setTimeout>;
+
   /** Explicit navigation demand. UI render/cell/preview code never calls this. */
   prioritizeChannelReadiness(cid: string): void {
     const scope = this._captureAuthScope();
@@ -2552,15 +2558,79 @@ export class ErmisChat<ErmisChatGenerics extends ExtendableGenerics = DefaultGen
       || (this.activeChannels?.[cid]?.data?.parent_cid as string | undefined)
       || cid;
     this.encryptionManager?.setActivePriorityScope?.(immediateTarget);
-    void this.waitForSessionEncryptionInitialization().then(async () => {
+    if (this._prioritizeChannelReadinessRetryTimer) {
+      clearTimeout(this._prioritizeChannelReadinessRetryTimer);
+      this._prioritizeChannelReadinessRetryTimer = undefined;
+    }
+    const runAttempt = async (allowRetry: boolean): Promise<void> => {
+      await this.waitForSessionEncryptionInitialization();
       scope.assertCurrent();
       const index = sessionChannelIndex(this.activeChannels);
       const target = sessionApplicationInventory([cid], index, this.userID || '', false).get(cid);
       if (!target) return;
       this.encryptionManager?.setActivePriorityScope?.(target);
       const split = target.indexOf(':');
-      await this.encryptionManager?.ensureChannelReady(target.slice(0, split), target.slice(split + 1), target, {source: 'open'});
-    }).catch(() => { /* The session popup retains the real blocked/failed state. */ });
+      const result = await this.encryptionManager?.ensureChannelReady(
+        target.slice(0, split),
+        target.slice(split + 1),
+        target,
+        { source: 'open' },
+      );
+      scope.assertCurrent();
+      if (result && result.status !== 'ready') {
+        const terminal = [
+          'manual_intervention_required',
+          'client_upgrade_required',
+          'mls_group_removed',
+          'authorization_failed',
+          'not_authorized',
+          'storage_corruption',
+        ].includes(result.error || '');
+        const stillActive =
+          (this.encryptionManager as any)?.getActivePriorityScope?.() === target;
+        if (allowRetry && !terminal && stillActive) {
+          this._prioritizeChannelReadinessRetryTimer = setTimeout(() => {
+            this._prioritizeChannelReadinessRetryTimer = undefined;
+            void runAttempt(false).catch(() => {
+              try {
+                scope.assertCurrent();
+                this.dispatchEvent({ type: 'e2ee.recovery_presentation_changed', cid: target } as any);
+              } catch { /* Retired auth scope. */ }
+            });
+          }, 400);
+          (this._prioritizeChannelReadinessRetryTimer as any).unref?.();
+        } else {
+          this.dispatchEvent({ type: 'e2ee.recovery_presentation_changed', cid: target } as any);
+        }
+      }
+    };
+    void runAttempt(true).catch((err) => {
+      try {
+        scope.assertCurrent();
+      } catch {
+        return;
+      }
+      const code = (err as { code?: string } | null)?.code || '';
+      const isTransient =
+        code === 'recovery_scope_changed' ||
+        code === 'provider_mutation_busy' ||
+        code === 'provider_checkpoint_conflict';
+      const activeScope = (this.encryptionManager as any)?.getActivePriorityScope?.();
+      if (isTransient && activeScope === immediateTarget) {
+        this._prioritizeChannelReadinessRetryTimer = setTimeout(() => {
+          this._prioritizeChannelReadinessRetryTimer = undefined;
+          void runAttempt(false).catch(() => {
+            try {
+              scope.assertCurrent();
+              this.dispatchEvent({ type: 'e2ee.recovery_presentation_changed', cid: immediateTarget } as any);
+            } catch { /* Retired auth scope. */ }
+          });
+        }, 400);
+        (this._prioritizeChannelReadinessRetryTimer as any).unref?.();
+        return;
+      }
+      this.dispatchEvent({ type: 'e2ee.recovery_presentation_changed', cid: immediateTarget } as any);
+    });
   }
 
   private _progressSerial = 0;
@@ -2872,13 +2942,18 @@ export class ErmisChat<ErmisChatGenerics extends ExtendableGenerics = DefaultGen
           if (!remaining.length) return;
           // The existing sync owner now prepares joins and then batches transport.
           // A late metadata tail must use that same owner, never the old point loop.
-          const joinedInFlightSync = Boolean(manager.isSyncing?.());
+          const joinedInFlightSync = Boolean(
+            manager.isSyncing?.() || (manager as any).hasSyncWorkInFlight?.(),
+          );
           await manager.sync();
           if (manager.isSyncing?.()) {
             await manager.waitForSync?.();
           }
           owner.current();
-          if (joinedInFlightSync && scopes.some(cid => owner.progress.isPending(cid))) {
+          const hasUncoveredPending =
+            typeof (manager as any).didLastSyncCoverScope === 'function' &&
+            scopes.some(cid => owner.progress.isPending(cid) && !(manager as any).didLastSyncCoverScope(cid));
+          if ((joinedInFlightSync || hasUncoveredPending) && scopes.some(cid => owner.progress.isPending(cid))) {
             await manager.sync();
             if (manager.isSyncing?.()) {
               await manager.waitForSync?.();

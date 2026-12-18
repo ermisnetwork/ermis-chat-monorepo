@@ -208,6 +208,14 @@ export interface ExternalJoinCandidateCheckpoint {
   channel_type: string;
   channel_id: string;
   created_at: number;
+  /** Optional sharded v2 metadata allowing O(1) group-bundle activation without monolithic provider dumps. */
+  sharded_v2?: {
+    group_key: string;
+    group_id: Uint8Array;
+    group_bundle: Uint8Array;
+    group_sha256: string;
+    account_sha256: string;
+  };
 }
 
 export interface ExternalJoinReceipt {
@@ -577,6 +585,8 @@ export interface ShardedGroupBatchCheckpoint {
   account_sha256?: string;
   messages: StoredMessage[];
   scope_cursors?: Record<string, EventCursor>;
+  marker?: MlsGroupGenerationMarker;
+  pending_mutation?: { cid: string; pending: PendingMlsMutation | null };
 }
 
 /** Atomic sharded v2 metadata-only sync checkpoint (cursors / pending snapshots / repair states without 15 MB rewrite). */
@@ -666,6 +676,48 @@ export interface ShardedMlsReadyCheckpoint {
   admission: GroupInfoValidationAdmission | null;
   provider_observation: true;
 }
+
+export interface ShardedIdentityCheckpoint {
+  account_bundle: Uint8Array | null;
+  account_sha256: string | null;
+  sharded_revision: string | null;
+  revision: string | null;
+  identity_bytes: Uint8Array | null;
+}
+
+export interface ShardedExternalJoinBase {
+  account_bundle: Uint8Array | null;
+  account_sha256: string | null;
+  sharded_revision: string | null;
+  revision: string | null;
+  identity_bytes: Uint8Array | null;
+  cleanup: MlsCleanupState;
+  control: RecoveryControlCheckpoint | null;
+  accepted: ExternalJoinReceipt | null;
+  rejected: ExternalJoinReceipt | null;
+  welcome_primary: Record<string, WelcomeRecoveryCheckpoint>;
+  welcome_pending: Record<string, WelcomeRecoveryCheckpoint>;
+  welcome_history_work?: import('./welcome_history').WelcomeHistoryWorkBase;
+}
+
+export type ShardedExternalJoinWorkChange =
+  | { kind: 'record_active_member_recovery'; updated_at: number }
+  | { kind: 'save_recovery_control'; next: RecoveryControlCheckpoint }
+  | { kind: 'prepare'; candidate: ExternalJoinCandidateCheckpoint }
+  | { kind: 'reject'; candidate: ExternalJoinCandidateCheckpoint; receipt: ExternalJoinReceipt }
+  | {
+      kind: 'activate';
+      candidate: ExternalJoinCandidateCheckpoint;
+      receipt: ExternalJoinReceipt;
+      provider_write_guard: ProviderWriteGuard;
+      generation: MlsGroupGenerationMarker;
+      readiness: ExternalJoinReadinessState;
+      group_key: string;
+      group_id: Uint8Array;
+      group_bundle: Uint8Array;
+      group_sha256: string;
+      welcome_dispositions?: WelcomeRecoveryCheckpoint[];
+    };
 
 export interface EncryptionStorageAdapter {
   /** Local storage connection/format owner. A versionchange retires captured continuations. */
@@ -790,6 +842,21 @@ export interface EncryptionStorageAdapter {
     assertOwner: () => void,
   ): Promise<void>;
   verifyShardedMlsReadyCheckpoint?(checkpoint: ShardedMlsReadyCheckpoint): Promise<boolean>;
+  loadShardedIdentityCheckpoint?(userId: string, deviceId: string): Promise<ShardedIdentityCheckpoint>;
+  loadShardedExternalJoinBase?(
+    user: string,
+    device: string,
+    cid: string,
+    operation: string,
+  ): Promise<ShardedExternalJoinBase>;
+  saveShardedExternalJoinWork?(
+    user: string,
+    device: string,
+    cid: string,
+    expected: ShardedExternalJoinBase,
+    change: ShardedExternalJoinWorkChange,
+    assertOwner: () => void,
+  ): Promise<ShardedExternalJoinBase>;
   saveProviderState(userId: string, deviceId: string, providerBytes: Uint8Array, guard?: ProviderWriteGuard): Promise<void>;
   loadProviderState(userId: string, deviceId: string): Promise<Uint8Array | null>;
   // ---- Receive-Only Pre-Batch Checkpoint (0% AEAD nonce reuse) ----

@@ -52,3 +52,25 @@ test('a single named blocked channel offers a direct route, while multiple use t
  assert.match(text(view),/recovery_channels_blocked/);
  assert.doesNotMatch(text(view),/recovery_open_channel/);
 });
+
+test('#6C WEB-RDY: SyncStatusBanner always renders Retry button when status=partial and affected=253 and invokes progress.retry()', () => {
+  let retried = 0;
+  const partial253 = {
+    cycle_id: 'cycle-253',
+    readiness: true,
+    phase: 'readiness',
+    status: 'partial',
+    ready_channels: 14,
+    total_channels: 267,
+    encrypted_blocked_channels: 253,
+    retry: () => { retried += 1; },
+  };
+  const h = mount(partial253);
+  const view = h.render();
+  assert.match(text(view), /recovery_channels_blocked/);
+  const buttons = view.props.children.props.children.flat().filter(node => node && node.type === 'button');
+  const retryBtn = buttons.find(node => node.props?.children === 'session_progress.retry');
+  assert.ok(retryBtn, 'SyncStatusBanner MUST render Retry button even when affected=253');
+  retryBtn.props.onClick();
+  assert.equal(retried, 1, 'clicking Retry must invoke progress.retry()');
+});
