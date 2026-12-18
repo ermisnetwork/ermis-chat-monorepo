@@ -28,6 +28,27 @@ export function recordSupportUI(action: 'startup' | 'report_opened' | 'report_do
   append('ui', { action });
 }
 
+const safeErrorName = /^[A-Za-z][A-Za-z0-9_]{0,47}$/;
+const safeErrorCode = /^[a-z][a-z0-9_:-]{1,63}$/i;
+const safeSnakeCaseCode = /^[a-z][a-z0-9]*(?:_[a-z0-9]+)+$/;
+
+/** Record strictly sanitized E2EE/bootstrap failure metadata without raw messages or PII. */
+export function recordSupportError(stage: 'e2ee_init' | 'bootstrap', error: unknown) {
+  const err = error as { name?: unknown; code?: unknown; message?: unknown } | null | undefined;
+  const error_name = typeof err?.name === 'string' && safeErrorName.test(err.name) ? err.name : 'Error';
+  let error_code: string | undefined;
+  if (typeof err?.code === 'string' && safeErrorCode.test(err.code)) {
+    error_code = err.code;
+  } else if (typeof err?.message === 'string' && err.message.length <= 64 && safeSnakeCaseCode.test(err.message)) {
+    error_code = err.message;
+  }
+  append('e2ee', { stage, error_name, error_code });
+}
+
+export function getSupportDiagnosticEventsForTest(): string[] {
+  return [...events.slice(first), ...events.slice(0, first)];
+}
+
 async function digest(value: string) {
   const hash = await globalThis.crypto.subtle.digest('SHA-256', encoder.encode(value));
   return Array.from(new Uint8Array(hash), (byte) => byte.toString(16).padStart(2, '0')).join('');

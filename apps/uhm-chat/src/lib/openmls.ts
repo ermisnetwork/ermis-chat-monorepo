@@ -3,11 +3,20 @@ import { instrumentMlsExternalJoin } from '@/utils/mlsRepairDiagnostics';
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 let openMlsPromise: Promise<any> | null = null;
 
+export function buildOpenMlsModuleUrl(origin: string, wasmSha256: string, generatedAt?: unknown): string {
+  const version =
+    typeof generatedAt === 'string' && generatedAt.trim()
+      ? `${wasmSha256}-${generatedAt.trim()}`
+      : wasmSha256;
+  const url = new URL('/openmls_wasm.js', origin);
+  url.searchParams.set('v', version);
+  return url.href;
+}
+
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 export function loadUhmOpenMlsWasm(wasmPath = '/openmls_wasm_bg.wasm'): Promise<any> {
   if (!openMlsPromise) {
     openMlsPromise = (async () => {
-      const moduleUrl = new URL('/openmls_wasm.js', window.location.origin).href;
       const [metadataResponse,wasmResponse]=await Promise.all([
         fetch('/openmls_wasm_build.json',{cache:'no-store'}),fetch(wasmPath,{cache:'no-store'}),
       ]);
@@ -18,6 +27,7 @@ export function loadUhmOpenMlsWasm(wasmPath = '/openmls_wasm_bg.wasm'): Promise<
       const actual=Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256',bytes)),v=>v.toString(16).padStart(2,'0')).join('');
       if(actual!==metadata.wasm_sha256)throw new Error('mls_artifact_mismatch');
       const cachedBytes = bytes.slice(0);
+      const moduleUrl = buildOpenMlsModuleUrl(window.location.origin, actual, metadata.generated_at);
       const module = await import(/* @vite-ignore */ moduleUrl);
       await module.default({ module_or_path: bytes });
       module.init();

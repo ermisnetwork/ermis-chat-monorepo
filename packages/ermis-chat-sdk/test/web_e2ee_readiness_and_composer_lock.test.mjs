@@ -1587,3 +1587,112 @@ test('#13 (WEB-RDY-07): warm sync skips terminal pending snapshot retry storms a
     await h.close();
   }
 });
+
+test('#14 WEB-RDY-08: sharded captureMlsRequestProofOwner.verifyDurable tolerates concurrent KP account_bundle write & sibling revision advance', async () => {
+  const h = await createShardedFixture(3);
+  try {
+    assert.equal(h.m.isShardedStorageActive(), true);
+    const owner = h.m.captureMlsRequestProofOwner();
+    await owner.verifyDurable();
+
+    await h.m._withProviderMutation(async (provider) => {
+      const kps = h.m.identity.key_packages_typed(provider, 2);
+      for (const kp of kps) kp?.free?.();
+      const guard = h.m._providerWriteGuard();
+      await h.storage.saveProviderState(h.user, h.device, new Uint8Array(provider.to_bytes()), guard);
+      h.m._advanceProviderRevision(guard, { preserveValidShardedProofs: true });
+    });
+
+    await assert.doesNotReject(
+      () => owner.verifyDurable(),
+      'in-flight signed request verifyDurable must not fail closed when concurrent KP write durably updated account_bundle without changing signing identity',
+    );
+
+    const origLoad = h.storage.loadShardedIdentityCheckpoint.bind(h.storage);
+    let injectedRace = false;
+    h.storage.loadShardedIdentityCheckpoint = async (userId, deviceId) => {
+      const first = await origLoad(userId, deviceId);
+      if (!injectedRace) {
+        injectedRace = true;
+        await h.m._withProviderMutation(async (provider) => {
+          const kps = h.m.identity.key_packages_typed(provider, 1);
+          for (const kp of kps) kp?.free?.();
+          const guard = h.m._providerWriteGuard();
+          await h.storage.saveProviderState(h.user, h.device, new Uint8Array(provider.to_bytes()), guard);
+          h.m._advanceProviderRevision(guard, { preserveValidShardedProofs: true });
+        });
+      }
+      return first;
+    };
+    try {
+      await assert.doesNotReject(
+        () => owner.verifyDurable(),
+        'verifyDurable must perform a bounded re-read when a sibling sharded commit cleanly advances revision mid-read',
+      );
+      assert.equal(injectedRace, true);
+    } finally {
+      h.storage.loadShardedIdentityCheckpoint = origLoad;
+    }
+  } finally {
+    await h.close();
+  }
+});
+
+test('#15 WEB-RDY-08 Security: sharded captureMlsRequestProofOwner.verifyDurable stays 100% fail-closed on unpersisted account_bundle, identity change, uncertainty, or foreign provider', async () => {
+  const h = await createShardedFixture(2);
+  let foreignProvider = null;
+  try {
+    const owner = h.m.captureMlsRequestProofOwner();
+    await owner.verifyDurable();
+
+    const kps = h.m.identity.key_packages_typed(h.m._activeProvider, 1);
+    for (const kp of kps) kp?.free?.();
+    await assert.rejects(
+      () => owner.verifyDurable(),
+      (err) => err?.code === 'provider_checkpoint_conflict',
+      'unpersisted in-RAM account_bundle mutation must fail closed',
+    );
+
+    await h.m._withProviderMutation(async (provider) => {
+      const guard = h.m._providerWriteGuard();
+      await h.storage.saveProviderState(h.user, h.device, new Uint8Array(provider.to_bytes()), guard);
+      h.m._advanceProviderRevision(guard, { preserveValidShardedProofs: true });
+    });
+    await owner.verifyDurable();
+
+    const origLoad = h.storage.loadShardedIdentityCheckpoint.bind(h.storage);
+    h.storage.loadShardedIdentityCheckpoint = async (userId, deviceId) => {
+      const cp = await origLoad(userId, deviceId);
+      const mutated = new Uint8Array(cp.identity_bytes);
+      mutated[0] ^= 0xff;
+      return { ...cp, identity_bytes: mutated };
+    };
+    await assert.rejects(
+      () => owner.verifyDurable(),
+      (err) => err?.code === 'provider_checkpoint_conflict',
+      'changed durable identity_bytes must fail closed',
+    );
+    h.storage.loadShardedIdentityCheckpoint = origLoad;
+
+    h.m._providerPersistenceUncertain = true;
+    await assert.rejects(
+      () => owner.verifyDurable(),
+      (err) => err?.code === 'provider_checkpoint_conflict',
+      'provider_persistence_uncertain must fail closed',
+    );
+    h.m._providerPersistenceUncertain = false;
+
+    foreignProvider = new wasm.Provider();
+    const realProvider = h.m.provider;
+    h.m.provider = foreignProvider;
+    await assert.rejects(
+      () => owner.verifyDurable(),
+      (err) => err?.code === 'provider_checkpoint_conflict',
+      'foreign provider swap must fail closed',
+    );
+    h.m.provider = realProvider;
+  } finally {
+    try { foreignProvider?.free?.(); } catch {}
+    await h.close();
+  }
+});

@@ -1,6 +1,6 @@
 import { UhmReportProblem } from '@/components/custom/UhmReportProblem';
 import { mlsDevLogger } from '@/utils/mlsDevLogger';
-import { recordSupportHttp, recordSupportSocket, recordSupportUI } from '@/utils/supportDiagnostics';
+import { recordSupportError, recordSupportHttp, recordSupportSocket, recordSupportUI } from '@/utils/supportDiagnostics';
 import { useState, useEffect, useMemo, useCallback, useRef } from 'react';
 import { BrowserRouter, Routes, Route, Navigate, useNavigate } from 'react-router-dom';
 import { ChatProvider } from '@ermis-network/ermis-chat-react';
@@ -261,6 +261,8 @@ function AppContent() {
 
   const savedTheme = localStorage.getItem(STORAGE_KEYS.THEME) === 'dark' ? 'dark' : 'light';
   const navigate = useNavigate();
+  const navigateRef = useRef(navigate);
+  navigateRef.current = navigate;
   const bootstrapOwner = useMemo(createBootstrapSessionGuard, []);
   const authExpiryTransition = useRef(false);
   const [sessionExpired, setSessionExpired] = useState(false);
@@ -299,10 +301,10 @@ function AppContent() {
     setBootstrapError(null);
     setBootstrapAction(null);
     setBootstrapPhase('idle');
-    navigate('/login', { replace: true });
+    navigateRef.current('/login', { replace: true });
     try { await chatClient.disconnectUser(); }
     catch { console.warn('[Auth] Expired session transport cleanup deferred'); }
-  }, [bootstrapOwner, clearSavedSession, navigate]);
+  }, [bootstrapOwner, clearSavedSession]);
 
   const bootstrapSession = useCallback(
     async (userId: string, token: string, options: { navigateToChat?: boolean; refreshToken: string }) => {
@@ -329,15 +331,19 @@ function AppContent() {
           await initializeE2ee(userId);
         })();
         chatClient.setSessionEncryptionInitialization(encryption, () => initializeE2ee(userId));
-        void encryption.catch(() => {
-          if (isCurrent()) console.info('[Bootstrap] secure preparation pending retry');
+        void encryption.catch((err) => {
+          if (isCurrent()) {
+            recordSupportError('e2ee_init', err);
+            const tag = (err as { code?: string; name?: string })?.code || (err as Error)?.name || 'unknown';
+            console.warn('[Bootstrap] secure preparation pending retry:', tag);
+          }
         });
         setIsAuthenticated(true);
         setChatReady(true);
         setBootstrapPhase('ready');
         setBootstrapError(null);
         if (options.navigateToChat) {
-          navigate('/chat', { replace: true });
+          navigateRef.current('/chat', { replace: true });
         }
       } catch (err: any) {
         if (!isCurrent()) return;
@@ -365,15 +371,15 @@ function AppContent() {
         console.error('[Bootstrap] Failed to initialize chat:', err);
       }
     },
-    [bootstrapOwner, handleAuthRefreshFailed, navigate],
+    [bootstrapOwner, handleAuthRefreshFailed],
   );
 
   const goToLogin = useCallback(() => {
     setBootstrapPhase('idle');
     setBootstrapError(null);
     setBootstrapAction(null);
-    navigate('/login', { replace: true });
-  }, [navigate]);
+    navigateRef.current('/login', { replace: true });
+  }, []);
 
   useEffect(() => {
     const tokenSubscription = chatClient.on('auth.token_refreshed', (event) => {
@@ -397,14 +403,16 @@ function AppContent() {
     }
   }, []);
 
-  // Restore login session from localStorage on mount
   useEffect(() => {
     if (savedTheme === 'dark') {
       document.documentElement.classList.add('dark');
     } else {
       document.documentElement.classList.remove('dark');
     }
+  }, [savedTheme]);
 
+  // Restore login session from localStorage on mount
+  useEffect(() => {
     const savedToken = localStorage.getItem(STORAGE_KEYS.TOKEN);
     const savedUserId = localStorage.getItem(STORAGE_KEYS.USER_ID);
     const savedRefreshToken = localStorage.getItem(STORAGE_KEYS.REFRESH_TOKEN);
@@ -417,7 +425,7 @@ function AppContent() {
       setChatReady(false);
       setIsAuthenticated(false);
     }
-  }, [bootstrapSession, clearSavedSession, savedTheme]);
+  }, [bootstrapSession, clearSavedSession]);
 
   const handleLoginSuccess = (userId: string, token: string, refreshToken: string) => {
     void bootstrapSession(userId, token, { navigateToChat: true, refreshToken });

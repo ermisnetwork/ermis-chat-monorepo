@@ -2465,8 +2465,6 @@ export class EncryptionManager<ErmisChatGenerics extends ExtendableGenerics = De
       if (client.baseURL !== route || client.projectId !== projectId) throw recoveryControlError('recovery_scope_changed');
     };
     if (canShardedProof) {
-      const rawAcct = provider.export_account_bundle();
-      const acctBytes = rawAcct instanceof Uint8Array ? rawAcct : new Uint8Array(rawAcct);
       const lineage = this._externalJoinProviderLineage.get(provider);
       const assertCurrent = () => {
         assertRegistrationCurrent();
@@ -2478,36 +2476,58 @@ export class EncryptionManager<ErmisChatGenerics extends ExtendableGenerics = De
           !sameOwned ||
           this.identity !== identity ||
           this._providerPersistenceUncertain ||
-          !this._shardedProviderActive
+          !this._shardedProviderActive ||
+          typeof active.export_account_bundle !== 'function' ||
+          typeof this.identity?.to_bytes !== 'function'
         ) {
           throw recoveryControlError('provider_checkpoint_conflict');
         }
       };
       const verifyDurable = async () => {
-        while (this._providerCheckpointInFlight) {
-          await this._providerMutationTail.catch(() => {});
+        for (let attempt = 0; attempt < 3; attempt++) {
+          while (this._providerCheckpointInFlight) {
+            await this._providerMutationTail.catch(() => {});
+          }
+          assertCurrent();
+          const expectedRev = this._providerDurableBase?.revision;
+          if (!expectedRev || this._shardedSyncedRevision !== expectedRev) {
+            throw recoveryControlError('provider_checkpoint_conflict');
+          }
+          const checkpoint = await storage.loadShardedIdentityCheckpoint!(userId, deviceId);
+          while (this._providerCheckpointInFlight) {
+            await this._providerMutationTail.catch(() => {});
+          }
+          assertCurrent();
+          const latestRev = this._providerDurableBase?.revision;
+          // If a sibling sharded commit cleanly advanced the synced revision while our
+          // IDB read was in-flight, perform a bounded re-read before failing closed.
+          if (
+            checkpoint.revision !== latestRev &&
+            latestRev &&
+            this._shardedSyncedRevision === latestRev &&
+            attempt < 2
+          ) {
+            continue;
+          }
+          const rawLiveAcct = this._activeProvider.export_account_bundle();
+          const liveAcctBytes = rawLiveAcct instanceof Uint8Array ? rawLiveAcct : new Uint8Array(rawLiveAcct);
+          const liveIdentityBytes = new Uint8Array(this.identity.to_bytes());
+          if (
+            !checkpoint.revision ||
+            checkpoint.sharded_revision !== checkpoint.revision ||
+            checkpoint.revision !== latestRev ||
+            this._shardedSyncedRevision !== latestRev ||
+            !checkpoint.account_bundle ||
+            !checkpoint.identity_bytes ||
+            !bytesEqual(checkpoint.account_bundle, liveAcctBytes) ||
+            !bytesEqual(checkpoint.identity_bytes, identityBytes) ||
+            !bytesEqual(liveIdentityBytes, identityBytes)
+          ) {
+            throw recoveryControlError('provider_checkpoint_conflict');
+          }
+          return;
         }
-        assertCurrent();
-        const expectedRev = this._providerDurableBase?.revision;
-        if (!expectedRev || this._shardedSyncedRevision !== expectedRev) {
-          throw recoveryControlError('provider_checkpoint_conflict');
-        }
-        const checkpoint = await storage.loadShardedIdentityCheckpoint!(userId, deviceId);
-        while (this._providerCheckpointInFlight) {
-          await this._providerMutationTail.catch(() => {});
-        }
-        assertCurrent();
-        if (
-          !checkpoint.revision ||
-          checkpoint.sharded_revision !== checkpoint.revision ||
-          checkpoint.revision !== this._providerDurableBase?.revision ||
-          !checkpoint.account_bundle ||
-          !checkpoint.identity_bytes ||
-          !bytesEqual(checkpoint.account_bundle, acctBytes) ||
-          !bytesEqual(checkpoint.identity_bytes, identityBytes)
-        ) {
-          throw recoveryControlError('provider_checkpoint_conflict');
-        }
+        throw recoveryControlError('provider_checkpoint_conflict');
       };
       return {userId, projectId, deviceId, identity, assertCurrent, assertRegistrationCurrent, verifyDurable};
     }
